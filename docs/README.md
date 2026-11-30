@@ -12,6 +12,8 @@ Read only what you need, in this order:
 6. [CNN attention setup](grp2/CNN_ATTENTION.md) — architecture, current run commands, diagnostics and artifacts.
 7. [Attention experiment log](grp2/ATTENTION_EXPERIMENTS.md) — completed comparisons, key discoveries, limitations and next decisions.
 
+8. [Saved-result review](grp2/EXPERIMENT_REVIEW.md) — review permitted aggregates with the output-free notebook; no new training.
+
 ## Working together
 
 - Review constraints and tradeoffs before planning; agree on the plan before implementation. Ask when unsure, and keep proposals distinct from decisions.
