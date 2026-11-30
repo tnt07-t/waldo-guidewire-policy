@@ -9,12 +9,12 @@ The approach is open-ended: explore specialized smaller models that exceed the b
 - [Documentation guide](docs/README.md): reading order for teammates and a separate entry point for AI agents.
 - [Dataset](docs/DATASET.md): schema, restrictions, and preprocessing/split verification.
 - [Approaches](docs/APPROACHES.md): team proposal, dependencies, decisions, shared working/logging process, and where to resume.
-- [ViT–GRU debugging handoff](docs/grp2/GRU_DEBUG_HANDOFF.md): implemented eight-case setup, testing commands, the static-evaluation steps and remaining Perlmutter verification. Code is published on the separate debug branch; shared notes stay on main.
-- [Static evaluation](docs/EVALUATION.md): frozen-feature classifiers and reported development results; evaluation code/tests are imported into the separate `tran/vit-gru-debug` worktree for reuse.
+- [ViT experiment handoff](docs/grp2/GRU_DEBUG_HANDOFF.md): five completed frozen comparisons, a budget-limited fine-tuning attempt and their verification limits. Experimental runners are available under `guidewire/vit_policy/`; no ViT policy is selected as the project reference.
+- [Static evaluation](docs/EVALUATION.md): frozen-feature classifiers and reported development results; current probe code/tests remain in `guidewire/evaluation/` and `tests/`.
 - [Raw case loader](docs/LOADER.md): usage; six synthetic tests, one real-case decode, and goal/history display passed on Perlmutter. Visual/semantic assessment remains open; the raw reader itself applies no preprocessing.
 - [Initial ViT preparation](docs/grp2/VIT_TRIAL.md): full-view DINOv2 tensors and inference-only encoder; initial CPU checks and the first GPU development evaluation passed on Perlmutter.
 - `guidewire/encoders/cnn.py` implements a frozen pretrained ResNet-18 feature encoder (512 values/image). Its first GPU evaluation is recorded in the evaluation guide; only a separate logistic-regression probe was trained. `notebooks/data_inspect.ipynb` includes original-image inspection cells with no saved outputs.
-- [Before-GRU evaluation](docs/EVALUATION.md): first split-0 GPU run completed; aggregate results show large training/validation gaps. The guide records all comparisons, component timing, caveats and improvement hypotheses. No final-test evaluation or fine-tuning has been done.
+- [Before-GRU evaluation](docs/EVALUATION.md): first split-0 GPU run completed; aggregate results show large training/validation gaps. The guide records all comparisons, component timing, caveats and improvement hypotheses. No final-test evaluation has been done; the ViT experiment notes also record a budget-limited last-block fine-tuning attempt.
 - [ViT feature diagnostics](docs/grp2/VIT_DIAGNOSTICS.md): bounded inspection of whether extracted ViT features look usable before temporal-model work.
 - [CNN encoder trial](docs/grp1/CNN.md): frozen ResNet-18 frame features in `guidewire/encoders/cnn.py`; owner-run one-case Perlmutter smoke check passed. An opt-in goal-centered wire preprocessor was evaluated with a frozen-feature probe and did not beat the full-frame baseline on split 0 (2026-11-03).
 - [CNN–GRU regularization experiments](docs/grp1/NEXT_EXPERIMENTS.md): unregularized baseline plus light, medium and heavy weight decay, matched seed sweeps, and CSV logging of training/validation accuracy and loss.
@@ -34,6 +34,7 @@ guidewire/
   encoders/     frozen feature encoders (cnn.py ResNet-18, vit.py DINOv2)
   cnn_gru/      CNN-GRU policy: model, history_encoder, goal_classifier, train, infer
   temporal/     temporal heads (models) and their training run (evaluation)
+  vit_policy/   experimental ViT GRU/static/grid policies and bounded runners
   evaluation/   static probes, preprocessing selection, run comparison
   diagnostics/  cnn, cnn_attention and temporal diagnostics
 tests/          unittest suite, run with python -m unittest discover -s tests

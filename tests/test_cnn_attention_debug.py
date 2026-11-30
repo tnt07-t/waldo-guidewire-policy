@@ -66,7 +66,7 @@ class TinyAttentionTests(unittest.TestCase):
             root = Path(directory); data = root/'data'; data.mkdir()
             Image.new('RGB',(8,8),(100,20,50)).save(data/'image.png')
             records = [{'label': i%2, 'case_id': str(i), 'episode': str(i),
-                        'paths':['image.png']*7, 'depth_relative_mm':[-5,-4,-3,-2,-1,0],
+                        'paths':['image.png']*7, 'clean_paths':['image.png']*7, 'goal_xy':[4,4], 'depth_relative_mm':[-5,-4,-3,-2,-1,0],
                         'history_offsets_s':[-5,-4,-3,-2,-1,0]} for i in range(8)]
             (data/'cases.jsonl').write_text('\n'.join(json.dumps(r) for r in records))
             (data/'splits.json').write_text(json.dumps([{'fold':0,'train':list(range(8)),

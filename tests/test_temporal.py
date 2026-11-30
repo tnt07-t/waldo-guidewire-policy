@@ -147,7 +147,7 @@ class TemporalTests(unittest.TestCase):
             for i in range(16):
                 name = str(i) + '.png'
                 Image.new('RGB', (8, 8), (i * 12, 40, 70)).save(data / name)
-                rows.append({"paths": [name] * 7, "depth_relative_mm": [-5, -4, -3, -2, -1, 0],
+                rows.append({"paths": [name] * 7, "clean_paths": [name] * 7, "goal_xy": [4, 4], "depth_relative_mm": [-5, -4, -3, -2, -1, 0],
                              "history_offsets_s": [-5, -4, -3, -2, -1, 0], "label": i % 2,
                              "case_id": 'invented-' + str(i), "episode": 'invented-' + str(i)})
             (data / 'cases.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))

@@ -202,7 +202,7 @@ class DiagnosticTests(unittest.TestCase):
         with tempfile.TemporaryDirectory(dir=Path(__file__).resolve().parents[1]) as directory:
             root=Path(directory); data=root/'data'; data.mkdir()
             Image.new('RGB',(8,8),(100,30,70)).save(data/'image.png')
-            rows=[{'paths':['image.png']*7,'label':i%2,'episode':str(i),'case_id':str(i),
+            rows=[{'paths':['image.png']*7,'clean_paths':['image.png']*7,'goal_xy':[4,4],'label':i%2,'episode':str(i),'case_id':str(i),
                    'depth_relative_mm':[-5,-4,-3,-2,-1,0],'history_offsets_s':[-5,-4,-3,-2,-1,0]}
                   for i in range(16)]
             (data/'cases.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
