@@ -2,7 +2,7 @@
 
 ## Experimental code location
 
-These recipes describe experiments preserved on [`tran/vit-gru-debug` at `5e4a97c`](https://github.com/tnt07-t/waldo-guidewire-policy/blob/5e4a97cbd02183524fa031bf4971d54f214c950a). The experimental runners are not integrated into main. Root-level code names below refer to that historical revision; main uses the `guidewire` package. No model is selected for deployment from these comparisons.
+These recipes describe experiments preserved on [`tran/vit-gru-debug` at `5e4a97c`](https://github.com/tnt07-t/waldo-guidewire-policy/blob/5e4a97cbd02183524fa031bf4971d54f214c950a). Current experimental runners live in `guidewire/vit_policy/`, using main’s shared preparation and encoder. Root-level code names below refer to the historical revision; use the module entry points in [the handoff](GRU_DEBUG_HANDOFF.md) for current code. No model is selected for deployment from these comparisons.
 
 ## Implemented comparison protocol
 

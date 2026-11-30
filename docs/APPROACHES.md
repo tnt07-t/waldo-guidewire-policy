@@ -101,10 +101,10 @@ Suggested comparison practice, pending team agreement: use matching held-out par
 
 ## Current integration and next decision
 
-Tran’s experimental ViT runners remain on `tran/vit-gru-debug` at `5e4a97c`; main retains its shared `guidewire` package. Five frozen comparisons are complete. Summary-static reached 61.13% selected validation BA, versus late-goal GRU 59.21%, early-goal GRU 60.87%, AdamW GRU 57.48% and grid 59.65%. These single-split, single-seed comparisons do not establish a robust visual-history benefit or select a final model.
+Tran’s ViT experiments are preserved under `guidewire/vit_policy/`, adapted to the shared package layout without changing existing model defaults. The original experiment revision remains `5e4a97c` on `tran/vit-gru-debug`. Five frozen comparisons are complete. Summary-static reached 61.13% selected validation BA, versus late-goal GRU 59.21%, early-goal GRU 60.87%, AdamW GRU 57.48% and grid 59.65%. These single-split, single-seed comparisons do not establish a robust visual-history benefit or select a final model.
 
 Last-block adaptation saved eight epochs before its 20-minute overall limit; best saved validation BA was 57.03%. Final reload and frozen-state verification were not saved. This budget-limited result does not establish convergence or a general failure of fine-tuning. See [Group 2 progress](grp2/PROGRESS.md), [design reference](grp2/GRU_TRIAL.md) and [handoff](grp2/GRU_DEBUG_HANDOFF.md) for provenance, unsuccessful attempts and limits.
 
 The CNN–attention fixed-64 development comparison completed: latest/mean/attention validation BA .597/.601/.500. Further attention ablations are deferred pending diagnostics; see [attention experiment results](grp2/ATTENTION_EXPERIMENTS.md). Static probe results remain in [EVALUATION.md](EVALUATION.md).
 
-Review the evidence and agree on a controlled next comparison or a separately scoped code integration. Do not repeat tiny fitting, masking or completed runs merely to resume. Test data remain reserved; no new training, fine-tuning retry or automatic sweep follows from this documentation update.
+Review the evidence and agree on a controlled next comparison. The integrated experimental package preserves the existing recipes; it does not choose the next experiment. Do not repeat tiny fitting, masking or completed runs merely to resume. Test data remain reserved; no new training, fine-tuning retry or automatic sweep follows from this documentation update.

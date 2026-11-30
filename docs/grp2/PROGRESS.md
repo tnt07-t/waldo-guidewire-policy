@@ -6,9 +6,9 @@ Five frozen-encoder development runs are complete. Last-block adaptation saved e
 
 Read [experiment design and interpretation](GRU_TRIAL.md), [current handoff](GRU_DEBUG_HANDOFF.md), and [poster source and aggregate data](https://github.com/tnt07-t/waldo-guidewire-policy/blob/5e4a97cbd02183524fa031bf4971d54f214c950a/tran/MIDPOINT.md). The milestones below retain real-run evidence, unsuccessful attempts and verification limits; historical proposals are not current instructions to rerun experiments.
 
-The experimental runners remain on [`tran/vit-gru-debug` at `5e4a97c`](https://github.com/tnt07-t/waldo-guidewire-policy/blob/5e4a97cbd02183524fa031bf4971d54f214c950a). Recording these experiments does not select the GRU or fine-tuned model as the project reference.
+The historical experiment revision remains pinned at [`tran/vit-gru-debug` `5e4a97c`](https://github.com/tnt07-t/waldo-guidewire-policy/blob/5e4a97cbd02183524fa031bf4971d54f214c950a). Package-compatible experimental runners and saved-result tools are now prepared locally on main; weak results remain reproducible evidence, not a selected default/final policy.
 
-**Integration state — November 27:** approved evidence-only integration is prepared locally on main; feature code remains separate. Merge contents and documentation checks are verified; the commit awaits immediate full-message confirmation. Complete the merge commit before creating a new work branch.
+**Integration state — November 30:** upstream/documentation merge `3bb27f3` and review-tools commit `3bae73f` are committed on main, with no push. Experimental package/encoder, fixture compatibility and current documentation are included in this second scoped integration change. Tran approved the displayed complete second commit message on November 30; finish integration before creating a different-work branch.
 
 ## Proposed scope — supplied by project owner
 
@@ -48,19 +48,19 @@ Only approved aggregate measurements are shared; real images, case records, feat
 
 ## Milestone record
 
-### Documentation integration decision — November 27, 2026
+### Upstream and experimental-code integration — November 27–30, 2026
 
-**Approved scope/current preparation:** Tran chose documentation and experiment evidence only. The local upstream merge is prepared with the five approved documentation updates: root README, approach notes and these three GRU reference/progress documents. Upstream package layout and teammate sections are retained; no feature code was imported or model selected.
-Merge contents and documentation checks are verified; the commit awaits immediate confirmation of the complete proposed message. No commit has been made; a new work branch follows completion of this merge.
+**Completed base/change in scope:** upstream/documentation merge `3bb27f3` (parents `ba96a8f`, `311d219`) was committed with the approved complete message; that base was ahead 2/behind 0 and was not pushed. Its custom delta was five documentation files; teammate scope/attention status and upstream package layout were preserved. Existing work was backed up, with presentation assets and unrelated files retained.
+Tran clarified that evidence-only integration was too narrow and requested appropriate current updates before different work. The sibling historical feature checkout remains clean at published `5e4a97c`; current preparation is on main, not a new branch.
 
-**Verified starting state:** documentation `main` is `ba96a8f`, ahead 1/behind 65 against fetched `origin/main` `311d219` (November 12). The sibling code checkout is clean at published `tran/vit-gru-debug` `5e4a97c`, diverging from upstream by 12/70 commits.
-Existing work was backed up outside the repository before preparation. Presentation assets remain untracked on main and tracked on the unchanged feature branch; `.DS_Store` files are unchanged. Local notes retain the newer November 9 audit beyond the feature head.
+**Local implementation:** `guidewire/vit_policy` ports late/early-goal GRU, static/grid and last-block models with bounded debug/train runners and tests. Four model files retain their feature-original non-import syntax trees; recipes/caps are unchanged. Shared loader/preprocessing are untouched; the encoder adds only opt-in `encode_latest`/`encode_latest_grid` methods. Package imports, module-based workers and repository-relative provenance hashes are adapted.
+Current shared probes remain; the duplicate historical standalone evaluation module was not imported. Saved-result review/plot tools live under `guidewire/evaluation`, with notebook and curated six-step aggregate history including completed grid and budget-limited adaptation. Discovery includes established grid/adaptation roots; unknown verification remains distinct from failure. No presentation assets or restricted files were imported, and no final/default policy is selected.
 
-**Audit and checks:** temporary merge simulation found five conflicts for a full feature integration: approach notes, GRU handoff, trial, progress and evaluation tests; committed local main/upstream separately conflicts in progress.
-A full code merge would also require package-import, provenance-path and worker-entry adaptation. Upstream and feature evaluation tests cover different interfaces and must not be resolved wholesale with ours/theirs.
-That larger integration is outside the approved scope. The actual local main/upstream merge conflicted only in progress as predicted; its markers are resolved. Proposed scope and CNN-attention status remain verbatim and stale ViT status is corrected.
-Final checks confirm all tracked content outside the five intended documents equals fetched upstream byte for byte, no conflict markers, all local Markdown targets present and clean whitespace. Runtime tests were not run because the custom delta is documentation only; upstream code has not been independently runtime-tested.
-The sibling feature branch remains clean and unchanged at `5e4a97c`. No new experiment, restricted-data access or push occurred during preparation.
+**Verification and unsuccessful checks:** baseline snapshot `3bb27f3` ran 150 tests with three failures from obsolete synthetic fixtures missing `clean_paths`/`goal_xy`; those fixtures were corrected without changing production schema. Initial port failures from old mock paths, fixture fields and notebook location were also corrected.
+The isolated environment uses torch 2.15, Pillow 13, NumPy 2.5.5, scikit-learn 1.9.1 and torchvision 0.29.2. The full integrated suite passes **222 tests in 14.114 s**, including actual subprocess worker-help smoke checks without data/weights, provenance paths and freeze/reload behavior. Synthetic SVG output parses and overwrite rejection passes; whitespace, syntax, stale-import and empty-notebook-output checks pass.
+These are synthetic/local checks, not new pretrained, GPU, training or accuracy evidence. No real-data access or SSH occurred.
+
+**Completed review tools/approved integration:** on November 30 Tran approved the displayed first message; `3bae73f` (parent `3bb27f3`) commits exactly seven files: review/plot modules, review notebook, experiment guide/history, review tests and docs index. Exact staged scope and whitespace passed; standalone review checks passed 12 tests. The experimental package, opt-in encoder, model/tests, fixture compatibility and current docs are included in this second scoped integration change; Tran approved its displayed complete commit message on November 30. No push, new branch, SSH or new training occurred; finish agreed integration before different work and push only on explicit request.
 
 ### Evidence and runtime audit — November 9
 
