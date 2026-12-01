@@ -174,13 +174,14 @@ def check_crop_size(size):
         raise ValueError("crop size must be a positive multiple of 32")
 
 
-def goal_crop(image, goal_xy, size, *, mode="L"):
-    """Crop a ``size`` square centered on ``goal_xy`` at 1x scale.
+def goal_crop(image, goal_xy, size, *, mode="L", keep_in_frame=False):
+    """Crop a ``size`` square around ``goal_xy`` at 1x scale.
 
     Returns the crop, converted to Pillow ``mode`` (grayscale by default), and
     its geometry. Box parts outside the image repeat the nearest edge pixel;
     ``padding_ltrb`` counts them per side and ``resized_size_wh`` is the size
-    of the content taken from the image.
+    of the content taken from the image. With ``keep_in_frame``, shift the
+    centered window inward as needed and require the square to fit the image.
     """
     check_crop_size(size)
     converted = image.convert(mode)
@@ -190,6 +191,11 @@ def goal_crop(image, goal_xy, size, *, mode="L"):
     if not (0 <= cx < width and 0 <= cy < height):
         raise ValueError("goal_xy is outside the image")
     left, top = cx - size // 2, cy - size // 2
+    if keep_in_frame:
+        if size > min(width, height):
+            raise ValueError("crop size must fit inside both image dimensions")
+        left = min(max(left, 0), width - size)
+        top = min(max(top, 0), height - size)
     right, bottom = left + size, top + size
     pad_l, pad_t = max(0, -left), max(0, -top)
     pad_r, pad_b = max(0, right - width), max(0, bottom - height)

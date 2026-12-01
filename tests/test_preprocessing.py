@@ -301,6 +301,32 @@ class GoalCropTests(unittest.TestCase):
         self.assertEqual(image.mode, "RGB")
         self.assertEqual(image.tobytes(), before)
 
+    def test_in_frame_crop_keeps_goal_and_uses_only_original_pixels(self):
+        image = self.pattern()
+        for goal_xy, origin in (
+            ((32, 32), (16, 16)),
+            ((2, 30), (0, 14)),
+            ((61, 3), (32, 0)),
+            ((0, 63), (0, 32)),
+            ((63, 63), (32, 32)),
+        ):
+            with self.subTest(goal_xy=goal_xy):
+                crop, geometry = goal_crop(image, goal_xy, 32, mode="RGB",
+                                           keep_in_frame=True)
+                left, top = origin
+                box = (left, top, left + 32, top + 32)
+                self.assertEqual(geometry["crop_box_ltrb"], box)
+                self.assertEqual(geometry["padding_ltrb"], (0, 0, 0, 0))
+                self.assertEqual(crop.tobytes(), image.crop(box).convert("RGB").tobytes())
+                x, y = goal_xy
+                value = image.getpixel(goal_xy)
+                self.assertEqual(crop.getpixel((x - left, y - top)), (value,) * 3)
+
+    def test_in_frame_crop_requires_both_dimensions_to_fit(self):
+        image = Image.new("RGB", (64, 31))
+        with self.assertRaisesRegex(ValueError, "fit inside both image dimensions"):
+            goal_crop(image, (32, 15), 32, keep_in_frame=True)
+
     def test_invalid_sizes_and_goals_rejected(self):
         image = self.pattern()
         for size in (0, -32, 31, 33, 100, True, 256.0):
