@@ -1,5 +1,94 @@
 # Dataset
 
+## Current plan for goal-anchored crops on Perlmutter
+
+Proceed with manual crop review independently of detector research. Use the published notebook at `8da1387` for the crop review. Compare original and crop in **Training pages** (code cell 3), inspect flagged cases in cell 4, and use the manual annotation and crop/logo checks in cells 6 and 7. Check the goal, physical tip, visible wire, surrounding vessel context and crop boundary on clipped cases. Keep case-level data on Perlmutter and wait for Tran’s approval before scoring the paired full-view and crop inputs with the saved split-0 summary-static model.
+
+Detector research continues separately. The [preprocessing progress log](grp2/PROGRESS.md#preprocessing-review-and-independent-inspection--november-30december-1) records the published baseline and local-only trials. Compare missed wires, false overlays and previously correct cases, and trace whether the physical wire survives the upstream thin-structure, recurrence and wire-candidate masks.
+
+1. **Build and inspect one RGB crop.** Start with one split-0 training case on Perlmutter. Use the existing `goal_crop` helper with `mode="RGB"` and `keep_in_frame=True` and the same goal-anchored crop window for the goal image and history frames. Try 768 native pixels as the first candidate. Preserve the originals. Preview the original with the crop bounds overlaid, then show the full-view and cropped inputs after the actual 518 × 518 DINOv2 preparation.
+2. **Audit coverage before comparing scores.** Preselect a small split-0 training sample across episodes. Check that the window retains the goal, the physical tip and enough surrounding vessel context. Check roadmap-to-history alignment and flag ambiguous tips separately. If the tip is often far from the goal, enlarge or reconsider the shared crop rule. Share aggregate counts and keep all case details on Perlmutter.
+3. **Compare the inputs with the saved model.** Use the same saved split-0 summary-static checkpoint and movement metadata for full-view and crop variants. Differences measure sensitivity of that model to the new input. Measuring an accuracy benefit requires matched training and evaluation. Keep the test partition reserved.
+4. **Consider one localized enhancement after the crop baseline.** Reuse Andrew’s diagnostics to try one localized guidewire or goal-region enhancement, preserving the goal marker. Keep the initial crop comparison free of additional image edits.
+
+### Run the first crop preview
+
+The canonical notebook is [vit_goal_crop_in_frame.ipynb](../notebooks/vit_goal_crop_in_frame.ipynb). Run setup in code cell 1. For crop review, start with `PAGE = 1` in **Training pages** (cell 3), which defaults to 30 paired goal and `f6` thumbnails. Set `PAGE_VIEW = "crop"` to see the same cases through the shared 768 × 768 in-frame window. Increment `PAGE` to continue. Use `CASE_POSITION` in cell 4 for the original and 518 × 518 model-input comparisons. For detector review, run **Wire detection pages** (cell 2), then increment `WIRE_PAGE` to inspect the uncropped marked goal and final `f6` with their overlays.
+
+Run this block from inside your existing clone in the Perlmutter shell. It backs up existing files and copies the published notebook and pinned helpers without merging or switching branches.
+
+```bash
+bash -c '
+set -eu
+cd "$(git rev-parse --show-toplevel)"
+git fetch origin tran/data-preprocessing preprocessing
+backup=$(mktemp -d "$HOME/waldo-wire-backup.XXXXXX")
+load_file() {
+  local name=${2##*/}
+  git show "$1:$2" > "$backup/$name.new"
+  if [ -e "$2" ]; then
+    cp -p "$2" "$backup/$name"
+  fi
+  cp -p "$backup/$name.new" "$2"
+}
+nb=notebooks/vit_goal_crop_in_frame.ipynb
+load_file 8da1387 guidewire/data/dataset.py
+load_file 8da1387 guidewire/data/preprocessing.py
+load_file 8da1387 guidewire/diagnostics/wire_continuity.py
+load_file 41bb7cf guidewire/diagnostics/frame_structures.py
+load_file 41bb7cf guidewire/diagnostics/image_probes.py
+load_file 8da1387 "$nb"
+grep -nF "## Wire detection pages" "$nb"
+printf "Preprocessing review installed. Backup directory %s\n" "$backup"
+'
+```
+
+Open `notebooks/vit_goal_crop_in_frame.ipynb` in the existing project kernel. Restart the kernel before running setup. If your clone is outside `~/waldo-tip-pilot`, set `repo` in cell 1 to your clone’s absolute path. The notebook defaults to `$PSCRATCH/CS5470_FinalProject/shorthorizon2`. If your verified scratch copy lives elsewhere under `$PSCRATCH`, set `DATA_DIR` in cell 1 to its path. The notebook checks for `cases.jsonl` and `splits.json`.
+
+Run the setup and first comparison to see the marked goal and `f6` originals with the crop window overlaid, alongside their full-view and cropped 518 × 518 DINOv2 inputs. The in-frame notebook starts with a 768 × 768 window centered on each case’s goal, shifts it by the smallest amount needed on each axis to stay inside the frame, and applies that window to all seven RGB images. Both native dimensions must be at least 768 pixels. The setup reports the goal position in the crop and zero padding. Check whether the crop excludes the logo, retains the goal, physical tip and surrounding vessel context, and preserves alignment of shared landmarks. Run the optional earlier-history comparison if it helps you follow the wire.
+
+For split-wide preparation, tally how often the centered window would require shifting using the native dimensions and goal coordinates for split-0 training cases. Apply the same in-frame crop as each case is read and inspect a sample for tip and vessel coverage. The original notebook at `77b4fb0` repeated edge pixels and printed padding in left, top, right, bottom order.
+
+The dataset reader supplies `goal_xy` for the target. If you can identify the physical tip in the newest original, enter its native pixel coordinates in the optional coverage cell. The cell reports whether it falls outside the crop, inside within 32 pixels of an edge, or inside at least 32 pixels from the edge. Leave an ambiguous tip unscored. Keep executed outputs, images, coordinates, and per-case observations on Perlmutter.
+
+### Inspect one case where the crop clips the wire
+
+The notebook has an optional check for a manually marked tip and bottom-right writing. Use a case where the baseline clipped the wire. Enter `TIP_XY` on the newest original, then set `LOGO_TOP_LEFT` just above and left of the writing. Together with the image's bottom-right corner this marks a rectangle covering the writing. Keep both annotations on Perlmutter.
+
+The check selects the closest valid in-frame 768 × 768 window containing the goal and tip. It excludes the rectangle unless the goal lies inside it. If the constraints are incompatible, it reports the conflict and keeps the requested crop size. Compare the baseline and candidate for visible wire, vessel context and writing. The main gallery still shows the baseline. Audit tip predictions from the existing detector against manual marks on a small sample before considering automatic selection.
+
+### Test Andrew’s wire detector
+
+In the canonical notebook, choose a clipped split-0 training case in the detail view and mark the physical tip on the newest original before running **Test Andrew’s wire detector** at the bottom. Changing the case clears the previous hand mark. The check runs Andrew’s phase 1 detector on all six history images and displays the wire outline and estimated tip on `f6` alongside your mark. It reports the anchor or abstention, elapsed time, and the distance to your mark when both tips are available. If supplied, `LOGO_TOP_LEFT` masks the corner rectangle as a static region for this one-case check.
+
+Set `TRY_ESTIMATED_CROP = False` for the overlay alone. With the option enabled and a tip estimated, inspect whether the candidate crop retains the wire and vessel context while excluding the writing when possible. Use the pinned detector modules from the install above and verify that SciPy is available in the kernel. Keep annotated images and coordinates on Perlmutter.
+
+### Compare direction-aware wire links
+
+For the single-case detector review, run setup (cell 1), select the case in cell 4 and optionally mark its original `f6` tip in cell 6. Run Andrew’s detector in cell 8. **Compare direction-aware wire links** (cell 9) reuses its fragments and anchor. **Rank the wire fragments for one case** (cell 10) displays the highest-ranked fragment. Inspect the overlays for sideways joins, smooth bends and tip placement. The direction-aware candidate crop is off by default. Use independently marked training cases before drawing conclusions about coverage.
+
+## Optional one-case tip occlusion pilot on Perlmutter
+
+The local-only `notebooks/vit_tip_occlusion_pilot.ipynb` uses one split-0 training case and defaults to position 0 in that partition. View the newest history frame first, then enter the tip center and a nearby control center over similar background without a visible wire. Inspect the original and two same-size occlusions in the native-resolution patch zoom and at the actual 518 × 518 model input before scoring.
+
+For scoring, use the saved split-0 summary-static checkpoint and its saved movement scales. Each occlusion changes only the newest frame. Compare the change in ADVANCE probability from the original for the tip and nearby patches. The tip patch may also cover surrounding structures, so use this case to check that the edits are interpretable and the workflow runs. Keep images, patch coordinates and per-case scores on Perlmutter.
+
+## Independent tip and crop audit on Perlmutter
+
+**Question.** Can a person identify the physical guidewire tip in the latest frame, and does Andrew’s frozen estimate agree well enough to inform crop coverage? The goal marker shows where the operator is aiming and can be far from the tip.
+
+1. **Pick six split-0 training cases from six episodes.** Use the first supplied split's `train` list as zero-based row positions in `cases.jsonl`. Aim for three ADVANCE and three RETRACT. Choose all six before opening any detector overlays and start with one case.
+2. **Label the latest frame independently.** Compare `goal.png` and `goal_raw.png` to locate the target, then follow the wire through `f1.png` to `f6.png` at native resolution. Mark a confident tip location in `f6.png` or flag human ambiguity. Check roadmap-to-history alignment using vessel landmarks. Use the existing model-input preview to record whether resizing makes a tip that was visible at native resolution harder to see.
+3. **Compare with the frozen estimate.** Agree on a pixel tolerance at native resolution before looking at the overlays. Use the estimator from Andrew’s pinned preprocessing revision. Report agreement, missed tips, and incorrect estimates among human-confident cases. Count human-ambiguous cases separately. If available, note whether the estimate used the catheter or the border fallback. Use all selected cases as the denominator for detection, including cases where the estimator abstains. For crop coverage, score retention where both a human-confident tip and a crop are available. Report the number unscorable out of all selected cases separately.
+
+In [Andrew’s phase 1 notebook](https://github.com/tnt07-t/waldo-guidewire-policy/blob/41bb7cfb88cf377a9b81c77a80a74ca38a6f2ec4/notebooks/preprocessing_phase_1.ipynb), set `EXAMPLES` to the preselected split-0 dataset positions in section 0. Save the independent judgments on Perlmutter before viewing overlays. Run the training-only static-mask setup in section 1 and the example predictions in section 2. The audit needs neither the full survey in section 4 nor geometric augmentation. If using the existing DINOv2 preview, the baseline fits the full RGB image into 518 × 518 with bicubic resizing and centered padding.
+
+**Report back in aggregate.** Include the number reviewed, human-confident and ambiguous cases, resizing losses, aligned cases, estimates within tolerance, missed tips and incorrect estimates. Keep images, overlays, coordinates, IDs and per-case notes on Perlmutter.
+
+**Use the audit to choose the next comparison.** If the estimates are reliable enough and resizing obscures otherwise visible tips, use audited tip locations to assess crop coverage. If a crop preserves the tip and the anatomical context needed for the task, consider a matched comparison with the current full view using the same frozen action model. The first audit uses the existing estimator and preview.
+
+**Where the additional data fit.** According to the project owner's package summary, the long-horizon package provides 68 labeled frames for tip and branch-point checks plus 32 held-out frames. The 60 reviewed maps in `waldo-extra` can help assess vessel traces and junctions. Neither package supplies additional ADVANCE/RETRACT labels. Their contents and overlap with the action recordings still need verification on Perlmutter before auxiliary training.
+
 ## Sources and restrictions
 
 Sources: project-owner instructions and the dataset-supplied `README.md` text pasted from Perlmutter on 2026-10-30. The supplied README confirms the aggregate counts, package/schema descriptions, variable history spacing, and proxy-label limitations below. Assistant tools have not directly accessed the dataset.
