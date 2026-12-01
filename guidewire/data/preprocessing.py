@@ -178,7 +178,49 @@ def check_crop_size(size):
         raise ValueError("crop size must be a positive multiple of 32")
 
 
-def goal_crop(image, goal_xy, size, *, mode="L", keep_in_frame=False):
+def _in_frame_crop_origin(image_size, center, size, tip_xy, logo_top_left):
+    width, height = image_size
+    if size > min(width, height):
+        raise ValueError("crop size must fit inside both image dimensions")
+    cx, cy = center
+    tx, ty = center
+    if tip_xy is not None:
+        tx, ty = (math.floor(value + 0.5) for value in tip_xy)
+        if not (0 <= tx < width and 0 <= ty < height):
+            raise ValueError("tip_xy is outside the image")
+
+    min_left = max(0, max(cx, tx) - size + 1)
+    max_left = min(width - size, cx, tx)
+    min_top = max(0, max(cy, ty) - size + 1)
+    max_top = min(height - size, cy, ty)
+    if min_left > max_left or min_top > max_top:
+        raise ValueError("goal and tip cannot fit together in this crop size")
+
+    limits = [(max_left, max_top)]
+    if logo_top_left is not None:
+        lx, ly = logo_top_left
+        if type(lx) is not int or type(ly) is not int or not (0 <= lx < width and 0 <= ly < height):
+            raise ValueError("logo_top_left must be an integer pixel inside the image")
+        if not (cx >= lx and cy >= ly):
+            # Avoid the bottom-right rectangle by ending left of it or above it.
+            limits = [(min(max_left, lx - size), max_top),
+                      (max_left, min(max_top, ly - size))]
+
+    centered_left, centered_top = cx - size // 2, cy - size // 2
+    candidates = [
+        (min(max(centered_left, min_left), left_limit),
+         min(max(centered_top, min_top), top_limit))
+        for left_limit, top_limit in limits
+        if min_left <= left_limit and min_top <= top_limit
+    ]
+    if not candidates:
+        raise ValueError("no in-frame crop at this size can keep the requested points and exclude the logo")
+    return min(candidates, key=lambda point:
+               (point[0] - centered_left) ** 2 + (point[1] - centered_top) ** 2)
+
+
+def goal_crop(image, goal_xy, size, *, mode="L", keep_in_frame=False,
+              tip_xy=None, logo_top_left=None):
     """Crop a ``size`` square around ``goal_xy`` at 1x scale.
 
     Returns the crop, converted to Pillow ``mode`` (grayscale by default), and
@@ -186,6 +228,9 @@ def goal_crop(image, goal_xy, size, *, mode="L", keep_in_frame=False):
     ``padding_ltrb`` counts them per side and ``resized_size_wh`` is the size
     of the content taken from the image. With ``keep_in_frame``, shift the
     centered window inward as needed and require the square to fit the image.
+    This mode can also retain ``tip_xy`` and exclude the rectangle from
+    ``logo_top_left`` to the lower-right frame edge. A goal inside that
+    rectangle takes precedence. Impossible combinations raise ValueError.
     """
     check_crop_size(size)
     converted = image.convert(mode)
@@ -196,10 +241,11 @@ def goal_crop(image, goal_xy, size, *, mode="L", keep_in_frame=False):
         raise ValueError("goal_xy is outside the image")
     left, top = cx - size // 2, cy - size // 2
     if keep_in_frame:
-        if size > min(width, height):
-            raise ValueError("crop size must fit inside both image dimensions")
-        left = min(max(left, 0), width - size)
-        top = min(max(top, 0), height - size)
+        left, top = _in_frame_crop_origin(
+            image.size, (cx, cy), size, tip_xy, logo_top_left
+        )
+    elif tip_xy is not None or logo_top_left is not None:
+        raise ValueError("tip_xy and logo_top_left require keep_in_frame=True")
     right, bottom = left + size, top + size
     pad_l, pad_t = max(0, -left), max(0, -top)
     pad_r, pad_b = max(0, right - width), max(0, bottom - height)

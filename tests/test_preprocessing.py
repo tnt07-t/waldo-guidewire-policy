@@ -327,6 +327,27 @@ class GoalCropTests(unittest.TestCase):
         with self.assertRaisesRegex(ValueError, "fit inside both image dimensions"):
             goal_crop(image, (32, 15), 32, keep_in_frame=True)
 
+    def test_crop_can_keep_tip_and_avoid_a_bottom_right_logo(self):
+        image = self.pattern()
+        goal, tip = (40, 40), (61, 25)
+        crop, geometry = goal_crop(image, goal, 32, keep_in_frame=True,
+                                   tip_xy=tip, logo_top_left=(53, 45))
+        self.assertEqual(geometry["crop_box_ltrb"], (30, 13, 62, 45))
+        self.assertEqual(crop.getpixel((10, 27)), image.getpixel(goal))
+        self.assertEqual(crop.getpixel((31, 12)), image.getpixel(tip))
+
+        _, geometry = goal_crop(image, (60, 60), 32, keep_in_frame=True,
+                                tip_xy=(42, 55), logo_top_left=(53, 45))
+        self.assertEqual(geometry["crop_box_ltrb"], (32, 32, 64, 64))
+
+    def test_crop_reports_conflicts_between_tip_goal_and_logo(self):
+        image = self.pattern()
+        with self.assertRaisesRegex(ValueError, "cannot fit together"):
+            goal_crop(image, (0, 0), 32, keep_in_frame=True, tip_xy=(63, 63))
+        with self.assertRaisesRegex(ValueError, "exclude the logo"):
+            goal_crop(image, (60, 40), 32, keep_in_frame=True,
+                      tip_xy=(40, 60), logo_top_left=(50, 50))
+
     def test_invalid_sizes_and_goals_rejected(self):
         image = self.pattern()
         for size in (0, -32, 31, 33, 100, True, 256.0):
