@@ -1,22 +1,17 @@
 """Invented-input checks for guidewire/diagnostics/image_probes.py (no real images)."""
 
-import math
 import random
 import unittest
 
 import numpy as np
-import torch
-from PIL import Image
 
 from guidewire.diagnostics.image_probes import (
     adjust_contrast, adjust_gamma, affine_matrix, annotation_mask, augment_case,
-    autocontrast, balanced_accuracy, black_tophat, blur_box, control_offsets,
-    cross_episode_donors, edit_structure, encode_cases, equalize, fit_head,
-    flatten_background, gray_array, grid_boxes, keep_mask, keep_window, map_point,
-    matched_controls, move_annotation, nearest_mask_point, nearest_neighbor_context,
-    offset_map, predict_advance, prediction_change, probe_offsets, remove_masked,
-    rgb_array, roc_auc, sample_augmentation, sensitivity_ratio, shift, swap_goal,
-    to_image, transplant_wire, vessel_mask, wire_mask,
+    autocontrast, black_tophat, blur_box, control_offsets, cross_episode_donors,
+    edit_structure, equalize, flatten_background, gray_array, grid_boxes, keep_mask,
+    keep_window, map_point, matched_controls, move_annotation, nearest_mask_point,
+    remove_masked, rgb_array, sample_augmentation, shift, swap_goal, to_image,
+    transplant_wire, vessel_mask, wire_mask,
 )
 
 BACKGROUND = 0.7
@@ -286,119 +281,6 @@ class AugmentationTests(unittest.TestCase):
         self.assertEqual(out["goal_xy"], [82.0, 22.0])
         # The wire is gone, so the frame now matches the wire-free scene's look.
         self.assertFalse(wire_mask(gray_array(out["history"][0])).any())
-
-
-class ScoreTests(unittest.TestCase):
-    def test_balanced_accuracy_and_auc(self):
-        labels = np.array([0, 0, 1, 1, 1, 1])
-        probability = np.array([0.1, 0.9, 0.8, 0.7, 0.2, 0.6])
-        self.assertAlmostEqual(balanced_accuracy(probability, labels), (0.5 + 0.75) / 2)
-        # Positives beat negative 0.1 in 4 of 8 pairs and never beat 0.9.
-        self.assertAlmostEqual(roc_auc(probability, labels), 0.5)
-        self.assertTrue(math.isnan(roc_auc(probability, np.ones(6))))
-
-    def test_prediction_change_of_an_identity_edit(self):
-        clean = np.array([[0.2, 0.7, 0.6, 0.4], [0.3, 0.8, 0.4, 0.6]])
-        result = prediction_change(clean, clean.copy(), [0, 1, 1, 0], ["a", "b", "c", "d"],
-                                   repeats=50)
-        self.assertEqual(result["flip_rate"], 0.0)
-        self.assertEqual(result["mean_abs_dp"], 0.0)
-        self.assertEqual(result["delta_bal_acc"], 0.0)
-        self.assertEqual(result["delta_bal_acc_95"], [0.0, 0.0])
-
-    def test_prediction_change_counts_flips(self):
-        clean = np.array([[0.2, 0.7, 0.6, 0.4]])
-        edited = np.array([[0.8, 0.7, 0.4, 0.4]])
-        result = prediction_change(clean, edited, [0, 1, 1, 0], ["a", "b", "c", "d"], repeats=50)
-        self.assertEqual(result["flip_rate"], 0.5)
-        self.assertAlmostEqual(result["mean_abs_dp"], 0.2)
-        self.assertAlmostEqual(result["delta_bal_acc"], 0.5 - 1.0)
-
-    def test_sensitivity_ratio(self):
-        base = torch.zeros(4)
-        self.assertAlmostEqual(sensitivity_ratio(base, torch.tensor([2.0, 0, 0, 0]),
-                                                 [torch.tensor([1.0, 0, 0, 0])]), 2.0)
-        self.assertIsNone(sensitivity_ratio(base, base + 1, []))
-        self.assertIsNone(sensitivity_ratio(base, base + 1, [base]))
-
-    def test_nearest_neighbor_context(self):
-        episodes = ["a", "a", "b", "b", "c", "c"]
-        labels = np.array([0, 0, 1, 1, 0, 0])
-        features = torch.tensor([[1.0, 0, 0], [0.9, 0.1, 0], [0, 1.0, 0], [0.1, 0.9, 0],
-                                 [0, 0, 1.0], [0, 0.1, 0.9]])
-        result = nearest_neighbor_context(features, episodes, labels)
-        self.assertEqual(result["same_episode"], 1.0)
-        self.assertAlmostEqual(result["same_episode_chance"], 1 / 5)
-        self.assertAlmostEqual(result["label_chance"], (4 / 6) ** 2 + (2 / 6) ** 2)
-
-    def test_offset_map(self):
-        means, counts, edges = offset_map([[-5, -5], [5, 5], [6, 6], [50, 0]], [1.0, 2.0, 4.0, 9.0],
-                                          bin_size=10, radius=10)
-        self.assertEqual(edges.tolist(), [-10.0, 0.0, 10.0])
-        self.assertEqual(means[0, 0], 1.0)
-        self.assertEqual(means[1, 1], 3.0)
-        self.assertEqual(int(counts.sum()), 3)
-        self.assertTrue(math.isnan(means[0, 1]))
-
-    def test_offset_probe_finds_a_linear_offset(self):
-        rng = np.random.default_rng(0)
-        offsets = rng.uniform(-100, 100, size=(40, 2))
-        x = np.hstack([offsets, rng.normal(size=(40, 6))]) + rng.normal(scale=0.1, size=(40, 8))
-        groups = np.repeat(np.arange(10), 4)
-        result = probe_offsets(x, offsets, groups, shuffles=3)
-        self.assertLess(result["probe_px"], result["mean_offset_px"] / 5)
-        self.assertLess(result["probe_px"], result["shuffled_px"] / 5)
-        self.assertGreater(result["distance_spearman"], 0.8)
-
-
-class HarnessTests(unittest.TestCase):
-    class MeanPrepare:
-        """Stand-in preparation: each image -> [3, 4, 4] filled with its mean gray."""
-
-        def tensor(self, image):
-            return torch.full((3, 4, 4), float(gray_array(image).mean()))
-
-        def prepare_case(self, case):
-            return {"history": torch.stack([self.tensor(i) for i in case["history"]]),
-                    "goal": self.tensor(case["goal"])}
-
-    class MeanEncoder(torch.nn.Module):
-        def forward(self, images):
-            return images.mean(dim=(-1, -2)).repeat_interleave(171, dim=-1)[..., :512]
-
-    def test_encode_cases_applies_edits_in_order(self):
-        cases = [raw_case(label=index % 2) for index in range(3)]
-
-        def darken_case(case, index):
-            return dict(case, history=[to_image(np.full((8, 8), index / 10.0))] * 6)
-
-        features = encode_cases(self.MeanEncoder(), cases, self.MeanPrepare(), device="cpu",
-                                edit=darken_case, batch_size=2, num_workers=0)
-        self.assertEqual(tuple(features["history"].shape), (3, 6, 512))
-        self.assertEqual(features["index"].tolist(), [0, 1, 2])
-        self.assertEqual(features["label"].tolist(), [0, 1, 0])
-        np.testing.assert_allclose(features["history"][:, 0, 0].numpy(), [0.0, 0.1, 0.2],
-                                   atol=1 / 255)
-
-    def test_fit_head_and_predict(self):
-        generator = torch.Generator().manual_seed(0)
-
-        def features(n):
-            return {"history": torch.rand(n, 6, 512, generator=generator),
-                    "goal": torch.rand(n, 512, generator=generator),
-                    "depth": torch.rand(n, 6, generator=generator),
-                    "offsets": torch.rand(n, 6, generator=generator),
-                    "label": torch.arange(n) % 2}
-
-        train, validation = features(12), features(6)
-        model, rows = fit_head(train, validation, seed=0, device="cpu", epochs=2)
-        self.assertEqual(len(rows), 2)
-        probability = predict_advance([model, model], validation, device="cpu")
-        self.assertEqual(probability.shape, (2, 6))
-        self.assertTrue(((probability >= 0) & (probability <= 1)).all())
-        again, _ = fit_head(train, validation, seed=0, device="cpu", epochs=2)
-        np.testing.assert_allclose(predict_advance([again], validation, device="cpu")[0],
-                                   probability[0], atol=1e-6)
 
 
 if __name__ == "__main__":

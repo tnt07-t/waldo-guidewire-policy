@@ -1,37 +1,26 @@
-"""Image edits, masks and scores for ``notebooks/preprocessing.ipynb``.
+"""Image preprocessing techniques shown in ``notebooks/preprocessing.ipynb``.
 
-The notebook asks two questions about the Group 1 CNN-GRU (frozen ResNet-18
-features plus a small trained head):
-
-1. Does it pick up the guidewire ("needle"): its darkness, contrast, color?
-2. Does it know where the wire tip is, relative to the arteries and target?
-
-This module holds what those tests share: grayscale structure masks, wire
-and vessel edits with matched controls, contrast edits, goal-marker edits,
-case-consistent augmentation, an encode-and-predict harness around the
-frozen encoder, and label-free and label-based scores.
+Pure image operations on raw cases, with no model involved: grayscale
+structure masks, wire and vessel edits with matched controls, region and
+contrast edits, goal-marker edits, and case-consistent augmentation.
 
 Masks come from morphological black top-hats (Zana and Klein 2001), not
-ground truth, so the notebook gates every masking result on a visual check.
-Removed structures are filled with the grey closing, a plausible local
-background, instead of a constant patch, so edits stay close to real images
-(Fong and Vedaldi 2017). Every edit is compared with a matched control: the
-same per-pixel change moved away from the structure.
+ground truth, so the notebook shows them for a visual check. Removed
+structures are filled with the grey closing, a plausible local background,
+instead of a constant patch, so edits stay close to real images (Fong and
+Vedaldi 2017). A matched control applies the same per-pixel change away from
+the structure.
 
-Edited images feed the unchanged model preparation in
-``guidewire/data/preprocessing.py``. Real images, masks, features and
-per-case results stay on Perlmutter; ``tests/test_image_probes.py`` checks
-this module on invented inputs.
+Real images and masks stay on Perlmutter; ``tests/test_image_probes.py``
+checks this module on invented inputs.
 """
 
 import math
 import random
 
 import numpy as np
-import torch
 from PIL import Image, ImageEnhance, ImageOps
 from scipy import ndimage
-from torch.utils.data import DataLoader, Dataset
 
 from guidewire.data.preprocessing import CONTEXT_FILL
 
@@ -40,7 +29,6 @@ WIRE_WINDOW = 11
 # Wider window for contrast-filled vessels; tune it with the notebook's visual check.
 VESSEL_WINDOW = 41
 WIRE_EDITS = ("remove", "darken", "invert", "red")
-FEATURE_KEYS = ("history", "goal", "depth", "offsets", "label", "index")
 
 
 # --- Pixel arrays -------------------------------------------------------------
@@ -534,307 +522,3 @@ def augment_case(case, params, *, wire_mask_options=None):
     edited = edit_images(case, apply)
     edited["goal_xy"] = goal_xy
     return edited
-
-
-# --- Encoding and the trained head --------------------------------------------
-
-class EditedCases(Dataset):
-    """Raw cases -> optional ``edit(case, index)`` -> ``prepare.prepare_case`` -> tensors.
-
-    Edits run inside DataLoader workers, so any randomness must be seeded
-    from ``index`` to stay reproducible.
-    """
-
-    def __init__(self, cases, prepare, edit=None):
-        self.cases = cases
-        self.prepare = prepare
-        self.edit = edit
-
-    def __len__(self):
-        return len(self.cases)
-
-    def __getitem__(self, index):
-        case = self.cases[index]
-        if self.edit is not None:
-            case = self.edit(case, index)
-        prepared = self.prepare.prepare_case(case)
-        return {
-            "history": prepared["history"],
-            "goal": prepared["goal"],
-            "depth": torch.tensor(case["depth_relative_mm"], dtype=torch.float32),
-            "offsets": torch.tensor(case["history_offsets_s"], dtype=torch.float32),
-            "label": torch.tensor(case["label"], dtype=torch.long),
-            "index": torch.tensor(index, dtype=torch.long),
-        }
-
-
-@torch.no_grad()
-def encode_cases(cnn, cases, prepare, *, device, edit=None, batch_size=8, num_workers=4):
-    """Frozen-encoder features for (optionally edited) cases, as CPU tensors.
-
-    Keys match ``train.extract_features`` plus "index" (position in ``cases``).
-    """
-    loader = DataLoader(EditedCases(cases, prepare, edit), batch_size=batch_size,
-                        shuffle=False, num_workers=num_workers)
-    parts = {key: [] for key in FEATURE_KEYS}
-    cnn.eval()
-    for batch in loader:
-        parts["history"].append(cnn(batch["history"].to(device)).cpu())
-        parts["goal"].append(cnn(batch["goal"].to(device)).cpu())
-        for key in ("depth", "offsets", "label", "index"):
-            parts[key].append(batch[key])
-    features = {key: torch.cat(value) for key, value in parts.items()}
-    for key in ("history", "goal"):
-        if not torch.isfinite(features[key]).all():
-            raise ValueError("Frozen encoder returned non-finite {} features".format(key))
-    return features
-
-
-@torch.no_grad()
-def encode_images(cnn, prepare, images, *, device, centers=None, batch_size=32):
-    """[N, 512] features for single images; ``centers`` gives each goal_xy for wire crops."""
-    tensors = [prepare.prepare_image(image)["tensor"] if centers is None
-               else prepare.prepare_image(image, center)["tensor"]
-               for image, center in zip(images, centers or [None] * len(images))]
-    cnn.eval()
-    return torch.cat([cnn(torch.stack(tensors[i:i + batch_size]).to(device)).cpu()
-                      for i in range(0, len(tensors), batch_size)])
-
-
-def concat_features(*parts):
-    """Stack feature dicts from ``encode_cases`` along the case axis."""
-    return {key: torch.cat([part[key] for part in parts]) for key in parts[0]}
-
-
-def subset_features(features, positions):
-    """Rows ``positions`` of every tensor in a feature dict."""
-    positions = torch.as_tensor(positions, dtype=torch.long)
-    return {key: value[positions] for key, value in features.items()}
-
-
-def fit_head(train, validation, *, seed, device, config="light", epochs=None,
-             shuffle_labels=False):
-    """Train one CNN-GRU head on cached features the way ``train.run`` does.
-
-    Same seeding, model construction, metadata statistics, class weights and
-    optimizer. ``pretrained=False`` skips the weight download only: the
-    unused ResNet draws the same random numbers either way. Returns the
-    trained model (eval mode) and its per-epoch rows.
-    """
-    from guidewire.cnn_gru import train as trainer
-    from guidewire.cnn_gru.model import CNNGRUModel
-
-    settings = dict(trainer.REGULARIZATION_CONFIGS[config])
-    if epochs is not None:
-        settings["epochs"] = epochs
-    random.seed(seed)
-    torch.manual_seed(seed)
-    model = CNNGRUModel(pretrained=False, dropout=settings["dropout"],
-                        feature_noise=settings["feature_noise"]).to(device)
-    keys = ("history", "goal", "depth", "offsets", "label")
-    data = {name: {key: part[key].to(device, copy=True) for key in keys}
-            for name, part in (("train", train), ("validation", validation))}
-    if shuffle_labels:
-        data["train"]["label"] = trainer.shuffled_labels(data["train"]["label"], seed)
-    model.encoder.set_metadata_stats(data["train"]["depth"], data["train"]["offsets"])
-    result = trainer.train_model(model, data["train"], data["validation"],
-                                 epochs=settings["epochs"], batch_size=16, lr=1e-3,
-                                 weight_decay=settings["weight_decay"], grad_clip=1.0,
-                                 seed=seed, log=lambda line: None)
-    model.eval()
-    return model, result["rows"]
-
-
-@torch.no_grad()
-def predict_advance(models, features, *, device, batch_size=256):
-    """P(ADVANCE) as a float numpy array [n_models, N]."""
-    rows = []
-    for model in models:
-        model.eval()
-        probabilities = []
-        for i in range(0, len(features["label"]), batch_size):
-            batch = {key: features[key][i:i + batch_size].to(device)
-                     for key in ("history", "depth", "offsets", "goal")}
-            probabilities.append(model.forward_features(
-                batch["history"], batch["depth"], batch["offsets"], batch["goal"])[:, 1].cpu())
-        rows.append(torch.cat(probabilities).numpy())
-    return np.stack(rows)
-
-
-# --- Scores -------------------------------------------------------------------
-
-def balanced_accuracy(probability, labels, threshold=0.5):
-    """Mean per-class recall of ``probability >= threshold``; NaN with no labels."""
-    labels = np.asarray(labels)
-    predicted = np.asarray(probability) >= threshold
-    recalls = [np.mean(predicted[labels == label] == bool(label))
-               for label in (0, 1) if np.any(labels == label)]
-    return float(np.mean(recalls)) if recalls else math.nan
-
-
-def roc_auc(scores, labels):
-    """Rank ROC AUC (ties count half); NaN with one class."""
-    scores, labels = np.asarray(scores, dtype=float), np.asarray(labels)
-    positive, negative = scores[labels == 1], scores[labels == 0]
-    if len(positive) == 0 or len(negative) == 0:
-        return math.nan
-    return float((positive[:, None] > negative[None, :]).mean()
-                 + 0.5 * (positive[:, None] == negative[None, :]).mean())
-
-
-def paired_episode_interval(clean, edited, labels, episodes, *, repeats=1000, seed=0):
-    """95% episode-bootstrap interval of the balanced-accuracy change (edited - clean).
-
-    Whole episodes are resampled, the same ones for clean and edited, and the
-    change is averaged over models. It is conditional on the trained heads.
-    """
-    labels, episodes = np.asarray(labels), np.asarray(episodes)
-    groups = [np.flatnonzero(episodes == episode) for episode in np.unique(episodes)]
-    if len(groups) < 2:
-        return None
-    rng, deltas = np.random.default_rng(seed), []
-    for _ in range(repeats):
-        rows = np.concatenate([groups[i] for i in rng.integers(len(groups), size=len(groups))])
-        if len(np.unique(labels[rows])) < 2:
-            continue
-        deltas.append(np.mean([balanced_accuracy(e[rows], labels[rows])
-                               - balanced_accuracy(c[rows], labels[rows])
-                               for c, e in zip(clean, edited)]))
-    return np.quantile(deltas, [0.025, 0.975]).tolist() if deltas else None
-
-
-def prediction_change(clean, edited, labels, episodes, *, repeats=1000, seed=0):
-    """How an edit moves the same heads' predictions on the same cases.
-
-    ``clean`` and ``edited`` are P(ADVANCE) arrays [n_models, N]. Flip rate
-    and |dP| need no labels, so they stay meaningful when the clean model is
-    at chance; accuracy and AUC are averaged over models.
-    """
-    clean, edited = np.atleast_2d(clean), np.atleast_2d(edited)
-    if clean.shape != edited.shape:
-        raise ValueError("clean and edited predictions must have one shape")
-    labels = np.asarray(labels)
-    result = {
-        "flip_rate": float(((clean >= 0.5) != (edited >= 0.5)).mean()),
-        "mean_abs_dp": float(np.abs(edited - clean).mean()),
-        "mean_dp": float((edited - clean).mean()),
-        "bal_acc_clean": float(np.mean([balanced_accuracy(p, labels) for p in clean])),
-        "bal_acc_edited": float(np.mean([balanced_accuracy(p, labels) for p in edited])),
-        "auc_clean": float(np.mean([roc_auc(p, labels) for p in clean])),
-        "auc_edited": float(np.mean([roc_auc(p, labels) for p in edited])),
-    }
-    result["delta_bal_acc"] = result["bal_acc_edited"] - result["bal_acc_clean"]
-    result["delta_bal_acc_95"] = paired_episode_interval(clean, edited, labels, episodes,
-                                                         repeats=repeats, seed=seed)
-    return result
-
-
-def l2(a, b):
-    """L2 distance between two feature vectors (any shape, flattened)."""
-    return float(torch.linalg.vector_norm(torch.as_tensor(a) - torch.as_tensor(b)))
-
-
-def sensitivity_ratio(base, edited, controls):
-    """Feature change of the edit over the mean change of its matched controls.
-
-    Above 1: the features react more to the structure than to the same pixel
-    change elsewhere. None when there are no controls or they change nothing.
-    """
-    if len(controls) == 0:
-        return None
-    control = float(np.mean([l2(base, c) for c in controls]))
-    return None if control < 1e-8 else l2(base, edited) / control
-
-
-def grouped_folds(groups, n_splits):
-    """Episode-grouped cross-validation folds (no episode in train and test)."""
-    from sklearn.model_selection import GroupKFold
-
-    groups = np.asarray(groups)
-    n_splits = min(n_splits, len(np.unique(groups)))
-    if n_splits < 2:
-        raise ValueError("need at least two groups")
-    return list(GroupKFold(n_splits=n_splits).split(np.zeros(len(groups)), groups=groups))
-
-
-def probe_offsets(x, offsets, groups, *, n_splits=5, shuffles=20, seed=0):
-    """Episode-grouped ridge probe from features to (dx, dy) pixel offsets.
-
-    Returns the mean Euclidean error of the probe, of predicting the training
-    fold's mean offset, and of the same probe on shuffled targets; and the
-    Spearman correlation between predicted and true distance. A probe that is
-    not clearly below both baselines has not found the offset in the features.
-    """
-    from scipy.stats import spearmanr
-    from sklearn.linear_model import RidgeCV
-    from sklearn.pipeline import make_pipeline
-    from sklearn.preprocessing import StandardScaler
-
-    x, offsets = np.asarray(x, dtype=float), np.asarray(offsets, dtype=float)
-    folds = grouped_folds(groups, n_splits)
-
-    def cross_validate(targets):
-        predicted = np.zeros_like(targets)
-        mean_error = np.zeros(len(targets))
-        for train, test in folds:
-            model = make_pipeline(StandardScaler(), RidgeCV(alphas=np.logspace(-1, 5, 13)))
-            predicted[test] = model.fit(x[train], targets[train]).predict(x[test])
-            mean_error[test] = np.linalg.norm(targets[train].mean(axis=0) - targets[test], axis=1)
-        return predicted, mean_error
-
-    predicted, mean_error = cross_validate(offsets)
-    rng = np.random.default_rng(seed)
-    shuffled = []
-    for _ in range(shuffles):
-        target = offsets[rng.permutation(len(offsets))]
-        shuffled.append(np.linalg.norm(cross_validate(target)[0] - target, axis=1).mean())
-    distance_corr = spearmanr(np.linalg.norm(predicted, axis=1),
-                              np.linalg.norm(offsets, axis=1)).correlation
-    return {"n": len(offsets),
-            "probe_px": float(np.linalg.norm(predicted - offsets, axis=1).mean()),
-            "mean_offset_px": float(mean_error.mean()),
-            "shuffled_px": float(np.mean(shuffled)),
-            "distance_spearman": float(distance_corr)}
-
-
-def nearest_neighbor_context(features, episodes, labels):
-    """Cosine nearest neighbor of each case among the others.
-
-    ``same_episode`` is how often the neighbor comes from the same episode,
-    against ``same_episode_chance`` for a random neighbor: far above chance
-    means the features mostly encode the scene, which a head can memorize.
-    ``label_agreement`` uses the nearest neighbor from another episode, which
-    is the transferable signal, against ``label_chance``.
-    """
-    x = torch.as_tensor(features, dtype=torch.float64).reshape(len(episodes), -1)
-    x = x / torch.linalg.vector_norm(x, dim=1, keepdim=True).clamp_min(1e-12)
-    similarity = (x @ x.T).numpy()
-    episodes, labels = np.asarray(episodes), np.asarray(labels)
-    same = episodes[:, None] == episodes[None, :]
-    if same.all():
-        raise ValueError("need at least two episodes")
-    np.fill_diagonal(similarity, -np.inf)
-    neighbor = similarity.argmax(axis=1)
-    other = np.where(same, -np.inf, similarity).argmax(axis=1)
-    n = len(episodes)
-    shares = np.bincount(labels, minlength=2) / n
-    return {"same_episode": float(np.mean(episodes[neighbor] == episodes)),
-            "same_episode_chance": float(np.mean((same.sum(axis=1) - 1) / (n - 1))),
-            "label_agreement": float(np.mean(labels[other] == labels)),
-            "label_chance": float(np.sum(shares ** 2))}
-
-
-def offset_map(offsets, values, *, bin_size, radius):
-    """Mean of ``values`` binned by (dx, dy) offsets within ``radius`` pixels.
-
-    Returns (means [n, n] with NaN for empty bins, counts [n, n], edges);
-    rows are dy and columns dx, from negative to positive.
-    """
-    offsets, values = np.asarray(offsets, dtype=float), np.asarray(values, dtype=float)
-    half = int(math.ceil(radius / bin_size))
-    edges = np.arange(-half, half + 1) * float(bin_size)
-    sums, _, _ = np.histogram2d(offsets[:, 1], offsets[:, 0], bins=(edges, edges), weights=values)
-    counts, _, _ = np.histogram2d(offsets[:, 1], offsets[:, 0], bins=(edges, edges))
-    with np.errstate(invalid="ignore", divide="ignore"):
-        means = np.where(counts > 0, sums / counts, np.nan)
-    return means, counts, edges
