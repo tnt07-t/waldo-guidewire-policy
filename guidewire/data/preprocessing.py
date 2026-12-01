@@ -102,13 +102,17 @@ class DINOv2Preprocessor:
         self.mean = torch.tensor(MEAN, dtype=torch.float32).view(3, 1, 1)
         self.std = torch.tensor(STD, dtype=torch.float32).view(3, 1, 1)
 
+    def preview_image(self, image):
+        """Return the model's RGB preview and geometry before normalization."""
+        return fit_square(image.convert("RGB"), self.size, self.padding_rgb)
+
     def prepare_image(self, image):
         """Return a normalized [3,H,W] tensor, RGB preview, and geometry.
 
         Preview pixels are exactly those converted to the model tensor. The
         geometry uses Pillow's (width, height) convention; padding is L,T,R,B.
         """
-        preview, geometry = fit_square(image.convert("RGB"), self.size, self.padding_rgb)
+        preview, geometry = self.preview_image(image)
         # A writable byte copy avoids sharing storage with the Pillow image.
         pixels = torch.frombuffer(bytearray(preview.tobytes()), dtype=torch.uint8)
         # Pillow stores [height,width,RGB]; PyTorch expects [RGB,height,width].

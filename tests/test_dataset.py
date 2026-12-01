@@ -75,6 +75,17 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual([dataset[i]["row_index"] for i in range(len(dataset))], [0, 2])
         self.assertEqual(len(self.dataset(partition="test")), 0)
 
+    def test_goal_and_latest_read_only_the_two_selected_images(self):
+        dataset = self.dataset()
+        record = dataset.records[dataset.indices[0]]
+        for path in record["paths"][1:-1] + record["clean_paths"]:
+            (self.root / path).unlink()
+
+        goal, latest, xy = dataset.read_goal_and_latest(0)
+        self.assertEqual(goal.getpixel((0, 0)), 20)
+        self.assertEqual(latest.getpixel((0, 0)), 26)
+        self.assertEqual(xy, (8.25, 4.75))
+
     def test_color_images_are_not_converted(self):
         Image.new("RGBA", (17, 19), (11, 22, 33, 44)).save(
             self.root / "row2-image0.png")

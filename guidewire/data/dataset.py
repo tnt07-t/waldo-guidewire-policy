@@ -73,12 +73,25 @@ class GuidewireDataset:
                 )
             ) from exc
 
-    def __getitem__(self, index):
+    def _image_record(self, index):
         row_index = self.indices[operator.index(index)]
         record = self.records[row_index]
-        paths = record["paths"]
-        if len(paths) != 7:
+        if len(record["paths"]) != 7:
             raise ValueError("Expected goal plus six history paths")
+        if len(record["goal_xy"]) != 2:
+            raise ValueError("Expected goal_xy to hold two coordinates")
+        return row_index, record
+
+    def read_goal_and_latest(self, index):
+        """Read the marked goal, newest history image, and native goal coordinates."""
+        row_index, record = self._image_record(index)
+        paths = record["paths"]
+        goal = self._read_image(paths[0], row_index)
+        latest = self._read_image(paths[-1], row_index)
+        return goal, latest, tuple(record["goal_xy"])
+
+    def __getitem__(self, index):
+        row_index, record = self._image_record(index)
         depth = record["depth_relative_mm"]
         time = record["history_offsets_s"]
         if len(depth) != 6 or len(time) != 6:
@@ -86,16 +99,13 @@ class GuidewireDataset:
         clean_paths = record["clean_paths"]
         if len(clean_paths) != 7:
             raise ValueError("Expected goal plus six history clean paths")
-        goal_xy = record["goal_xy"]
-        if len(goal_xy) != 2:
-            raise ValueError("Expected goal_xy to hold two coordinates")
         # paths[0] is the marked goal; paths[1:] are oldest-to-newest history.
-        images = [self._read_image(path, row_index) for path in paths]
+        images = [self._read_image(path, row_index) for path in record["paths"]]
         return {
             "goal": images[0],
             # clean_paths[0] is the same goal frame without the target marking.
             "goal_raw": self._read_image(clean_paths[0], row_index),
-            "goal_xy": list(goal_xy),
+            "goal_xy": list(record["goal_xy"]),
             "history": images[1:],
             "depth_relative_mm": list(depth),
             "history_offsets_s": list(time),
