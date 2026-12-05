@@ -34,22 +34,24 @@ Stop when one of these holds:
 
 ## Ledger
 
-"Written" means the code exists and was read against the review. Nothing below has been run yet.
+"Written" means the code exists and was read against the review. Owner-reported aggregates are summarised in [PREPROCESSING_PHASE1_REVIEW.md](PREPROCESSING_PHASE1_REVIEW.md) §6.5.
+
+**Settings supported so far (not frozen into phase 1 defaults until row 8):** prefer **all boxes**, `SHIFT_PAD = 2`, `TEXT_PIXELS = 30`, dye `c = 0.0343` / cutoff `0.0610` (audit partial). **Do not set `WIRE_CHOICE` yet** — preliminary leader on 11 tune tips is `strongest, clean stop`.
 
 | Review item | Notebook section | State | Waiting for |
 |---|---|---|---|
-| 7.1 row 1, cleaning | 1b | Written | Run |
-| 7.1 row 1, dye audit | 2 | Written | Run, judgements |
-| 7.1 row 2, hand marks | 3 | Written | 50 marks |
-| 7.1 row 3, wire rules and two-sided rejections | 4, 4a, 4b | Written | Marks, judgements |
-| 7.1 row 3, holdout once | 4c | Written | Fixed choice |
+| 7.1 row 1, cleaning | 1b | Owner-run; keep all boxes | — |
+| 7.1 row 1, dye audit | 2 | Partial: 30/76 judged (pairs 95.5%, low–high 100%) | Optional remaining judgements |
+| 7.1 row 2, hand marks | 3 | **17/50** (11 tune, 6 holdout; 16 visible tip, 1 empty revisit) | Remaining 33 marks |
+| 7.1 row 3, wire rules and two-sided rejections | 4, 4a, 4b | Preliminary table on 11 tune tips; clean-stop leads | Full tune marks, then judgements |
+| 7.1 row 3, holdout once | 4c | Written | Fixed `WIRE_CHOICE` after full tune |
 | 7.1 row 4, vessels and paired subtraction | 5, 5a | Written | Run, inspection |
 | 7.1 row 5, crop coverage | 6 | Written | Marks |
 | 7.1 row 6, segmenter | 7 | Written | 20 visible tune tips, GPU |
 | 7.1 row 7, frozen probe | 10b | Written | GPU run |
 | 7.1 row 8, integrate and rerun phase 1 | 11 (status only) | Not started | Verified choices from rows 1-7 |
-| 7.2 shift, padding, cursor, text box, covered share | 1a-1c | Written | Run |
-| 7.3 clean-stop rule, both ends, no-wire answer | 4, 4b, 6 | Written | Marks |
+| 7.2 shift, padding, cursor, text box, covered share | 1a-1c | Owner-run; max shift 2 px; pad 2; text box kept | — |
+| 7.3 clean-stop rule, both ends, no-wire answer | 4, 4b, 6 | Clean-stop looks best on n=11; `NO_WIRE_BELOW` unset | More marks (incl. wire-free if any) |
 | 7.4 crop decision rule | 6 | Written | All planned marks |
 | 7.5 gate, feathering, colour test, views, null edit | 8, 8a | Written | Wire choice, marks |
 | 7.6 transplant and null transplant | 9a | Written | Donor marks |
@@ -58,7 +60,8 @@ Stop when one of these holds:
 | 7.6 matched control crops | 9d | Written | Wire and vessel choices |
 | 7.7 first input set and top-hat measurement | 10a, 10b | Written | Marks, GPU run |
 | 7.7 difference channel | None | Deferred by the review | Motion and brightness handling |
-| 8, questions 1-6 | 1a, 6, 10c, 11 | Written | Runs above |
+| 8, question 1 (overlay shift) | 1a | Answered: max 2 px | — |
+| 8, questions 2-6 | 6, 10c, 11 | Written | Runs / marks above |
 
 ## Choices that differ from a literal reading
 
@@ -82,6 +85,8 @@ Sections waiting for marks print `blocked`.
 Set `WIRE_CHOICE`, `NO_WIRE_BELOW` and `VESSEL_CHOICE` in their cells after reading the tables, then run sections 8 and 9.
 Set `RUN_PROBE = True` for section 10 in a GPU session.
 
+Resume marking from `$PSCRATCH/waldo-explorations/tip_marks_split0.csv` (shared with explorations). Do not set `EVALUATE_HOLDOUT = True` until `WIRE_CHOICE` is final on the full tune set.
+
 ## Iterations
 
 | Iteration | Found | Result |
@@ -89,3 +94,6 @@ Set `RUN_PROBE = True` for section 10 in a GPU session.
 | 1 | Operations and notebook missing | Written |
 | 2 | Control crops probed at the wrong size, silent occlusion drops, vessel baseline mismatch, worker pool forked after CUDA | Fixed |
 | 3 | No new gap in a re-read of the changed cells (9c, 10b, 10c, vessel helpers). Static checks only: cell structure, empty outputs, module names | Waiting on the owner |
+| 4 | Owner reported explorations §1a/1b aggregates (all boxes preferred); review §6.1 and this ledger updated locally | Waiting on the owner (phase 2 §1–§2 next) |
+| 5 | Owner reported phase 2 §0–§1 complete and §2 dye audit 30/76; review §6.5 + ledger updated locally | Waiting on the owner |
+| 6 | Owner reported marks 17/50 and preliminary wire table (clean-stop leads on 11 tune tips); review §6.5 + ledger updated locally | Waiting on the owner (finish marks; then lock wire choice) |

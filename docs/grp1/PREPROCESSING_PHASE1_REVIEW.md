@@ -1,13 +1,13 @@
 # Preprocessing phase 1 and follow-up experiments
 
-This review covers training split 0 in [the phase 1 notebook](../../notebooks/preprocessing_phase_1.ipynb) and [the explorations notebook](../../notebooks/preprocessing_explorations.ipynb). Sections 2–5 preserve the phase 1 evidence. Section 6 records the follow-up results, and section 7 sets out the next comparisons. Only aggregate results and qualitative observations are included, following [DATASET.md](../DATASET.md).
+This review covers training split 0 in [the phase 1 notebook](../../notebooks/preprocessing_phase_1.ipynb), [the explorations notebook](../../notebooks/preprocessing_explorations.ipynb) and [the phase 2 notebook](../../notebooks/preprocessing_phase_2.ipynb). Sections 2–5 preserve the phase 1 evidence. Section 6 records the follow-up results (explorations, then phase 2), and section 7 sets out the next comparisons. Only aggregate results and qualitative observations are included, following [DATASET.md](../DATASET.md).
 
 ## 1. Summary
 
 | Question | What the evidence supports | Next decision |
 |---|---|---|
-| H1. Can we remove overlays without losing the wire? | Keep flattening, the edge margin and the 7 px top-hat as baselines. Whole boxes cover visible icons and lettering in the examples. Residual filter response around the boxes is unmeasured. | Compare phase 1, automatic boxes and all boxes on the same episodes. |
-| H2. Can we identify dye and locate the wire tip? | The dye cutoff splits visually similar frames and sometimes reverses their apparent dye ordering. Wire variants reduce some obvious errors, but they still select bone or follow a vessel past the wire. | Check dye rankings within episodes and compare wire predictions with independent tip marks. No wire variant has won. |
+| H1. Can we remove overlays without losing the wire? | Keep flattening, the edge margin, `SHIFT_PAD = 2` and the 7 px top-hat. Prefer **all boxes**: phase 2 leftover ratio 6.34 → 0.69 with elsewhere fixed at 0.056; measured overlay shift ≤ 2 px (never hit the 4 px cap). Fair cursor counts outside all boxes stayed ~736. Warning text is rare (2/76); extreme crops looked safe. | Keep all boxes + pad 2. Dye audit can stay at 30/76 unless vessels need a fuller undyed-reference rate. |
+| H2. Can we identify dye and locate the wire tip? | Dye ranking (30/76): pairs 95.5%, low-vs-high 100%. Tip marks **17/50** (11 tune + 6 holdout; 16 visible tip, 1 empty pending revisit). On 11 visible-tip tune cases, **strongest + clean stop** leads (median 12 px; 7/11 within 25 px); phase 1 was mostly wrong structure (median ~478 px). | Finish the remaining marks before locking `WIRE_CHOICE` or running holdout. Do not treat n=11 as final. |
 | H3. Can we recover vessels near the goal? | Across 76 episodes, goal hits rose from 9% to 86% with all four changes. On 31 eligible episodes, response subtraction roughly halved the mask area while retaining an aggregate hit rate of 87%. | Inspect what subtraction removes and test percentile `c` plus hysteresis together. |
 | H4. How much context does the policy need? | A 768 px goal crop held about 57% of the fallback detector’s predicted tips. True tip coverage and any benefit for action prediction remain open. | Measure crop coverage on hand marks, then compare crop and wider-context inputs on the same episode folds. |
 
@@ -30,7 +30,7 @@ Limits:
 - All three example cases are labelled ADVANCE.
   No RETRACT case was looked at in sections 1, 2, 3, 5, 6 or 7.
 - The three farthest-tip cases were selected because their *false* tip was far away, so they are not a random sample.
-- Four printed outputs were not supplied: the static pixel counts, the cursor counts, the dye scores and the transplant labels.
+- Explorations section 1a/1b later supplied band widths, box coverage and the three-way leftover/cursor table (see §6.1). Dye scores and transplant labels from phase 1 were still not supplied for that earlier review pass.
 - The phase 1 observations and the follow-up aggregates came from supplied outputs. Neither notebook was rerun for this review.
 
 ## 3. Status at the end of phase 1
@@ -240,13 +240,25 @@ A prediction change would come from altered anatomy, and no change would say not
 
 ### 6.1 H1. Overlay boxes look well placed
 
-Across three example frames, the automatic boxes covered most of the eye icon and parts of the control symbols and logo. Manual additions covered remaining visible outlines and lettering. The visible distal wire stayed clear in those examples. The warning-text strip still needs a frame with visible warning text to verify its extent. The displayed orange border shows the configured margin. The measured band widths and fraction of frame covered were not supplied.
+Across three example frames, the automatic boxes covered most of the eye icon and parts of the control symbols and logo. Manual additions covered remaining visible outlines and lettering. The visible distal wire stayed clear in those examples. The warning-text strip still needs a frame with visible warning text to verify its extent. The displayed orange border shows the configured margin.
 
-Section 1b had no reported output. Its three-way comparison measures the near-overlay and elsewhere top-hat responses, their ratio, and cursor pixels. A falling ratio is informative if the near-overlay response falls while the elsewhere response stays comparable. Expanding the boxes also excludes more pixels from the cursor count, so a lower cursor count alone cannot establish better cleaning.
+**Section 1a aggregates (explorations, split 0, one newest history frame per episode).** Dark-band widths on the mean frame were left 14, right 1, top 16, bottom 13 px (configured margin 15). Eight automatic boxes; none dropped as too large. Boxes covered 5.54% of the frame (static pixels alone 0.27%).
+
+**Section 1b three-way cleaning (76 episodes, medians).** Elsewhere response stayed 0.056 in every setup, so the ratio change is driven by the near-overlay residual falling. Prefer **all boxes** (auto + manual).
+
+| Setup | Near overlays | Elsewhere | Ratio | Cursor px |
+|---|---:|---:|---:|---:|
+| Phase 1 | 0.355 | 0.056 | 6.37 | 5828 |
+| Automatic boxes | 0.318 | 0.056 | 5.45 | 1161 |
+| All boxes | 0.037 | 0.056 | 0.70 | 283 |
+
+A lower cursor count alone would be ambiguous, because a larger mask excludes more pixels from the cursor rule. Here `near` falls while `elsewhere` is unchanged, so the ratio drop supports better cleaning, not only a smaller measurement region. Phase 2 §1 repeats this comparison with padding and a fixed-area cursor metric; see §6.5.
 
 ### 6.2 H2. Dye threshold and wire selection
 
-The new dye score is the share of usable pixels above a vesselness threshold at a common `c`. The history histogram had no clear valley at the Otsu cutoff near 0.061. Most plotted goal scores were above it. Among the eight history frames selected closest to the cutoff, a frame just below it showed clearer branching than a frame just above it. Moving the cutoff cannot correct that pair’s ordering. These deliberately borderline examples establish a failure mode. Its prevalence elsewhere and the accuracy of within-episode ranking remain unknown. Catheter and bone edges are plausible contributors to the score.
+The new dye score is the share of usable pixels above a vesselness threshold at a common `c`. The history histogram had no clear valley at the Otsu cutoff near 0.061. Most plotted goal scores were above it. Among the eight history frames selected closest to the cutoff, a frame just below it showed clearer branching than a frame just above it. Moving the cutoff cannot correct that pair’s ordering. These deliberately borderline examples establish a failure mode. Catheter and bone edges are plausible contributors to the score.
+
+Phase 2 blind ranking (first 30 of 76 episodes; full table in §6.5) finds within-episode order mostly agrees with the score (95.5% of comparable pairs; low-vs-high always agreed when both ends were placeable). That does **not** measure accuracy of the hard cutoff. Histogram shape was not re-recorded in the phase 2 write-up.
 
 Across 267 cases the original catheter rule returned a nonempty mask in 267, and the two-sided rule retained one in 254 (95.1%). The 13 empty results could include either appropriate rejections or lost catheters. The run loaded zero nonempty tune tip marks, so section 4 skipped the accuracy ranking and displayed `+ depth + extend` by default. The gridded annotation image only shows that a frame is ready to mark.
 
@@ -287,15 +299,76 @@ Cleaning and dye handling together reduced border and overlay flags while leavin
 
 The crop plot contains a single curve for the unranked `+ depth + extend` variant. With the notebook’s 32 px inner margin, a 512 px goal-centred square holds tips within 224 px Chebyshev distance of the goal, and a 768 px square holds tips within 352 px. About 31% and 57% of predicted tips, respectively, met those limits (read from the plot). The earlier visual estimates came from six selected cases. Neither source establishes population coverage. A distant prediction could mean the true wire is far from the goal or the detector picked a different structure. No hand-mark coverage, segmenter comparison or frozen-probe results were supplied.
 
+### 6.5 Phase 2 notebook (owner run, split 0)
+
+Preflight: unit tests OK. Setup: 267 training cases, 76 episodes, 32 workers; labels 97 RETRACT / 170 ADVANCE. Outputs under `$PSCRATCH/waldo-phase2`.
+
+#### Cleaning (§1a–1c)
+
+**Overlay shift.** Clear alignment (correlation ≥ 0.5): 100% (76/76). Largest shift component: 0 px in 74% (56/76), 2 px in 26% (20/76); never 1, 3 or 4 px. Largest measured shift **2 px**, below the 4 px search cap — so `SHIFT_PAD = 2` matches the data. Dark-band widths matched explorations (L/R/T/B 14/1/16/13, margin 15). Eight automatic boxes; none dropped.
+
+**Three-way cleaning (padded boxes).** Elsewhere stayed 0.056. Prefer **all boxes**. Cursor pixels *outside all boxes* were essentially flat (~736), so the fair cursor metric does not improve further once overlays are boxed; the win is the near-overlay residual.
+
+| Setup | Near | Elsewhere | Ratio | Overlay share | All masked | Cursor outside all boxes |
+|---|---:|---:|---:|---:|---:|---:|
+| Phase 1 | 0.354 | 0.056 | 6.34 | 0.27% | 6.43% | 736 |
+| Automatic boxes | 0.298 | 0.056 | 5.06 | 1.91% | 7.64% | 736 |
+| All boxes | 0.037 | 0.056 | 0.69 | 4.59% | 10.24% | 735 |
+
+All boxes cover 5.83% of the frame. Example figures: overlays covered properly.
+
+**Warning-text box** (`TEXT_PIXELS = 30`). Episodes with visible text: 3% (2/76). Among text-free episodes, an automated wire *candidate* fell inside the box in 84% (62/74), but extreme crops (least/most text) showed no warning text with minimal anatomy and no visible wire-like line, or warning text with no visible anatomy. Vessel-candidate share inside the box was 7.00% of usable box pixels vs 10.44% of the whole frame. Keep the box; treat automated in-box wire candidates as noisy unless a visual check shows real wire.
+
+#### Dye audit (§2, partial)
+
+`c = 0.0343`, Otsu cutoff `0.0610`, separation `0.70`. Histogram shape not recorded in this write-up. Blind low/mid/high audit on the **first 30 of 76** episodes:
+
+| Check | Result |
+|---|---|
+| Pairs ordered as the score says | 95.5% (63/66); 3 disagreements |
+| Low vs high per evaluable episode | 100% (22/22) |
+| Ambiguous frames | 18% (16/90) |
+| Episodes lacking a usable undyed reference | 3% (1/30) |
+
+Preliminary: within-episode ranking agrees closely with the score, especially least vs most dyed. This does not measure classification at the cutoff. Remaining judgements are optional unless a fuller “no usable undyed reference” rate is needed for vessel subtraction.
+
+#### Hand marks (§3, in progress)
+
+| Role | Label | Planned | Marked | Visible tip | No visible wire |
+|---|---|---:|---:|---:|---:|
+| tune | RETRACT | 13 | 5 | 5 | 0 |
+| tune | ADVANCE | 17 | 6 | 6 | 0 |
+| holdout | RETRACT | 7 | 2 | 1 | 1 |
+| holdout | ADVANCE | 13 | 4 | 4 | 0 |
+| **total** | | **50** | **17** | **16** | **1** |
+
+Tune 11/30 marked; holdout 6/20. One empty mark: a possible wire-like line was visible but the tip could not be identified confidently — revisit before treating it as confirmed wire-free. Holdout RETRACT has only 7 planned cases (below the notebook’s 8-case threshold for per-label reading). `NO_WIRE_BELOW` unset; visible-wire tune confidence span was about 0.022–0.082 (median 0.073) with **zero** marked wire-free tune cases so far, so no-wire performance is unmeasured.
+
+#### Wire tip errors on marks (§4b, preliminary — 11 visible-tip tune cases)
+
+All variants returned a tip on all 11. Wrong-structure errors fell from 6 (phase 1) to 1 (strongest). Adding **clean stop** cut wrong-end errors from 4 to 1. **Preliminary leader: `strongest, clean stop`** (median 12 px; within 10: 3/11; within 25: 7/11; right 7/11). Per label, that rule was right on 4/5 RETRACT and 3/6 ADVANCE. Depth/extend variants did not beat clean stop on this partial set. **Do not set `WIRE_CHOICE` or open holdout until the full tune set is marked.**
+
+| Variant | Median px | Within 10 | Within 25 | Right | Wrong end | Past/short | Wrong structure |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Phase 1 | 478 | 9% | 9% | 1 | 0 | 4 | 6 |
+| Clean + dye | 436 | 9% | 9% | 1 | 0 | 4 | 6 |
+| Two-sided catheter | 436 | 9% | 18% | 2 | 0 | 4 | 5 |
+| Strongest | 193 | 9% | 36% | 4 | 4 | 2 | 1 |
+| Strongest, depth end | 26 | 18% | 45% | 5 | 3 | 2 | 1 |
+| Strongest, clean stop | 12 | 27% | 64% | 7 | 1 | 2 | 1 |
+| + extend | 26 | 18% | 45% | 5 | 3 | 2 | 1 |
+| + depth | 215 | 0% | 18% | 2 | 2 | 2 | 5 |
+| + depth + extend | 215 | 9% | 27% | 3 | 1 | 2 | 5 |
+
 ## 7. Proposals
 
 ### 7.1 Order of work
 
 | Priority | Comparison | What to record or decide |
 |---|---|---|
-| 1 | Finish the section 1b cleaning comparison and audit dye scores across episodes | Report residual responses and masked area. Check low, middle and high scores within each episode with scores hidden, then overlay the pixels counted. Record ambiguous frames and episodes lacking a usable reference. |
-| 2 | Annotate the planned 50 cases, one per episode, without predictions (30 tune, 20 holdout) | Mark the tip first, then several points back along visible wire. Record an empty mark if no wire is visible. Check representation of both action labels. |
-| 3 | Compare wire rules on identical tune cases, including phase 1 and depth with and without extension | Inspect the 13 two-sided rejections. Separate choosing the wrong structure from choosing the wrong end. Report missing tips, median error and fractions within 10 and 25 px. Ten visible tune tips unlock the table. Use the full tune set for selection and evaluate the fixed choice once on holdout. |
+| 1 | Finish the section 1b cleaning comparison and audit dye scores across episodes | **Cleaning: done.** **Dye audit: 30/76** — optional to finish; ranking already strong on the first 30. |
+| 2 | Annotate the planned 50 cases, one per episode, without predictions (30 tune, 20 holdout) | **In progress: 17/50** (11 tune, 6 holdout; 16 visible tip). Finish marks; revisit the uncertain empty mark; watch holdout RETRACT thinness (7 planned). |
+| 3 | Compare wire rules on identical tune cases, including phase 1 and depth with and without extension | **Preliminary on 11 tune tips:** leader `strongest, clean stop`. Recompute on full tune; inspect two-sided rejections; set `WIRE_CHOICE` once; evaluate holdout once. |
 | 4 | Compare percentile `c` plus hysteresis with all four changes on the same 76 episodes | Report goal hits, chance, mask area and nominally undyed area. On the 31 matched pairs, inspect removed pixels and individual gained/lost hits, especially where reference frames contain visible branches. |
 | 5 | Measure crop coverage on hand marks and predicted tips from the very same cases | Report counts, denominators and 95% intervals by crop size. Check coverage by action label. Use section 7.4 to decide between a goal crop alone and additional context. |
 | 6 | With at least 20 visible tune tips, compare the segmenter against the rule on the same cases | Use five folds within the tune episodes. Keep in mind that the rule was selected on those marks. Decide whether more annotation is worthwhile. |
@@ -308,22 +381,22 @@ Set `RERUN_WIRE = True` in the explorations notebook after changing an earlier s
 
 ### 7.2 Overlays and cleaning
 
-- Use whole boxes as the main mask and the spread mask as a backup.
-- Pad the boxes enough to absorb a 2 px shift, and measure the shift by aligning the icons across episodes.
-- Run the cursor detector only outside the boxes, and report cursor pixels per frame.
-- Confirm that the warning-text box does not cover anatomy in episodes without the text.
-- The boxes hide some real tube and anatomy, so report the covered share of the frame.
+- Use whole boxes as the main mask and the spread mask as a backup. **Decision: all boxes.**
+- Pad the boxes enough to absorb a 2 px shift, and measure the shift by aligning the icons across episodes. **Measured max shift 2 px; keep `SHIFT_PAD = 2`.**
+- Run the cursor detector only outside the boxes, and report cursor pixels per frame. Phase 2’s fixed-area “cursor outside all boxes” was flat across setups (~736); do not treat total-cursor drops from a larger mask as extra evidence.
+- Confirm that the warning-text box does not cover anatomy in episodes without the text. **Extreme crops looked safe; automated in-box wire candidates are common and should not override the visual check.**
+- The boxes hide some real tube and anatomy, so report the covered share of the frame (**5.83%** with pad in phase 2).
 
 ### 7.3 Wire and tip
 
-- Use strongest-piece selection as a compact-mask baseline. Compare its tip errors and cross-episode repeats with the catheter and depth variants.
-- Compare the variants on the hand marks before adding more rules.
+- Use strongest-piece selection as a compact-mask baseline. Compare its tip errors and cross-episode repeats with the catheter and depth variants. **Partial marks: strongest already beats catheter/phase 1 on structure errors.**
+- Compare the variants on the hand marks before adding more rules. **Wait for full tune before locking a choice.**
 - Add one end-selection rule that is not in the explorations: the proximal end is the one with a faint continuation of the wire, and the distal end stops cleanly.
-  Compare it with the depth-motion rule.
+  Compare it with the depth-motion rule. **On n=11, clean stop leads depth end (7 vs 5 right; median 12 vs 26 px).**
 - Report distances to both ends, so the survey bounds the answer even when the end is wrong.
-- Allow "no wire" as an answer, and score it against the cases marked as having no visible wire.
+- Allow "no wire" as an answer, and score it against the cases marked as having no visible wire. **Still blocked:** no wire-free tune marks yet; `NO_WIRE_BELOW` unset.
 - Check that the marked set contains enough RETRACT cases.
-  One case per episode does not guarantee it.
+  One case per episode does not guarantee it. **Holdout RETRACT planned count is already below 8.**
 - If no variant is good enough, use the segmenter result to decide whether more marks are worth placing.
 
 ### 7.4 Crop choice
@@ -366,10 +439,10 @@ Compare a **768 px full-resolution crop** with 512 px and goal crop plus context
 
 ## 8. Open questions
 
-1. Is the overlay really shifted between episodes?
+1. Is the overlay really shifted between episodes? **Mostly answered (phase 2 §1a):** clear alignments show 0 px in 74% and 2 px in 26%; max measured 2 px; never hit the 4 px search cap.
 2. What is the tip-to-goal distance on the hand marks, for each label?
 3. Does the wire stay the strongest structure in RETRACT cases and in heavily dyed frames?
-4. How often is no undyed frame available in a case?
+4. How often is no undyed frame available in a case? **Partial (phase 2 §2, 30 episodes):** 1/30 audited episodes lacked a usable undyed reference; finish the remaining judgements before quoting a full-rate.
 5. Do the cases near 820-840 px in the old survey share a structure or an episode?
 6. Does a correct wire mask change predictions at all, once null edits are subtracted?
 
