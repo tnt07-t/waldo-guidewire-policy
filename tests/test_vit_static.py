@@ -2,6 +2,7 @@
 import json
 import os
 from pathlib import Path
+from threading import Event
 import tempfile
 import unittest
 from unittest.mock import Mock, patch
@@ -12,7 +13,7 @@ from guidewire.encoders.vit import DINOv2Encoder
 from guidewire.vit_policy.vit_static import ViTStaticHead
 from guidewire.vit_policy.vit_gru_debug import freeze_and_snapshot, verify_frozen
 from guidewire.vit_policy.vit_gru_train import (CONFIG, evaluate, extract, load_checkpoint, main, resolve_config,
-                           save_checkpoint, selected_config, train_fresh)
+                           save_checkpoint, selected_config, train_fresh, validation_inputs)
 from test_vit_gru_train import inputs
 
 
@@ -199,6 +200,41 @@ class StaticTests(unittest.TestCase):
         self.assertTrue(all(not p.requires_grad and p.grad is None for p in backbone.parameters()))
         with self.assertRaises(TimeoutError):
             extract((dataset,), prepare, encoder, model=self.config['model'], seconds=1, clock=iter([0, 2]).__next__)
+
+    def test_parallel_preparation_keeps_partition_order_and_odd_tail(self):
+        second_read = Event()
+
+        class Dataset:
+            indices = [2, 0, 1]
+            records = [dict(label=row % 2, depth_relative_mm=[row] * 5 + [0],
+                            history_offsets_s=[-5, -4, -3, -2, -1, 0]) for row in range(3)]
+
+            def __len__(self):
+                return len(self.indices)
+
+            def read_goal_and_latest(self, index):
+                if index == 0 and not second_read.wait(5):
+                    raise AssertionError('Second case did not run concurrently')
+                if index == 1:
+                    second_read.set()
+                row = self.indices[index]
+                return row, row + 10, (0, 0)
+
+        dataset = Dataset()
+        prepare = Mock()
+        prepare.prepare_image.side_effect = lambda image: {'tensor': torch.tensor([image])}
+        encoder = Mock()
+        encoder.encode_latest.side_effect = lambda goal, latest, **kw: {
+            'goal_features': goal, 'history_features': latest}
+        (histories, goals), = extract((dataset,), prepare, encoder, model=self.config['model'])
+        metadata, labels = validation_inputs(dataset, torch.ones(2))
+        for position, row in enumerate(dataset.indices):
+            self.assertEqual(goals[position].item(), row)
+            self.assertEqual(histories[position].item(), row + 10)
+            record = dataset.records[row]
+            self.assertEqual(labels[position].item(), record['label'])
+            self.assertEqual(metadata[position].tolist(),
+                             [list(pair) for pair in zip(record['depth_relative_mm'], record['history_offsets_s'])])
 
     def test_real_loader_full_view_and_shared_in_frame_crop(self):
         from PIL import Image

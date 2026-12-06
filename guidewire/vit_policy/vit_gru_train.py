@@ -4,6 +4,8 @@ Fresh initialization only. Checkpoints support evaluation, not training resume.
 """
 
 from guidewire.vit_policy._provenance import source_hashes
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing, nullcontext
 import argparse
 import hashlib
 import io
@@ -160,10 +162,32 @@ def check_partitions(train, validation):
         raise ValueError('Overlapping partition episodes')
 
 
+def _prepared_static_cases(dataset, prepare, goal_crop_size):
+    from guidewire.data.preprocessing import goal_crop
+
+    def prepare_case(index):
+        decode_start = time.perf_counter()
+        goal, latest, goal_xy = dataset.read_goal_and_latest(index)
+        prepare_start = time.perf_counter()
+        if goal_crop_size is not None:
+            if goal.size != latest.size:
+                raise ValueError('Goal and latest images must have identical dimensions for a shared crop')
+            goal, geometry = goal_crop(goal, goal_xy, goal_crop_size, mode='RGB', keep_in_frame=True)
+            latest = latest.crop(geometry['crop_box_ltrb'])
+        goal = prepare.prepare_image(goal)['tensor']
+        latest = prepare.prepare_image(latest)['tensor']
+        return goal, latest, prepare_start - decode_start, time.perf_counter() - prepare_start
+
+    # Limit decoded images and prepared tensors to a pair of cases at a time.
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        for first in range(0, len(dataset), 2):
+            indices = range(first, min(first + 2, len(dataset)))
+            yield from pool.map(prepare_case, indices)
+
+
 def extract(datasets, prepare, encoder, *, seconds=300, clock=time.monotonic, model='gru',
             goal_crop_size=None, timings=None):
     import torch
-    from guidewire.data.preprocessing import goal_crop
 
     if model not in ('gru', 'static_latest_goal_metadata', 'static_grid_goal_metadata'):
         raise ValueError('Unsupported extraction model')
@@ -174,43 +198,38 @@ def extract(datasets, prepare, encoder, *, seconds=300, clock=time.monotonic, mo
     decode_seconds = prepare_seconds = encode_seconds = 0.0
     for dataset in datasets:
         histories, goals = [], []
-        for index in range(len(dataset)):
-            if clock() - start >= seconds:
-                raise TimeoutError('extraction_time_limit')
-            if model == 'static_latest_goal_metadata':
-                decode_start = time.perf_counter()
-                goal, latest, goal_xy = dataset.read_goal_and_latest(index)
-                prepare_start = time.perf_counter()
-                if goal_crop_size is not None:
-                    if goal.size != latest.size:
-                        raise ValueError('Goal and latest images must have identical dimensions for a shared crop')
-                    goal, geometry = goal_crop(goal, goal_xy, goal_crop_size, mode='RGB', keep_in_frame=True)
-                    latest = latest.crop(geometry['crop_box_ltrb'])
-                goal = prepare.prepare_image(goal)['tensor']
-                latest = prepare.prepare_image(latest)['tensor']
-                encode_start = time.perf_counter()
-                feature = encoder.encode_latest(goal, latest, image_chunk_size=1)
-                decode_seconds += prepare_start - decode_start
-                prepare_seconds += encode_start - prepare_start
-            elif model == 'gru':
-                case = dataset[index]
-                prepared = prepare.prepare_case(case)
-                feature = encoder.encode(prepared['goal'], prepared['history'], image_chunk_size=1)
-            else:
-                case = dataset[index]
-                goal = prepare.prepare_image(case['goal'])['tensor']
-                latest = prepare.prepare_image(case['history'][-1])['tensor']
-                feature = encoder.encode_latest_grid(goal, latest, image_chunk_size=1)
-            # Encoder inference tensors cannot be saved for backward by the head.
-            # Clone outside inference mode; retain vectors/compact grids on CPU.
-            histories.append(feature['history_features'].detach().cpu().clone())
-            goals.append(feature['goal_features'].detach().cpu().clone())
-            if model == 'static_latest_goal_metadata':
-                encode_seconds += time.perf_counter() - encode_start
-            if clock() - start >= seconds:
-                raise TimeoutError('extraction_time_limit')
+        cases = (closing(_prepared_static_cases(dataset, prepare, goal_crop_size))
+                 if model == 'static_latest_goal_metadata' else nullcontext())
+        with cases as prepared_cases:
+            for index in range(len(dataset)):
+                if clock() - start >= seconds:
+                    raise TimeoutError('extraction_time_limit')
+                if model == 'static_latest_goal_metadata':
+                    goal, latest, decode_elapsed, prepare_elapsed = next(prepared_cases)
+                    encode_start = time.perf_counter()
+                    feature = encoder.encode_latest(goal, latest, image_chunk_size=1)
+                    decode_seconds += decode_elapsed
+                    prepare_seconds += prepare_elapsed
+                elif model == 'gru':
+                    case = dataset[index]
+                    prepared = prepare.prepare_case(case)
+                    feature = encoder.encode(prepared['goal'], prepared['history'], image_chunk_size=1)
+                else:
+                    case = dataset[index]
+                    goal = prepare.prepare_image(case['goal'])['tensor']
+                    latest = prepare.prepare_image(case['history'][-1])['tensor']
+                    feature = encoder.encode_latest_grid(goal, latest, image_chunk_size=1)
+                # Encoder inference tensors cannot be saved for backward by the head.
+                # Clone outside inference mode; retain vectors/compact grids on CPU.
+                histories.append(feature['history_features'].detach().cpu().clone())
+                goals.append(feature['goal_features'].detach().cpu().clone())
+                if model == 'static_latest_goal_metadata':
+                    encode_seconds += time.perf_counter() - encode_start
+                if clock() - start >= seconds:
+                    raise TimeoutError('extraction_time_limit')
         result.append((torch.stack(histories), torch.stack(goals)))
     if timings is not None and model == 'static_latest_goal_metadata':
+        # Worker durations overlap. The caller reports wall time as extraction_seconds.
         timings.update(decode_seconds=decode_seconds, prepare_seconds=prepare_seconds,
                        encode_and_transfer_seconds=encode_seconds)
     return result
