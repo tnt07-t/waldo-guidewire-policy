@@ -2,6 +2,8 @@
 
 This review covers training split 0 in [the phase 1 notebook](../../notebooks/preprocessing_phase_1.ipynb), [the explorations notebook](../../notebooks/preprocessing_explorations.ipynb) and [the phase 2 notebook](../../notebooks/preprocessing_phase_2.ipynb). Sections 2–5 preserve the phase 1 evidence. Section 6 records the follow-up results (explorations, then phase 2), and section 7 sets out the next comparisons. Only aggregate results and qualitative observations are included, following [DATASET.md](../DATASET.md).
 
+The 2026-12-06 rerun of the explorations notebook, with the resulting decisions and remaining work, is in [PREPROCESSING_EXPLORATIONS_FINDINGS.md](PREPROCESSING_EXPLORATIONS_FINDINGS.md); where the two disagree, that note is newer.
+
 ## 1. Summary
 
 | Question | What the evidence supports | Next decision |
