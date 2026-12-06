@@ -38,6 +38,12 @@ def resolve_config(config, **overrides):
         raise ValueError('Unsupported model')
     if resolved['model'] != 'gru' and resolved['architecture'] != 'late_goal':
         raise ValueError('GRU architecture selection is unavailable for the static model')
+    crop_size = resolved.get('goal_crop_size')
+    if crop_size is not None:
+        if resolved['model'] != 'static_latest_goal_metadata':
+            raise ValueError('Goal cropping is available only for static_latest_goal_metadata')
+        if type(crop_size) is not int or crop_size <= 0 or crop_size % 32:
+            raise ValueError('Goal crop size must be a positive multiple of 32')
     if resolved['optimizer'] not in ('Adam', 'AdamW'):
         raise ValueError('Unsupported optimizer')
     for key in ('lr', 'weight_decay', 'head_seconds', 'extraction_seconds', 'overall_seconds'):
@@ -62,10 +68,11 @@ def resolve_config(config, **overrides):
     return resolved
 
 
-def selected_config(model='gru', architecture='late_goal', optimizer=None, weight_decay=None):
+def selected_config(model='gru', architecture='late_goal', optimizer=None, weight_decay=None,
+                    *, goal_crop_size=None):
     """Static comparison uses the baseline Adam recipe; GRU defaults stay intact."""
     static = model in ('static_latest_goal_metadata', 'static_grid_goal_metadata')
-    return resolve_config(CONFIG, model=model, architecture=architecture,
+    return resolve_config(CONFIG, model=model, architecture=architecture, goal_crop_size=goal_crop_size,
                           optimizer=optimizer if optimizer is not None else ('Adam' if static else CONFIG['optimizer']),
                           weight_decay=weight_decay if weight_decay is not None else (0.0 if static else CONFIG['weight_decay']))
 
@@ -153,39 +160,59 @@ def check_partitions(train, validation):
         raise ValueError('Overlapping partition episodes')
 
 
-def extract(datasets, prepare, encoder, *, seconds=300, clock=time.monotonic, model='gru'):
+def extract(datasets, prepare, encoder, *, seconds=300, clock=time.monotonic, model='gru',
+            goal_crop_size=None, timings=None):
     import torch
+    from guidewire.data.preprocessing import goal_crop
+
     if model not in ('gru', 'static_latest_goal_metadata', 'static_grid_goal_metadata'):
         raise ValueError('Unsupported extraction model')
     start = clock()
     result = []
     if sum(map(len, datasets)) > 347:
         raise ValueError('Extraction case budget exceeded')
+    decode_seconds = prepare_seconds = encode_seconds = 0.0
     for dataset in datasets:
         histories, goals = [], []
         for index in range(len(dataset)):
             if clock() - start >= seconds:
                 raise TimeoutError('extraction_time_limit')
-            case = dataset[index]
-            if model == 'gru':
+            if model == 'static_latest_goal_metadata':
+                decode_start = time.perf_counter()
+                goal, latest, goal_xy = dataset.read_goal_and_latest(index)
+                prepare_start = time.perf_counter()
+                if goal_crop_size is not None:
+                    if goal.size != latest.size:
+                        raise ValueError('Goal and latest images must have identical dimensions for a shared crop')
+                    goal, geometry = goal_crop(goal, goal_xy, goal_crop_size, mode='RGB', keep_in_frame=True)
+                    latest = latest.crop(geometry['crop_box_ltrb'])
+                goal = prepare.prepare_image(goal)['tensor']
+                latest = prepare.prepare_image(latest)['tensor']
+                encode_start = time.perf_counter()
+                feature = encoder.encode_latest(goal, latest, image_chunk_size=1)
+                decode_seconds += prepare_start - decode_start
+                prepare_seconds += encode_start - prepare_start
+            elif model == 'gru':
+                case = dataset[index]
                 prepared = prepare.prepare_case(case)
                 feature = encoder.encode(prepared['goal'], prepared['history'], image_chunk_size=1)
             else:
-                # All six movement pairs are retained separately; only two images
-                # need normalization and encoding for this comparison.
+                case = dataset[index]
                 goal = prepare.prepare_image(case['goal'])['tensor']
                 latest = prepare.prepare_image(case['history'][-1])['tensor']
-                if model == 'static_grid_goal_metadata':
-                    feature = encoder.encode_latest_grid(goal, latest, image_chunk_size=1)
-                else:
-                    feature = encoder.encode_latest(goal, latest, image_chunk_size=1)
+                feature = encoder.encode_latest_grid(goal, latest, image_chunk_size=1)
             # Encoder inference tensors cannot be saved for backward by the head.
             # Clone outside inference mode; retain vectors/compact grids on CPU.
             histories.append(feature['history_features'].detach().cpu().clone())
             goals.append(feature['goal_features'].detach().cpu().clone())
+            if model == 'static_latest_goal_metadata':
+                encode_seconds += time.perf_counter() - encode_start
             if clock() - start >= seconds:
                 raise TimeoutError('extraction_time_limit')
         result.append((torch.stack(histories), torch.stack(goals)))
+    if timings is not None and model == 'static_latest_goal_metadata':
+        timings.update(decode_seconds=decode_seconds, prepare_seconds=prepare_seconds,
+                       encode_and_transfer_seconds=encode_seconds)
     return result
 
 
@@ -347,7 +374,8 @@ def run_worker(args):
     from guidewire.data.preprocessing import CHECKPOINT, DINOv2Preprocessor
     from guidewire.encoders.vit import DINOv2Encoder
     torch.set_num_threads(2)
-    config = selected_config(args.model, args.architecture, args.optimizer, args.weight_decay)
+    config = selected_config(args.model, args.architecture, args.optimizer, args.weight_decay,
+                             goal_crop_size=args.goal_crop_size)
     # Only train/validation are instantiated; test images remain reserved.
     train = GuidewireDataset(args.data_dir, split_position=config['split_position'], partition='train')
     validation = GuidewireDataset(args.data_dir, split_position=config['split_position'], partition='validation')
@@ -366,13 +394,19 @@ def run_worker(args):
     # Later epochs reuse its outputs rather than encoding the images again.
     encoder = DINOv2Encoder(device=device)
     snapshot = freeze_and_snapshot(encoder.backbone)
+    crop_size = config.get('goal_crop_size')
+    timings = {}
     start = time.monotonic()
     features = extract((train, validation), DINOv2Preprocessor(), encoder,
-                       seconds=config['extraction_seconds'], model=config['model'])
+                       seconds=config['extraction_seconds'], model=config['model'],
+                       goal_crop_size=crop_size, timings=timings)
     extraction_seconds = time.monotonic()-start
     verify_frozen(encoder.backbone, snapshot)
+    preparation = 'Existing full-view 518-square DINOv2Preprocessor; no augmentation'
+    if crop_size is not None:
+        preparation = f'Shared {crop_size}-square in-frame RGB goal crop, then 518-square DINOv2Preprocessor; no augmentation'
     context = dict(config=config, head=head_description(make_head(config)), checkpoint=CHECKPOINT,
-                   preparation='Existing full-view 518-square DINOv2Preprocessor; no augmentation',
+                   preparation=preparation,
                    metadata_scale_depth_time=scales.tolist(), metadata_scaling='training population std; no centering',
                    train_rows=list(train.indices), validation_rows=list(validation.indices),
                    code_sha256=source_hashes(('vit_gru_train.py', 'vit_gru.py', 'vit_static.py', 'vit_grid.py', 'vit_gru_debug.py', 'vit.py', 'preprocessing.py', 'dataset.py')),
@@ -388,6 +422,8 @@ def run_worker(args):
     verify_frozen(encoder.backbone, snapshot)
     result.update(encoder_unchanged=True, extraction_seconds=extraction_seconds,
                   peak_cuda_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.type=='cuda' else None)
+    if timings:
+        result['extraction_stages_seconds'] = timings
     save_json(args.output_dir, 'summary.json', result)
     return 0 if result['status']=='completed' else 2
 
@@ -404,10 +440,13 @@ def main(argv=None):
                         default=config['architecture'], help='Goal at classifier only, or also at every GRU step')
     parser.add_argument('--optimizer', choices=('Adam', 'AdamW'), default=None, help='Default: AdamW for GRU; Adam for static')
     parser.add_argument('--weight-decay', type=float, default=None, help='Default: 0.01 for GRU; 0 for static')
+    parser.add_argument('--goal-crop-size', type=int,
+                        help='In-frame RGB crop size in native pixels for static_latest_goal_metadata (default: full view)')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
-        config = selected_config(args.model, args.architecture, args.optimizer, args.weight_decay)
+        config = selected_config(args.model, args.architecture, args.optimizer, args.weight_decay,
+                                 goal_crop_size=args.goal_crop_size)
     except ValueError as error:
         parser.error(str(error))
     if not os.environ.get('SLURM_JOB_ID') or not os.environ.get('PSCRATCH') or args.data_dir is None:
@@ -428,12 +467,14 @@ def main(argv=None):
     start = time.monotonic()
     # Parent process can stop the worker even if a native call/download hangs.
     # This terminates the worker, NOT the Slurm allocation; release that separately.
-    code, timeout = supervise([sys.executable, '-B', '-m', 'guidewire.vit_policy.vit_gru_train', '--worker',
-                              '--data-dir', str(args.data_dir), '--output-dir', str(args.output_dir),
-                              '--device', args.device, '--model', config['model'],
-                              '--architecture', config['architecture'],
-                              '--optimizer', config['optimizer'],
-                              '--weight-decay', str(config['weight_decay'])], seconds=config['overall_seconds'])
+    command = [sys.executable, '-B', '-m', 'guidewire.vit_policy.vit_gru_train', '--worker',
+               '--data-dir', str(args.data_dir), '--output-dir', str(args.output_dir),
+               '--device', args.device, '--model', config['model'],
+               '--architecture', config['architecture'], '--optimizer', config['optimizer'],
+               '--weight-decay', str(config['weight_decay'])]
+    if args.goal_crop_size is not None:
+        command.extend(['--goal-crop-size', str(args.goal_crop_size)])
+    code, timeout = supervise(command, seconds=config['overall_seconds'])
     path = args.output_dir/'summary.json'
     result = json.loads(path.read_text()) if path.exists() else {}
     if timeout or code:

@@ -4,7 +4,7 @@ import os
 from pathlib import Path
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import torch
 
@@ -176,11 +176,17 @@ class StaticTests(unittest.TestCase):
         encoder = DINOv2Encoder(backbone=backbone)
         snapshot = freeze_and_snapshot(backbone)
         prepare = DINOv2Preprocessor()
-        # Deliberately unusable earlier images prove that the static path never prepares them.
-        case = dict(goal=Image.new('RGB', (8, 8), (100, 0, 0)),
-                    history=[object()] * 5 + [Image.new('RGB', (8, 8), (0, 100, 0))])
+        class Dataset:
+            def __len__(self):
+                return 2
+
+            def read_goal_and_latest(self, index):
+                return (Image.new('RGB', (8, 8), (100, 0, 0)),
+                        Image.new('RGB', (8, 8), (0, 100, 0)), (4, 4))
+
+        dataset = Dataset()
         with patch.object(prepare, 'prepare_image', wraps=prepare.prepare_image) as prep:
-            features = extract(([case] * 2, [case] * 2), prepare, encoder, model=self.config['model'])
+            features = extract((dataset, dataset), prepare, encoder, model=self.config['model'])
         self.assertEqual(prep.call_count, 8)
         self.assertEqual(backbone.images, 8)  # two, rather than seven, images per case
         self.assertEqual(features[0][0].shape, (2, 1, 384))
@@ -192,18 +198,68 @@ class StaticTests(unittest.TestCase):
         verify_frozen(backbone, snapshot)
         self.assertTrue(all(not p.requires_grad and p.grad is None for p in backbone.parameters()))
         with self.assertRaises(TimeoutError):
-            extract(([case],), prepare, encoder, model=self.config['model'], seconds=1, clock=iter([0, 2]).__next__)
+            extract((dataset,), prepare, encoder, model=self.config['model'], seconds=1, clock=iter([0, 2]).__next__)
+
+    def test_real_loader_full_view_and_shared_in_frame_crop(self):
+        from PIL import Image
+        from guidewire.data.dataset import GuidewireDataset
+        from guidewire.data.preprocessing import DINOv2Preprocessor
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            goal = Image.new('RGB', (64, 48), 'blue')
+            latest = Image.new('RGB', (64, 48), 'green')
+            goal.putpixel((62, 46), (255, 0, 0))
+            latest.putpixel((62, 46), (255, 255, 255))
+            goal.save(root / 'goal.png')
+            latest.save(root / 'latest.png')
+            record = dict(paths=['goal.png'] + ['missing.png'] * 5 + ['latest.png'],
+                          clean_paths=['missing.png'] * 7, goal_xy=[62, 46],
+                          episode='episode', case_id='case', label=0,
+                          depth_relative_mm=[-5, -4, -3, -2, -1, 0],
+                          history_offsets_s=[-5, -4, -3, -2, -1, 0])
+            (root / 'cases.jsonl').write_text(json.dumps(record) + '\n')
+            (root / 'splits.json').write_text(json.dumps([dict(fold=0, train=[0], validation=[], test=[])]))
+            dataset = GuidewireDataset(root, split_position=0, partition='train')
+            prepare = DINOv2Preprocessor()
+            encoder = Mock()
+            encoder.encode_latest.return_value = dict(goal_features=torch.zeros(384),
+                                                      history_features=torch.zeros(1, 384))
+
+            for crop_size in (None, 32):
+                with self.subTest(crop_size=crop_size), patch.object(
+                        encoder, 'encode_latest', wraps=encoder.encode_latest) as encode:
+                    timings = {}
+                    extract((dataset,), prepare, encoder, model=self.config['model'],
+                            goal_crop_size=crop_size, timings=timings)
+                    encode.assert_called_once()
+                    for actual, image in zip(encode.call_args.args, (goal, latest)):
+                        if crop_size:
+                            image = image.crop((32, 16, 64, 48))
+                        self.assertTrue(torch.equal(actual, prepare.prepare_image(image)['tensor']))
+                    self.assertEqual(set(timings), {'decode_seconds', 'prepare_seconds',
+                                                    'encode_and_transfer_seconds'})
+                    self.assertTrue(all(value >= 0 for value in timings.values()))
+
+    def test_crop_size_is_only_supported_for_summary_static(self):
+        self.assertEqual(selected_config(self.config['model'], goal_crop_size=768)['goal_crop_size'], 768)
+        for model, invalid_size in [('gru', 768), ('static_grid_goal_metadata', 768),
+                                    (self.config['model'], 767), (self.config['model'], 0)]:
+            with self.subTest(model=model, invalid_size=invalid_size), self.assertRaises(ValueError):
+                selected_config(model, goal_crop_size=invalid_size)
 
     def test_cli_forwards_static_recipe_and_requires_fresh_output(self):
         with tempfile.TemporaryDirectory() as directory:
             root = Path(directory).resolve(); data = root / 'data'; data.mkdir()
             output = root / 'static-latest-goal-meta-h64-adam-wd0-split0-seed0-01'
-            command = ['--data-dir', str(data), '--output-dir', str(output), '--model', self.config['model']]
+            command = ['--data-dir', str(data), '--output-dir', str(output), '--model', self.config['model'],
+                       '--goal-crop-size', '768']
             with patch.dict(os.environ, PSCRATCH=str(root), SLURM_JOB_ID='synthetic'), patch(
                     'guidewire.vit_policy.vit_gru_train.supervise', return_value=(124, True)) as supervisor:
                 self.assertEqual(main(command), 124)
                 args = supervisor.call_args.args[0]
-                for flag, value in [('--model', self.config['model']), ('--optimizer', 'Adam'), ('--weight-decay', '0.0')]:
+                for flag, value in [('--model', self.config['model']), ('--optimizer', 'Adam'),
+                                    ('--weight-decay', '0.0'), ('--goal-crop-size', '768')]:
                     self.assertEqual(args[args.index(flag) + 1], value)
                 self.assertEqual(supervisor.call_args.kwargs['seconds'], 600)
                 self.assertEqual(json.loads((output / 'summary.json').read_text())['status'], 'overall_time_limit')
