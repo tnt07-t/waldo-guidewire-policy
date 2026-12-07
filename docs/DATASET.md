@@ -61,7 +61,7 @@ printf "Preprocessing review installed. Backup directory %s\n" "$backup"
 '
 ```
 
-Open `notebooks/vit_goal_crop_in_frame.ipynb` in the existing project kernel. Restart the kernel before running setup. If your clone is outside `~/waldo-tip-pilot`, set `repo` in cell 1 to your clone’s absolute path. The notebook defaults to `$PSCRATCH/CS5470_FinalProject/shorthorizon2`. If your verified scratch copy lives elsewhere under `$PSCRATCH`, set `DATA_DIR` in cell 1 to its path. The notebook checks for `cases.jsonl` and `splits.json`.
+Open `notebooks/vit_goal_crop_in_frame.ipynb` in the existing project kernel. Restart the kernel before running setup. Cell 1 finds the checkout by walking up from the notebook's folder, so open the notebook from inside your clone. The notebook defaults to `$PSCRATCH/CS5470_FinalProject/shorthorizon2`. If your verified scratch copy lives elsewhere under `$PSCRATCH`, set `DATA_DIR` in cell 1 to its path. The notebook checks for `cases.jsonl` and `splits.json`.
 
 Run the setup and first comparison to see the marked goal and `f6` originals with the crop window overlaid, alongside their full-view and cropped 518 × 518 DINOv2 inputs. The in-frame notebook starts with a 768 × 768 window centered on each case’s goal, shifts it by the smallest amount needed on each axis to stay inside the frame, and applies that window to all seven RGB images. Both native dimensions must be at least 768 pixels. The setup reports the goal position in the crop and zero padding. Check whether the crop excludes the logo, retains the goal, physical tip and surrounding vessel context, and preserves alignment of shared landmarks. Run the optional earlier-history comparison if it helps you follow the wire.
 
