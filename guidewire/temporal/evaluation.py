@@ -20,6 +20,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from guidewire.data.preprocessing import IMAGE_FILTERS
 from guidewire.evaluation.probes import check_partitions, collect, metrics, episode_interval
 from guidewire.temporal.models import FeatureHead
 
@@ -62,13 +63,13 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest):
         if use_localization:
             history_images = [dataset._read_image(path, row) for path in record['paths'][1:]]
             crop_box = prepare.localize_crop_box(history_images, record['depth_relative_mm'])
-            goals.append(encode(image.crop(crop_box)))
+            goals.append(encode(prepare.filter_image(image).crop(crop_box)))
             if include_latest:
-                latest.append(encode(history_images[-1].crop(crop_box)))
+                latest.append(encode(prepare.filter_image(history_images[-1]).crop(crop_box)))
         else:
-            goals.append(encode(image))
+            goals.append(encode(prepare.filter_image(image)))
             if include_latest:
-                latest.append(encode(dataset._read_image(record['paths'][-1],row)))
+                latest.append(encode(prepare.filter_image(dataset._read_image(record['paths'][-1],row))))
         shared['metadata'].append(record['depth_relative_mm'] + record['history_offsets_s'])
         for key, source in (('y','label'),('episode','episode'),('case_id','case_id')):
             shared[key].append(record[source])
@@ -204,10 +205,11 @@ def benchmark(case, prepare, encoder, head, scale, device, *, warmup=5, repeats=
                     if use_localization else None)
         selected = ([] if head.kind == 'goal_metadata_mlp' else
                     [case["history"][-1]] if head.kind in ('latest_mlp','latest_goal_mlp') else case["history"])
-        goal_image = case["goal"].crop(crop_box) if crop_box is not None else case["goal"]
-        goal = prepare.prepare_image(goal_image)["tensor"]
-        frames = (torch.stack([prepare.prepare_image(f.crop(crop_box) if crop_box is not None else f)["tensor"]
-                               for f in selected])
+        def crop(image):
+            image = prepare.filter_image(image)
+            return image.crop(crop_box) if crop_box is not None else image
+        goal = prepare.prepare_image(crop(case["goal"]))["tensor"]
+        frames = (torch.stack([prepare.prepare_image(crop(f))["tensor"] for f in selected])
                   if selected else None)
         meta = torch.tensor(list(zip(case["depth_relative_mm"], case["history_offsets_s"])),
                             dtype=torch.float32, device=device).unsqueeze(0) / scale
@@ -286,6 +288,9 @@ def main(argv=None):
                         help='Training-only latest/goal per-column standardization; latest_goal_mlp only')
     parser.add_argument("--wire-localization", action="store_true",
                         help="Crop goal and history around the localized wire piece (notebook 08) before DINOv2 preprocessing")
+    for name in IMAGE_FILTERS:
+        parser.add_argument("--" + name.replace("_", "-"), action="store_true",
+                            help=f"Apply the {name.replace('_', ' ')} full-frame filter before DINOv2 preprocessing")
     parser.add_argument("--benchmark", action="store_true", help="Also time raw-case preparation + encoder + head")
     args = parser.parse_args(argv)
     if args.feature_normalization == 'standard' and (args.attention_sweep or set(args.models) != {'latest_goal_mlp'}):
@@ -326,8 +331,9 @@ def main(argv=None):
     snapshot = {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items()}
     args.output_dir.mkdir(parents=True, mode=0o700)
     write_json(args.output_dir / "status.json", {"status": "extracting"})
-    preprocessor = DINOv2Preprocessor(wire_localization=args.wire_localization)
-    if args.wire_localization:
+    image_filters = tuple(name for name in IMAGE_FILTERS if getattr(args, name))
+    preprocessor = DINOv2Preprocessor(wire_localization=args.wire_localization, image_filters=image_filters)
+    if preprocessor.needs_static_mask:
         preprocessor.fit_static_mask(datasets["train"])
     start = time.perf_counter()
     static_controls = not args.attention_sweep and set(args.models) <= {'latest_goal_mlp','goal_metadata_mlp','latest_mlp'}
@@ -351,7 +357,8 @@ def main(argv=None):
                   metadata_scaling="train-only population std; no centering",
                   metadata_scale=scale.cpu().tolist(),
                   preparation=("RGB wire-localized 512 crop -> 518 bicubic mean padding"
-                               if args.wire_localization else "RGB full-view 518 bicubic mean padding"),
+                               if args.wire_localization else "RGB full-view 518 bicubic mean padding")
+                              + "".join(" + " + name for name in image_filters),
                   encoder_weights="ResNet18_Weights.DEFAULT" if args.encoder == "resnet18" else "vit_small_patch14_dinov2.lvd142m")
     source_dir = Path(__file__).resolve().parents[2]
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source_dir, capture_output=True, text=True)
@@ -372,7 +379,8 @@ def main(argv=None):
               "source_hashes": {p: hashlib.sha256((source_dir / p).read_bytes()).hexdigest()
                                 for p in ("guidewire/temporal/models.py", "guidewire/temporal/evaluation.py", "guidewire/evaluation/probes.py",
                                           "guidewire/encoders/cnn.py", "guidewire/encoders/vit.py", "guidewire/data/preprocessing.py",
-                                          "guidewire/data/wire_localization.py", "guidewire/data/dataset.py")},
+                                          "guidewire/data/wire_localization.py", "guidewire/data/dataset.py",
+                                          *(f"guidewire/data/image_filters/{name}.py" for name in image_filters))},
               "extraction_seconds": extraction_seconds, "results": {}}
     predictions = {k: val_features[args.encoder][k].tolist() for k in ("case_id", "episode", "row_index", "y")}
     predictions["advance_probabilities"] = {}

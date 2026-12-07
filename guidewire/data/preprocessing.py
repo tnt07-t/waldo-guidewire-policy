@@ -23,6 +23,10 @@ STD = (0.229, 0.224, 0.225)
 IMAGE_KEYS = ("goal", "goal_raw", "history")
 WIRE_CHANNEL_MODES = ("raw", "enhanced")
 DIFFERENCE_MODES = ("median", "previous")
+# Optional full-frame filters (notebooks 05/06/07/09), applied in this order
+# before any wire crop. Each lives in guidewire/data/image_filters/<name>.py.
+IMAGE_FILTERS = ("masked_pixel_filling", "background_flattening",
+                 "wire_enhancement", "vessel_enhancement")
 # Context padding: the 8-bit gray nearest the average ImageNet channel mean.
 CONTEXT_FILL = round(sum(MEAN) / 3 * 255)
 
@@ -94,7 +98,8 @@ class DINOv2Preprocessor:
     so its normalized value is approximately (rather than exactly) zero.
     """
 
-    def __init__(self, size=518, *, wire_localization=False, static_mask=None, crop_size=512):
+    def __init__(self, size=518, *, wire_localization=False, static_mask=None, crop_size=512,
+                 image_filters=()):
         if type(size) is not int or size <= 0 or size % 14:
             raise ValueError("size must be a positive integer divisible by 14")
         if type(crop_size) is not int or crop_size <= 0:
@@ -103,6 +108,10 @@ class DINOv2Preprocessor:
         self.wire_localization = bool(wire_localization)
         self.static_mask = static_mask
         self.crop_size = crop_size
+        unknown = set(image_filters) - set(IMAGE_FILTERS)
+        if unknown:
+            raise ValueError(f"Unknown image filters: {sorted(unknown)}")
+        self.image_filters = tuple(name for name in IMAGE_FILTERS if name in image_filters)
         self.padding_rgb = tuple(round(value * 255) for value in MEAN)
         self.mean = torch.tensor(MEAN, dtype=torch.float32).view(3, 1, 1)
         self.std = torch.tensor(STD, dtype=torch.float32).view(3, 1, 1)
@@ -112,6 +121,17 @@ class DINOv2Preprocessor:
         from guidewire.data.wire_localization import fit_static_mask
         self.static_mask = fit_static_mask(dataset)
         return self.static_mask
+
+    @property
+    def needs_static_mask(self):
+        return self.wire_localization or bool(self.image_filters)
+
+    def filter_image(self, image):
+        """Apply the enabled full-frame filters; the raw image is returned unchanged if none."""
+        from importlib import import_module
+        for name in self.image_filters:
+            image = import_module(f"guidewire.data.image_filters.{name}").apply(image, self.static_mask)
+        return image
 
     def localize_crop_box(self, history, depth_relative_mm):
         """Return the wire-localized crop box (left, top, right, bottom)."""
@@ -153,12 +173,11 @@ class DINOv2Preprocessor:
             if self.wire_localization
             else None
         )
-        goal_image = case["goal"].crop(crop_box) if crop_box is not None else case["goal"]
-        history_images = (
-            [frame.crop(crop_box) for frame in case["history"]]
-            if crop_box is not None
-            else case["history"]
-        )
+        goal_image = self.filter_image(case["goal"])
+        history_images = [self.filter_image(frame) for frame in case["history"]]
+        if crop_box is not None:
+            goal_image = goal_image.crop(crop_box)
+            history_images = [frame.crop(crop_box) for frame in history_images]
         goal = self.prepare_image(goal_image)
         history = [self.prepare_image(frame) for frame in history_images]
         preparation = {
@@ -176,6 +195,8 @@ class DINOv2Preprocessor:
                 "wire_crop_size": self.crop_size,
                 "wire_crop_box_ltrb": crop_box,
             })
+        if self.image_filters:
+            preparation["image_filters"] = self.image_filters
         return assemble_case(case, goal, history, preparation)
 
 
