@@ -8,6 +8,23 @@ Read [experiment design and interpretation](GRU_TRIAL.md), [current handoff](GRU
 
 The historical experiment revision remains pinned at [`tran/vit-gru-debug` `5e4a97c`](https://github.com/tnt07-t/waldo-guidewire-policy/blob/5e4a97cbd02183524fa031bf4971d54f214c950a). PR #4 merged the package-compatible experimental runners and result-review tools into shared main at `afe882f`. Model selection remains open.
 
+## Current poster comparison — December 6
+
+Section 5.7 of preprocessing revision `bb54922` supersedes the earlier input proposal. The candidate uses raw 512-pixel crops of the unmarked goal and latest frame, together with metadata. Masks serve only as diagnostics.
+
+The local [poster notebook](../../notebooks/dino_poster_split0.ipynb) bundles the trainer from `11ad24c` and fits the same summary-static head separately for the candidate and the original marked full-frame baseline. Split 0 assigns 267 cases to training and 80 to validation, with 69 test cases reserved. The comparison changes both framing and marker visibility, so any validation difference measures their combined effect.
+
+Both arms and checkpoint reload passed locally with a stand-in encoder on four synthetic training cases and two validation cases. Tran’s terminal output confirmed that Perlmutter granted the allocation with an explicit GPU account, both arms completed, and the scheduler reported it was relinquishing the allocation. The earlier five-fold logistic-regression notebook is a separate experiment.
+
+| Split-0 validation input | Balanced accuracy | Accuracy | RETRACT recall (34 cases) | ADVANCE recall (46 cases) |
+| --- | ---: | ---: | ---: | ---: |
+| Full frame, marked goal | 61.1% | 65.0% | 35.3% (12/34) | 87.0% (40/46) |
+| Raw 512-pixel crop, unmarked goal | 61.1% | 66.3% | 26.5% (9/34) | 95.7% (44/46) |
+
+Both balanced accuracies round to 61.1%. The notebook displayed a crop-minus-full difference of −0.1 percentage points. The crop yielded four more correct ADVANCE predictions and three fewer correct RETRACT predictions. Results come from the supplied terminal output for one seed. Private run artifacts were not independently inspected. To distinguish the effect of cropping from the effect of removing the marker, the complementary conditions would be an unmarked full frame and a marked 512-pixel crop.
+
+The CPU-only [visual review notebook](../../notebooks/dino_poster_split0_review.ipynb) pages through all 267 training cases without training a model. Each case shows its action label and paired 518-pixel model inputs. Synthetic checks covered the first page, a partial final page, and a crop requiring padding. Visual review of the real cases on Perlmutter is pending.
+
 ## Preprocessing review and independent inspection — November 30–December 1
 
 For an existing Perlmutter clone, start with the [pinned setup and current notebook steps](../DATASET.md#run-the-first-crop-preview). The published review baseline is `8da1387`. The minimum-length and simulator-control mask trials below were implemented locally. Their status, settings, and verification limits are recorded here for follow-up.
