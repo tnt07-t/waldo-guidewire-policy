@@ -10,9 +10,9 @@ The historical experiment revision remains pinned at [`tran/vit-gru-debug` `5e4a
 
 ## Current poster comparison — December 6
 
-Section 5.7 of preprocessing revision `bb54922` supersedes the earlier input proposal. The candidate uses raw 512-pixel crops of the unmarked goal and latest frame, together with metadata. Masks serve only as diagnostics.
+The completed poster comparison follows the input proposal in section 5.7 of preprocessing revision `bb54922`. The crop arm uses raw 512-pixel goal-centered crops of the unmarked goal and latest frame, together with metadata. Masks serve only as diagnostics in this comparison.
 
-The local [poster notebook](../../notebooks/dino_poster_split0.ipynb) bundles the trainer from `11ad24c` and fits the same summary-static head separately for the candidate and the original marked full-frame baseline. Split 0 assigns 267 cases to training and 80 to validation, with 69 test cases reserved. The comparison changes both framing and marker visibility, so any validation difference measures their combined effect.
+The [poster notebook](../../notebooks/dino_poster_split0.ipynb) bundles the trainer from `11ad24c` and fits the same summary-static head separately for the crop arm and the original marked full-frame baseline. Split 0 assigns 267 cases to training and 80 to validation, with 69 test cases reserved. The comparison changes both framing and marker visibility, so any validation difference measures their combined effect.
 
 Both arms and checkpoint reload passed locally with a stand-in encoder on four synthetic training cases and two validation cases. Tran’s terminal output confirmed that Perlmutter granted the allocation with an explicit GPU account, both arms completed, and the scheduler reported it was relinquishing the allocation. The earlier five-fold logistic-regression notebook is a separate experiment.
 
@@ -23,7 +23,11 @@ Both arms and checkpoint reload passed locally with a stand-in encoder on four s
 
 Both balanced accuracies round to 61.1%. The notebook displayed a crop-minus-full difference of −0.1 percentage points. The crop yielded four more correct ADVANCE predictions and three fewer correct RETRACT predictions. Results come from the supplied terminal output for one seed. Private run artifacts were not independently inspected. To distinguish the effect of cropping from the effect of removing the marker, the complementary conditions would be an unmarked full frame and a marked 512-pixel crop.
 
-The CPU-only [visual review notebook](../../notebooks/dino_poster_split0_review.ipynb) pages through all 267 training cases without training a model. Each case shows its action label and paired 518-pixel model inputs. Synthetic checks covered the first page, a partial final page, and a crop requiring padding. Visual review of the real cases on Perlmutter is pending.
+The [poster visual review notebook](../../notebooks/dino_poster_split0_review.ipynb) remains available to diagnose clipping and compare the two historical input variants at 518 × 518. Review found that goal-centered crops can cut out the wire. Andrew’s coverage audit retained the marked tip with a 32-pixel margin in 5/30 tuning cases at 512 pixels, 17/30 at 768, and 23/30 at 1024. The 512-pixel goal-centered crop fails the requirement to keep the tip visible in every input.
+
+**Current review, December 7.** Every candidate model input must exclude the logo and show the physical wire tip. The [logo-free review notebook](../../notebooks/dino_poster_logo_free_review.ipynb) proposes a shared 768-pixel crop using the goal and the midpoint of the strongest detected wire segment from Andrew’s `bb54922` method. Wider alternatives trim the bottom or right edge. Follow the [dataset guide](../DATASET.md#current-input-review--december-7) to start on training positions 6–8 and review the remaining pairs. Confirm the goal marker and the physical tip in both 518 × 518 previews before accepting a pair. Leave cases without a verified pair pending. Training for this variant awaits the review.
+
+Synthetic verification used eight invented native-size cases. The default page rendered nine logo-free preview pairs at 518 × 518 per image. Invented traces that varied across episodes yielded detected midpoints. Two earlier fixtures with traces fixed across episodes exercised detector abstention and rendered the wider trims. Geometry checks confirmed in-frame bounds, goal retention and no logo overlap. They also confirmed wider trims after a missing midpoint and no candidate when the goal was inside the logo. The output-free notebook was copied to Perlmutter, and the byte count and checksum matched the source file. Perlmutter execution, real tip coverage, and model performance remain unverified.
 
 ## Preprocessing review and independent inspection — November 30–December 1
 

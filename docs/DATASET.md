@@ -1,6 +1,24 @@
 # Dataset
 
-## Current plan for goal-anchored crops on Perlmutter
+## Current input review — December 7
+
+Every candidate model input must show the physical guidewire tip and exclude the corner logo. In Andrew’s `bb54922` coverage check, goal-centered crops held the marked tip with a 32-pixel margin in 5/30 tuning cases at 512 pixels, 17/30 at 768, and 23/30 at 1024. Wire-centered crops held it in 27/30 at 512 and 28/30 at 768. Those native-pixel measurements motivate the new proposals. Review the final 518 × 518 inputs to verify actual visibility.
+
+From an existing Perlmutter clone, run these commands in the repository root to extract the output-free notebook from the review branch. The final command preserves an existing copy at the destination.
+
+```bash
+git fetch origin tran/data-preprocessing
+git archive FETCH_HEAD notebooks/dino_poster_logo_free_review.ipynb |
+  tar -xkf - --strip-components=1 -C "$HOME"
+```
+
+Open `~/dino_poster_logo_free_review.ipynb` on Perlmutter, select the project Python kernel with PyTorch, Pillow, NumPy, and SciPy, and use **Run All**. The default page shows training positions 6–8. To skim the full split, set `FIRST_CASE = 1` and `CASES_PER_PAGE = 8` in the last cell, then rerun that cell with `FIRST_CASE = 9`, `17`, and so on. The notebook uses `$PSCRATCH/CS5470_FinalProject/shorthorizon2` by default. Set `DATA_DIR` before starting the kernel if your copy uses another directory under `$PSCRATCH`.
+
+For each pair in the [logo-free review notebook](../notebooks/dino_poster_logo_free_review.ipynb), the marked goal is on the left and the latest frame is on the right. Review the detector-guided 768-pixel proposal when it fits and the wider bottom- or right-trimmed options. Confirm the physical tip in both images and the goal marker in the reference image. Leave cases without a verified pair pending. This workflow previews inputs before any training decision. Keep case-level outputs and notes on Perlmutter and share only aggregates.
+
+<a id="current-plan-for-goal-anchored-crops-on-perlmutter"></a>
+
+## Historical plan for goal-anchored crops on Perlmutter
 
 Proceed with manual crop review independently of detector research. Use the published notebook at `8da1387` for the crop review. Compare original and crop in **Training pages** (code cell 3), inspect flagged cases in cell 4, and use the manual annotation and crop/logo checks in cells 6 and 7. Check the goal, physical tip, visible wire, surrounding vessel context and crop boundary on clipped cases. Keep case-level data on Perlmutter and wait for Tran’s approval before scoring the paired full-view and crop inputs with the saved split-0 summary-static model.
 
