@@ -715,5 +715,40 @@ class PreprocessorFactoryTests(unittest.TestCase):
             self.build("--preprocessor", "wire", "--crop-size", "250")
 
 
+class WireLocalizationTests(unittest.TestCase):
+    def test_dinov2_wire_localization_centers_crop_on_recurring_wire(self):
+        # 200x200 bright background with a recurring 3 px dark vertical wire near (150, 120).
+        frames = []
+        for idx in range(6):
+            image = Image.new("RGB", (200, 200), (210, 210, 210))
+            draw = ImageDraw.Draw(image)
+            draw.rectangle((149, 95, 151, 145), fill=(30, 30, 30))
+            # Add a non-recurring decoy in only one frame far from the wire.
+            if idx == 5:
+                draw.rectangle((40, 40, 42, 95), fill=(20, 20, 20))
+            frames.append(image)
+        case = {
+            "goal": frames[-1].copy(),
+            "history": frames,
+            "depth_relative_mm": [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0],
+            "history_offsets_s": [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0],
+        }
+        prep = DINOv2Preprocessor(size=56, wire_localization=True, crop_size=80)
+        prepared = prep.prepare_case(case)
+        self.assertEqual(prepared["goal"].shape, (3, 56, 56))
+        self.assertEqual(prepared["history"].shape, (6, 3, 56, 56))
+        self.assertTrue(prepared["preparation"]["wire_localization"])
+        left, top, right, bottom = prepared["preparation"]["wire_crop_box_ltrb"]
+        self.assertEqual((right - left, bottom - top), (80, 80))
+        self.assertLessEqual(abs((left + right) / 2 - 150), 10)
+        self.assertLessEqual(abs((top + bottom) / 2 - 120), 10)
+
+    def test_dinov2_wire_localization_falls_back_to_center_when_no_wire(self):
+        frames = [Image.new("RGB", (120, 100), (180, 180, 180)) for _ in range(6)]
+        prep = DINOv2Preprocessor(size=56, wire_localization=True, crop_size=60)
+        box = prep.localize_crop_box(frames, [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0])
+        self.assertEqual(box, (30, 20, 90, 80))
+
+
 if __name__ == "__main__":
     unittest.main()

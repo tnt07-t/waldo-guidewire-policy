@@ -1,0 +1,543 @@
+"""Wire-piece localization from notebooks/results/08_wire_piece_localization.ipynb.
+
+Direct port of Technique 8: across all six cleaned history frames (f1 to f6),
+extract thin dark segments via 7 px black top-hat hysteresis that recur across
+history frames, select the strongest recurring segment by total top-hat
+response, and return a clamped 512x512 crop box centered on its geodesic
+midpoint (falling back to the frame center if no recurring piece is found).
+"""
+
+import heapq
+import math
+
+import numpy as np
+from scipy import ndimage
+
+
+NATIVE_SIZE = (1065, 1050)
+EDGE_MARGIN = 15
+STATIC_MAX_STD = 2.0 / 255.0
+CURSOR = {"level": 0.92, "min_pixels": 15, "max_pixels": 800, "max_extent": 48, "grow": 3}
+MANUAL_BOXES = {
+    "eye": (945, 20, 1026, 84),
+    "stopcocks": (900, 210, 1065, 282),
+    "circle icon": (1022, 243, 1065, 280),
+    "logo": (766, 970, 1065, 1050),
+    "warning text": (10, 1005, 475, 1050),
+}
+SHIFT_PAD = 2
+CROP_SIZE = 512
+
+WIRE_WINDOW = 7
+WIRE_BLUR = 0.7
+RELATIVE_WIRE = {
+    "high": 0.45,
+    "low": 0.20,
+    "faint_high": 0.16,
+    "faint_low": 0.08,
+    "min_contrast": 0.02,
+    "width_range": (2.0, 6.0),
+    "min_length": 20.0,
+    "min_elongation": 4.0,
+    "faint_length": 10.0,
+    "faint_elongation": 2.0,
+    "recur_radius": 8,
+    "min_support": 1,
+}
+EIGHT = np.ones((3, 3), dtype=bool)
+NEIGHBOURS = tuple(
+    (dy, dx, math.hypot(dy, dx))
+    for dy in (-1, 0, 1)
+    for dx in (-1, 0, 1)
+    if dy or dx
+)
+
+
+def gray_array(image):
+    """Pillow image -> float32 [H, W] grayscale in 0-1 (Pillow 'L' weights)."""
+    return np.asarray(image.convert("L"), dtype=np.float32) / 255.0
+
+
+def grey_closing(gray, window):
+    """Square grey closing: dark structures narrower than ``window`` filled in."""
+    if type(window) is not int or window < 3 or window % 2 == 0:
+        raise ValueError("window must be an odd integer of at least 3")
+    return ndimage.grey_closing(gray, size=(window, window), mode="nearest")
+
+
+def black_tophat(gray, window):
+    """closing - image: non-negative, large on dark structures narrower than ``window``."""
+    return np.maximum(grey_closing(gray, window) - gray, 0.0)
+
+
+def dilate(mask, pixels):
+    """Grow a boolean mask by ``pixels`` in every direction (square neighborhood)."""
+    if pixels <= 0:
+        return mask.copy()
+    return ndimage.maximum_filter(mask.astype(np.uint8), size=2 * pixels + 1) > 0
+
+
+def gaussian(array, sigma):
+    """Gaussian blur with edge replication."""
+    return ndimage.gaussian_filter(np.asarray(array, dtype=np.float32), sigma, mode="nearest")
+
+
+def label_pieces(mask):
+    """8-connected pieces: (labels, count)."""
+    return ndimage.label(mask, structure=EIGHT)
+
+
+def merged_options(defaults, options):
+    """``defaults`` updated by ``options``; unknown keys raise ValueError."""
+    options = dict(options or {})
+    unknown = sorted(set(options) - set(defaults))
+    if unknown:
+        raise ValueError("unknown options: {}".format(", ".join(unknown)))
+    return {**defaults, **options}
+
+
+def edge_mask(shape, margin=EDGE_MARGIN):
+    """True within ``margin`` px of the image border."""
+    if type(margin) is not int or margin < 0:
+        raise ValueError("margin must be a non-negative integer")
+    height, width = shape
+    if 2 * margin >= min(height, width):
+        raise ValueError("margin leaves no image")
+    mask = np.zeros((height, width), dtype=bool)
+    if margin:
+        mask[:margin] = mask[-margin:] = True
+        mask[:, :margin] = mask[:, -margin:] = True
+    return mask
+
+
+class StaticPixels:
+    """Running per-pixel spread of gray frames, for the fixed-overlay mask."""
+
+    def __init__(self):
+        self.count = 0
+        self.total = None
+        self.squares = None
+
+    def add(self, gray):
+        gray = np.asarray(gray, dtype=np.float64)
+        if self.total is None:
+            self.total = np.zeros_like(gray)
+            self.squares = np.zeros_like(gray)
+        elif gray.shape != self.total.shape:
+            raise ValueError("every frame must have one size")
+        self.total += gray
+        self.squares += gray * gray
+        self.count += 1
+
+    def std(self):
+        if self.count < 2:
+            raise ValueError("need at least two frames")
+        mean = self.total / self.count
+        return np.sqrt(np.maximum(self.squares / self.count - mean * mean, 0.0))
+
+    def mask(self, max_std=STATIC_MAX_STD, grow=2):
+        return dilate(self.std() <= max_std, grow)
+
+
+def cursor_mask(gray, *, level, min_pixels, max_pixels, max_extent, grow, exclude=None):
+    """Small compact near-white blobs (a light mouse cursor), grown over its outline."""
+    candidates = np.asarray(gray) >= level
+    if exclude is not None:
+        candidates &= ~exclude
+    labels, count = label_pieces(candidates)
+    if count == 0:
+        return np.zeros(candidates.shape, dtype=bool)
+    sizes = np.bincount(labels.ravel(), minlength=count + 1)
+    keep = np.zeros(count + 1, dtype=bool)
+    for index, box in enumerate(ndimage.find_objects(labels), start=1):
+        if box is None:
+            continue
+        extent = max(box[0].stop - box[0].start, box[1].stop - box[1].start)
+        keep[index] = min_pixels <= sizes[index] <= max_pixels and extent <= max_extent
+    return dilate(keep[labels], grow)
+
+
+def ignore_mask(gray, *, static=None, margin=EDGE_MARGIN, cursor=CURSOR):
+    """Pixels no filter may use: frame edge, fixed overlays, cursor."""
+    gray = np.asarray(gray)
+    mask = edge_mask(gray.shape, margin)
+    if static is not None:
+        if static.shape != gray.shape:
+            raise ValueError("static mask size must match the frame")
+        mask |= static
+    if cursor is not None:
+        mask |= cursor_mask(gray, exclude=mask, **merged_options(CURSOR, cursor))
+    return mask
+
+
+def smooth_fill(gray, mask, *, sigma=3.0, min_weight=0.05):
+    """``gray`` with masked pixels replaced by a Gaussian-weighted mean of unmasked neighbours."""
+    gray = np.asarray(gray, dtype=np.float32)
+    mask = np.asarray(mask, dtype=bool)
+    if mask.shape != gray.shape:
+        raise ValueError("mask size must match the image")
+    if not sigma > 0:
+        raise ValueError("sigma must be positive")
+    out = gray.copy()
+    if not mask.any():
+        return out
+    if mask.all():
+        raise ValueError("nothing outside the mask to fill from")
+    valid = (~mask).astype(np.float32)
+    values = gray * valid
+    todo = mask.copy()
+    limit = float(max(gray.shape))
+    sigma = float(sigma)
+    while True:
+        weight = gaussian(valid, sigma)
+        last = sigma >= limit
+        ready = todo & (weight > 0 if last else weight >= min_weight)
+        out[ready] = gaussian(values, sigma)[ready] / weight[ready]
+        todo &= ~ready
+        if not todo.any():
+            return out
+        if last:
+            out[todo] = float(gray[~mask].mean())
+            return out
+        sigma = min(2.0 * sigma, limit)
+
+
+def clean_frame(gray, ignore, *, sigma=3.0):
+    """``gray`` with ignored pixels refilled from their surroundings."""
+    return smooth_fill(gray, ignore, sigma=sigma)
+
+
+def overlay_boxes(static, edge, *, join=8, min_pixels=30, pad=6, max_share=0.03):
+    """Padded (left, top, right, bottom) boxes around static pieces off the frame edge."""
+    core = np.asarray(static, dtype=bool) & ~edge
+    height, width = core.shape
+    labels, _ = label_pieces(dilate(core, join))
+    boxes, dropped = [], []
+    for index, box in enumerate(ndimage.find_objects(labels), start=1):
+        ys, xs = np.nonzero(core[box] & (labels[box] == index))
+        if len(ys) < min_pixels:
+            continue
+        top, left = box[0].start + int(ys.min()), box[1].start + int(xs.min())
+        bottom, right = box[0].start + int(ys.max()) + 1, box[1].start + int(xs.max()) + 1
+        padded = (
+            max(0, left - pad),
+            max(0, top - pad),
+            min(width, right + pad),
+            min(height, bottom + pad),
+        )
+        area = (padded[2] - padded[0]) * (padded[3] - padded[1])
+        (dropped if area > max_share * core.size else boxes).append(padded)
+    return boxes, dropped
+
+
+def box_mask(shape, boxes):
+    """True inside any (left, top, right, bottom) box."""
+    mask = np.zeros(shape, dtype=bool)
+    for left, top, right, bottom in boxes:
+        mask[top:bottom, left:right] = True
+    return mask
+
+
+def wire_response(clean, ignore=None, *, window=WIRE_WINDOW, blur=WIRE_BLUR):
+    """Black top-hat of the lightly blurred cleaned frame; zero on ignored pixels."""
+    gray = np.asarray(clean, dtype=np.float32)
+    if blur > 0:
+        gray = gaussian(gray, blur)
+    response = black_tophat(gray, window)
+    if ignore is not None:
+        response = np.where(ignore, 0.0, response)
+    return response.astype(np.float32)
+
+
+def hysteresis(response, low, high):
+    """Pieces of ``response >= low`` that hold at least one pixel ``>= high``."""
+    response = np.asarray(response)
+    labels, count = label_pieces(response >= low)
+    if count == 0:
+        return np.zeros(response.shape, dtype=bool)
+    keep = np.zeros(count + 1, dtype=bool)
+    keep[np.unique(labels[response >= high])] = True
+    keep[0] = False
+    return keep[labels]
+
+
+def piece_shapes(mask):
+    """8-connected pieces of ``mask`` with pixel count, width, length and elongation."""
+    mask = np.asarray(mask, dtype=bool)
+    labels, count = label_pieces(mask)
+    shapes = []
+    if count == 0:
+        return labels, shapes
+    distance = ndimage.distance_transform_edt(mask)
+    ridge = mask & (distance >= ndimage.maximum_filter(distance, size=3))
+    for index, box in enumerate(ndimage.find_objects(labels), start=1):
+        if box is None:
+            continue
+        piece = labels[box] == index
+        pixels = int(piece.sum())
+        crest = distance[box][piece & ridge[box]]
+        width = max(2.0 * float(np.median(crest)) - 1.0, 1.0) if crest.size else 1.0
+        length = pixels / width
+        shapes.append({
+            "label": index,
+            "pixels": pixels,
+            "width": width,
+            "length": length,
+            "elongation": length / width,
+        })
+    return labels, shapes
+
+
+def select_pieces(mask, *, width_range, min_length, min_elongation):
+    """Pieces of ``mask`` whose width, length and elongation fit."""
+    labels, shapes = piece_shapes(mask)
+    keep = np.zeros(int(labels.max()) + 1, dtype=bool)
+    for shape in shapes:
+        keep[shape["label"]] = (
+            width_range[0] <= shape["width"] <= width_range[1]
+            and shape["length"] >= min_length
+            and shape["elongation"] >= min_elongation
+        )
+    return keep[labels]
+
+
+def keep_recurring(masks, *, radius, min_support):
+    """For each frame's mask, the pieces that recur in at least ``min_support`` other frames."""
+    near = [dilate(mask, radius) for mask in masks]
+    out = []
+    for index, mask in enumerate(masks):
+        labels, count = label_pieces(mask)
+        if count == 0:
+            out.append(np.zeros(mask.shape, dtype=bool))
+            continue
+        flat = labels.ravel()
+        sizes = np.bincount(flat, minlength=count + 1).astype(np.float64)
+        support = np.zeros(count + 1, dtype=np.int64)
+        for other_index, other in enumerate(near):
+            if other_index == index:
+                continue
+            hits = np.bincount(
+                flat,
+                weights=other.ravel().astype(np.float64),
+                minlength=count + 1,
+            )
+            support += hits >= 0.5 * sizes
+        keep = support >= min_support
+        keep[0] = False
+        out.append(keep[labels])
+    return out
+
+
+def geodesic_distance(region, sources):
+    """Shortest path length inside ``region`` from any ``sources`` pixel; inf if unreachable."""
+    region = np.asarray(region, dtype=bool)
+    sources = np.asarray(sources, dtype=bool)
+    if sources.shape != region.shape:
+        raise ValueError("sources size must match the region")
+    distance = np.full(region.shape, np.inf)
+    start = sources & region
+    if not start.any():
+        return distance
+    ys, xs = np.nonzero(region)
+    top, left = int(ys.min()), int(xs.min())
+    bottom, right = int(ys.max()) + 1, int(xs.max()) + 1
+    inside = region[top:bottom, left:right].tolist()
+    height, width = bottom - top, right - left
+    best = [[math.inf] * width for _ in range(height)]
+    heap = []
+    for y, x in zip(*np.nonzero(start[top:bottom, left:right])):
+        best[int(y)][int(x)] = 0.0
+        heap.append((0.0, int(y), int(x)))
+    heapq.heapify(heap)
+    while heap:
+        length, y, x = heapq.heappop(heap)
+        if length > best[y][x]:
+            continue
+        for dy, dx, step in NEIGHBOURS:
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < height and 0 <= nx < width and inside[ny][nx]:
+                candidate = length + step
+                if candidate < best[ny][nx]:
+                    best[ny][nx] = candidate
+                    heapq.heappush(heap, (candidate, ny, nx))
+    distance[top:bottom, left:right] = np.array(best)
+    return distance
+
+
+def farthest_point(distance, mask):
+    """(x, y) of the ``mask`` pixel with the largest finite ``distance``, or None."""
+    values = np.where(mask & np.isfinite(distance), distance, -1.0)
+    index = int(np.argmax(values))
+    if values.flat[index] < 0:
+        return None
+    y, x = np.unravel_index(index, values.shape)
+    return int(x), int(y)
+
+
+def relative_stages(cleans, ignores, options=None):
+    """Per frame: top-hat response, ``thin``, ``recurring`` and ``faint`` pieces."""
+    o = merged_options(RELATIVE_WIRE, options)
+    stages = []
+    for clean, ignore in zip(cleans, ignores):
+        response = wire_response(clean, ignore)
+        values = response[~ignore]
+        top = float(np.quantile(values, 0.999)) if values.size else 0.0
+
+        def pieces(low, high, length, elongation):
+            mask = hysteresis(
+                response,
+                max(low * top, o["min_contrast"] / 2),
+                max(high * top, o["min_contrast"]),
+            )
+            return select_pieces(
+                mask,
+                width_range=o["width_range"],
+                min_length=length,
+                min_elongation=elongation,
+            )
+
+        stages.append({
+            "response": response,
+            "thin": pieces(o["low"], o["high"], o["min_length"], o["min_elongation"]),
+            "faint": pieces(o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]),
+        })
+    recurring = keep_recurring(
+        [stage["thin"] for stage in stages],
+        radius=o["recur_radius"],
+        min_support=o["min_support"] if len(stages) > 1 else 0,
+    )
+    for stage, mask in zip(stages, recurring):
+        stage["recurring"] = mask
+    return stages
+
+
+def rank_pieces(mask, response):
+    """(labels, ranking): pieces by total response (contrast x length), strongest first."""
+    labels, count = label_pieces(mask)
+    if count == 0:
+        return labels, []
+    sizes = np.bincount(labels.ravel(), minlength=count + 1)
+    totals = np.bincount(
+        labels.ravel(),
+        weights=np.asarray(response, dtype=np.float64).ravel(),
+        minlength=count + 1,
+    )
+    ranking = [
+        {"label": label, "score": float(totals[label]), "pixels": int(sizes[label])}
+        for label in range(1, count + 1)
+    ]
+    return labels, sorted(ranking, key=lambda piece: -piece["score"])
+
+
+def piece_ends(piece):
+    """The two (x, y) ends of one piece's longest path, in no particular order."""
+    piece = np.asarray(piece, dtype=bool)
+    ys, xs = np.nonzero(piece)
+    if len(ys) == 0:
+        raise ValueError("piece is empty")
+    top, left = int(ys.min()), int(xs.min())
+    local = piece[top:int(ys.max()) + 1, left:int(xs.max()) + 1]
+    seed = np.zeros(local.shape, dtype=bool)
+    seed[int(ys[0]) - top, int(xs[0]) - left] = True
+    ends = []
+    for _ in range(2):
+        x, y = farthest_point(geodesic_distance(local, seed), local)
+        ends.append((x + left, y + top))
+        seed = np.zeros(local.shape, dtype=bool)
+        seed[y, x] = True
+    return tuple(ends)
+
+
+def select_wire(stages, depths):
+    """Choose the newest frame's strongest recurring thin piece."""
+    newest = stages[-1]
+    labels, ranking = rank_pieces(newest["recurring"], newest["response"])
+    if not ranking:
+        empty = np.zeros(newest["recurring"].shape, dtype=bool)
+        return {"wire": empty, "seed": empty, "tip": None, "tip_kind": "no wire", "motion": []}
+    seed = labels == ranking[0]["label"]
+    ends = piece_ends(seed)
+    height, width = seed.shape
+    inset = [min(x, y, width - 1 - x, height - 1 - y) for x, y in ends]
+    index = int(np.argmax(inset))
+    return {"wire": seed, "seed": seed, "tip": ends[index], "tip_kind": "border", "motion": []}
+
+
+def end_distances(piece):
+    """(ends, first, second): the two ends of ``piece`` and the geodesic distance from each."""
+    piece = np.asarray(piece, dtype=bool)
+    ends = piece_ends(piece)
+    maps = []
+    for x, y in ends:
+        seed = np.zeros(piece.shape, dtype=bool)
+        seed[y, x] = True
+        maps.append(geodesic_distance(piece, seed))
+    return ends, maps[0], maps[1]
+
+
+def piece_midpoint(piece):
+    """(x, y) of the ``piece`` pixel halfway along its longest path."""
+    piece = np.asarray(piece, dtype=bool)
+    _, first, second = end_distances(piece)
+    worst = np.where(piece, np.maximum(first, second), np.inf)
+    y, x = np.unravel_index(int(np.argmin(worst)), worst.shape)
+    return int(x), int(y)
+
+
+def _effective_margin(shape, margin=EDGE_MARGIN):
+    limit = (min(shape) - 1) // 2
+    return min(margin, max(limit, 0))
+
+
+def clamped_crop_box(center, width, height, size=CROP_SIZE):
+    """Clamped square (left, top, right, bottom) crop box centered near ``center``."""
+    crop = min(size, width, height)
+    left = min(max(center[0] - crop // 2, 0), width - crop)
+    top = min(max(center[1] - crop // 2, 0), height - crop)
+    return (left, top, left + crop, top + crop)
+
+
+def fit_static_mask(dataset, *, margin=EDGE_MARGIN, shift_pad=SHIFT_PAD):
+    """Fit the static overlay mask on training episodes, matching notebook 08."""
+    stats = StaticPixels()
+    episodes = set()
+    frame_size = None
+    for position, row in enumerate(dataset.indices):
+        episode = dataset.records[row]["episode"]
+        if episode in episodes:
+            continue
+        episodes.add(episode)
+        _, latest, _ = dataset.read_goal_and_latest(position)
+        frame_size = latest.size
+        stats.add(gray_array(latest))
+    if frame_size is None:
+        raise ValueError("fit_static_mask needs at least one training case")
+    shape = (frame_size[1], frame_size[0])
+    static = stats.mask() if stats.count >= 2 else np.zeros(shape, dtype=bool)
+    edge = edge_mask(shape, _effective_margin(shape, margin))
+    auto_boxes, _ = overlay_boxes(static, edge)
+    boxes = list(auto_boxes)
+    if frame_size == NATIVE_SIZE:
+        boxes.extend(MANUAL_BOXES.values())
+    if not boxes:
+        return static
+    return static | dilate(box_mask(shape, boxes), shift_pad)
+
+
+def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
+                       crop_size=CROP_SIZE, margin=EDGE_MARGIN):
+    """Locate the strongest recurring wire piece across history and return a clamped crop box."""
+    cleans, ignores = [], []
+    for image in history:
+        gray = gray_array(image)
+        eff_margin = _effective_margin(gray.shape, margin)
+        ignore = ignore_mask(gray, static=static_mask, margin=eff_margin, cursor=CURSOR)
+        cleans.append(clean_frame(gray, ignore))
+        ignores.append(ignore)
+    stages = relative_stages(cleans, ignores)
+    chosen = select_wire(stages, depth_relative_mm)
+    piece = chosen["seed"]
+    height, width = cleans[-1].shape
+    midpoint = piece_midpoint(piece) if piece.any() else None
+    center = midpoint if midpoint is not None else (width // 2, height // 2)
+    return clamped_crop_box(center, width, height, size=crop_size)

@@ -191,6 +191,51 @@ class TemporalTests(unittest.TestCase):
             self.assertEqual(encoder.seen, images * 3)
             self.assertEqual(report['images'], images)
 
+    def test_wire_localization_cli_latest_goal_mlp_with_benchmark(self):
+        from PIL import Image, ImageDraw
+        import os
+
+        class FakeDINOv2:
+            def __init__(self, device='cpu'):
+                self.backbone = nn.Linear(3, 384).to(device).eval()
+                self.device = device
+            def encode(self, goal, history):
+                return {"goal_features": self._encode_images(goal.unsqueeze(0), 1)[0],
+                        "history_features": self._encode_images(history, 1)}
+            def _encode_images(self, images, chunk_size):
+                return self.backbone(images.to(self.device).mean((-1, -2)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "data"; data.mkdir()
+            rows = []
+            for i in range(16):
+                name = str(i) + '.png'
+                img = Image.new('RGB', (120, 120), (200 - i * 4, 200 - i * 4, 200 - i * 4))
+                ImageDraw.Draw(img).rectangle((58, 30, 60, 90), fill=(25, 25, 25))
+                img.save(data / name)
+                rows.append({"paths": [name] * 7, "clean_paths": [name] * 7, "goal_xy": [60, 60],
+                             "depth_relative_mm": [-5, -4, -3, -2, -1, 0],
+                             "history_offsets_s": [-5, -4, -3, -2, -1, 0], "label": i % 2,
+                             "case_id": 'invented-' + str(i), "episode": 'invented-' + str(i)})
+            (data / 'cases.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+            (data / 'splits.json').write_text(json.dumps([{"fold": 0, "train": list(range(8)),
+                                                         "validation": list(range(8, 12)), "test": list(range(12, 16))}]))
+            output = root / 'run-wire-loc'
+            with patch.dict(os.environ, {"PSCRATCH": str(root)}), patch.dict(
+                    'sys.modules', {"guidewire.encoders.vit": SimpleNamespace(DINOv2Encoder=FakeDINOv2)}):
+                main(['--data-dir', str(data), '--output-dir', str(output), '--split-position', '0',
+                      '--encoder', 'dinov2', '--models', 'latest_goal_mlp', '--seeds', '0',
+                      '--device', 'cpu', '--epochs', '2', '--patience', '1',
+                      '--wire-localization', '--benchmark'])
+            report = json.loads((output / 'metrics.json').read_text())
+            self.assertTrue(report['config']['wire_localization'])
+            self.assertIn('wire-localized', report['config']['preparation'])
+            self.assertTrue(report['encoder_unchanged'])
+            self.assertIn('latest_goal_mlp:seed=0', report['results'])
+            self.assertEqual(report['results']['latest_goal_mlp:seed=0']['latency']['images'], 2)
+            self.assertEqual(json.loads((output / 'status.json').read_text())['status'], 'completed')
+
 
 if __name__ == "__main__":
     unittest.main()

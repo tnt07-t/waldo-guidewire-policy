@@ -94,13 +94,34 @@ class DINOv2Preprocessor:
     so its normalized value is approximately (rather than exactly) zero.
     """
 
-    def __init__(self, size=518):
+    def __init__(self, size=518, *, wire_localization=False, static_mask=None, crop_size=512):
         if type(size) is not int or size <= 0 or size % 14:
             raise ValueError("size must be a positive integer divisible by 14")
+        if type(crop_size) is not int or crop_size <= 0:
+            raise ValueError("crop_size must be a positive integer")
         self.size = size
+        self.wire_localization = bool(wire_localization)
+        self.static_mask = static_mask
+        self.crop_size = crop_size
         self.padding_rgb = tuple(round(value * 255) for value in MEAN)
         self.mean = torch.tensor(MEAN, dtype=torch.float32).view(3, 1, 1)
         self.std = torch.tensor(STD, dtype=torch.float32).view(3, 1, 1)
+
+    def fit_static_mask(self, dataset):
+        """Fit the static overlay mask on training episodes for wire localization."""
+        from guidewire.data.wire_localization import fit_static_mask
+        self.static_mask = fit_static_mask(dataset)
+        return self.static_mask
+
+    def localize_crop_box(self, history, depth_relative_mm):
+        """Return the wire-localized crop box (left, top, right, bottom)."""
+        from guidewire.data.wire_localization import localize_wire_crop
+        return localize_wire_crop(
+            history,
+            depth_relative_mm,
+            static_mask=self.static_mask,
+            crop_size=self.crop_size,
+        )
 
     def preview_image(self, image):
         """Return the model's RGB preview and geometry before normalization."""
@@ -127,9 +148,20 @@ class DINOv2Preprocessor:
         Previews and geometry retain separate goal/history roles as well.
         """
         check_history(case)
-        goal = self.prepare_image(case["goal"])
-        history = [self.prepare_image(frame) for frame in case["history"]]
-        return assemble_case(case, goal, history, {
+        crop_box = (
+            self.localize_crop_box(case["history"], case["depth_relative_mm"])
+            if self.wire_localization
+            else None
+        )
+        goal_image = case["goal"].crop(crop_box) if crop_box is not None else case["goal"]
+        history_images = (
+            [frame.crop(crop_box) for frame in case["history"]]
+            if crop_box is not None
+            else case["history"]
+        )
+        goal = self.prepare_image(goal_image)
+        history = [self.prepare_image(frame) for frame in history_images]
+        preparation = {
             "checkpoint": CHECKPOINT,
             "size": self.size,
             "interpolation": "Pillow bicubic",
@@ -137,7 +169,14 @@ class DINOv2Preprocessor:
             "mean": MEAN,
             "std": STD,
             "pixel_scale": "uint8 / 255",
-        })
+        }
+        if crop_box is not None:
+            preparation.update({
+                "wire_localization": True,
+                "wire_crop_size": self.crop_size,
+                "wire_crop_box_ltrb": crop_box,
+            })
+        return assemble_case(case, goal, history, preparation)
 
 
 def _dilate(x, size):

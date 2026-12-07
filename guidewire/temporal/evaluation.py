@@ -45,6 +45,7 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest):
     """Decode/encode only goal and optionally latest; skip earlier image IO."""
     goals, latest = [], []
     shared = {k: [] for k in ('metadata','y','episode','case_id','row_index')}
+    use_localization = getattr(prepare, 'wire_localization', False)
     for row in dataset.indices:
         record = dataset.records[row]
         if len(record['paths']) != 7 or len(record['depth_relative_mm']) != 6 or len(record['history_offsets_s']) != 6:
@@ -58,9 +59,16 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest):
             if encoded.ndim != 1 or not torch.isfinite(encoded).all():
                 raise ValueError('Expected finite image feature vector')
             return encoded.cpu().numpy()
-        goals.append(encode(image))
-        if include_latest:
-            latest.append(encode(dataset._read_image(record['paths'][-1],row)))
+        if use_localization:
+            history_images = [dataset._read_image(path, row) for path in record['paths'][1:]]
+            crop_box = prepare.localize_crop_box(history_images, record['depth_relative_mm'])
+            goals.append(encode(image.crop(crop_box)))
+            if include_latest:
+                latest.append(encode(history_images[-1].crop(crop_box)))
+        else:
+            goals.append(encode(image))
+            if include_latest:
+                latest.append(encode(dataset._read_image(record['paths'][-1],row)))
         shared['metadata'].append(record['depth_relative_mm'] + record['history_offsets_s'])
         for key, source in (('y','label'),('episode','episode'),('case_id','case_id')):
             shared[key].append(record[source])
@@ -187,13 +195,20 @@ def benchmark(case, prepare, encoder, head, scale, device, *, warmup=5, repeats=
         if device == "cuda":
             torch.cuda.synchronize()
 
+    use_localization = getattr(prepare, "wire_localization", False)
+
     def once():
         sync()
         start = time.perf_counter()
+        crop_box = (prepare.localize_crop_box(case["history"], case["depth_relative_mm"])
+                    if use_localization else None)
         selected = ([] if head.kind == 'goal_metadata_mlp' else
                     [case["history"][-1]] if head.kind in ('latest_mlp','latest_goal_mlp') else case["history"])
-        goal = prepare.prepare_image(case["goal"])["tensor"]
-        frames = torch.stack([prepare.prepare_image(f)["tensor"] for f in selected]) if selected else None
+        goal_image = case["goal"].crop(crop_box) if crop_box is not None else case["goal"]
+        goal = prepare.prepare_image(goal_image)["tensor"]
+        frames = (torch.stack([prepare.prepare_image(f.crop(crop_box) if crop_box is not None else f)["tensor"]
+                               for f in selected])
+                  if selected else None)
         meta = torch.tensor(list(zip(case["depth_relative_mm"], case["history_offsets_s"])),
                             dtype=torch.float32, device=device).unsqueeze(0) / scale
         sync()
@@ -269,6 +284,8 @@ def main(argv=None):
                         help='Final MLP activation only; leaky_relu uses fixed negative slope 0.01')
     parser.add_argument('--feature-normalization',choices=('none','standard'),default='none',
                         help='Training-only latest/goal per-column standardization; latest_goal_mlp only')
+    parser.add_argument("--wire-localization", action="store_true",
+                        help="Crop goal and history around the localized wire piece (notebook 08) before DINOv2 preprocessing")
     parser.add_argument("--benchmark", action="store_true", help="Also time raw-case preparation + encoder + head")
     args = parser.parse_args(argv)
     if args.feature_normalization == 'standard' and (args.attention_sweep or set(args.models) != {'latest_goal_mlp'}):
@@ -309,12 +326,15 @@ def main(argv=None):
     snapshot = {k: v.detach().cpu().clone() for k, v in backbone.state_dict().items()}
     args.output_dir.mkdir(parents=True, mode=0o700)
     write_json(args.output_dir / "status.json", {"status": "extracting"})
+    preprocessor = DINOv2Preprocessor(wire_localization=args.wire_localization)
+    if args.wire_localization:
+        preprocessor.fit_static_mask(datasets["train"])
     start = time.perf_counter()
     static_controls = not args.attention_sweep and set(args.models) <= {'latest_goal_mlp','goal_metadata_mlp','latest_mlp'}
     include_latest = set(args.models) != {'goal_metadata_mlp'}
     def extract(dataset):
-        return (collect_static_images(dataset,DINOv2Preprocessor(),encoder,args.encoder,include_latest) if static_controls else
-                collect(dataset,DINOv2Preprocessor(),{args.encoder:encoder}))
+        return (collect_static_images(dataset,preprocessor,encoder,args.encoder,include_latest) if static_controls else
+                collect(dataset,preprocessor,{args.encoder:encoder}))
     _, train_features = extract(datasets['train'])
     _, val_features = extract(datasets['validation'])
     extraction_seconds = time.perf_counter() - start
@@ -329,7 +349,9 @@ def main(argv=None):
                   feature_normalization_fit_cases=len(train[3]) if args.feature_normalization == 'standard' else None,
                   feature_normalization_constant_threshold=1e-6 if args.feature_normalization == 'standard' else None,
                   metadata_scaling="train-only population std; no centering",
-                  metadata_scale=scale.cpu().tolist(), preparation="RGB full-view 518 bicubic mean padding",
+                  metadata_scale=scale.cpu().tolist(),
+                  preparation=("RGB wire-localized 512 crop -> 518 bicubic mean padding"
+                               if args.wire_localization else "RGB full-view 518 bicubic mean padding"),
                   encoder_weights="ResNet18_Weights.DEFAULT" if args.encoder == "resnet18" else "vit_small_patch14_dinov2.lvd142m")
     source_dir = Path(__file__).resolve().parents[2]
     git = subprocess.run(["git", "rev-parse", "HEAD"], cwd=source_dir, capture_output=True, text=True)
@@ -349,7 +371,8 @@ def main(argv=None):
               "partition_counts": {p: len(d) for p, d in datasets.items()},
               "source_hashes": {p: hashlib.sha256((source_dir / p).read_bytes()).hexdigest()
                                 for p in ("guidewire/temporal/models.py", "guidewire/temporal/evaluation.py", "guidewire/evaluation/probes.py",
-                                          "guidewire/encoders/cnn.py", "guidewire/encoders/vit.py", "guidewire/data/preprocessing.py", "guidewire/data/dataset.py")},
+                                          "guidewire/encoders/cnn.py", "guidewire/encoders/vit.py", "guidewire/data/preprocessing.py",
+                                          "guidewire/data/wire_localization.py", "guidewire/data/dataset.py")},
               "extraction_seconds": extraction_seconds, "results": {}}
     predictions = {k: val_features[args.encoder][k].tolist() for k in ("case_id", "episode", "row_index", "y")}
     predictions["advance_probabilities"] = {}
@@ -396,7 +419,7 @@ def main(argv=None):
                                        'latest + goal + six depth/time pairs' if kind == 'latest_mlp' else
                                        'history + goal + six depth/time pairs')
             if args.benchmark:
-                if kind in ('latest_goal_mlp','goal_metadata_mlp','latest_mlp'):
+                if kind in ('latest_goal_mlp','goal_metadata_mlp','latest_mlp') and not args.wire_localization:
                     dataset = datasets['train']
                     row = dataset.indices[0]
                     record = dataset.records[row]
@@ -405,7 +428,7 @@ def main(argv=None):
                                 depth_relative_mm=record['depth_relative_mm'],history_offsets_s=record['history_offsets_s'])
                 else:
                     case = datasets['train'][0]
-                result["latency"] = benchmark(case, DINOv2Preprocessor(),
+                result["latency"] = benchmark(case, preprocessor,
                                                encoder, head, scale, args.device)
             report["results"][key] = result
             predictions["advance_probabilities"][key] = val_p.tolist()
