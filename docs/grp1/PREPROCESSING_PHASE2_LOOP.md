@@ -87,14 +87,21 @@ Set `RUN_PROBE = True` for section 10 in a GPU session.
 
 Resume marking from `$PSCRATCH/waldo-explorations/tip_marks_split0.csv` (shared with explorations). Do not set `EVALUATE_HOLDOUT = True` until `WIRE_CHOICE` is final on the full tune set.
 
-### Compare coverage from saved marks
+### Identify tips and compare crop coverage
 
-Run this from the repository root on Perlmutter with `DATA_DIR` set. Pass the
-path to your Phase 2 annotation CSV.
+Open [the tip-marking notebook](../../notebooks/annotate_wire_tips.ipynb) on
+Perlmutter. Mark the physical tip first, then click back along the wire on
+the newest frame with predictions hidden. Use **No visible wire** when
+there is no reliable tip to mark. To resume, set `WALDO_MARKS_CSV` to your
+existing CSV in `PSCRATCH` before running Setup. Keep executed notebooks,
+images and coordinates on Perlmutter.
+
+Run the coverage command from the repository root with `DATA_DIR` set.
+Pass the path to your Phase 2 annotation CSV.
 
 ```sh
 python -m guidewire.diagnostics.annotation_coverage \
-  --marks-csv "$PSCRATCH/waldo-explorations/tip_marks_split0.csv"
+  --marks-csv "${WALDO_MARKS_CSV:-$PSCRATCH/waldo-wire-annotations/tip_marks_split0.csv}"
 ```
 
 The report reads split-0 training metadata and prints aggregate coverage and
@@ -104,6 +111,21 @@ for RETRACT and ADVANCE. Choose any crop settings on the tuning marks first,
 then use `--role holdout` for the corresponding held-out reading. The
 shifted crop uses frame bounds only. Logo exclusion and tip-guided placement
 are separate crop geometries.
+
+Sabrina's independent review saved 50 entries, including 29 visible tuning
+tips and 19 visible holdout tips. The tuning comparison of nine Phase 2
+rules selected `strongest, clean stop`. Its median error was 10.8 px on
+tuning and 8.0 px on holdout. It landed within 25 px for 18/29 tuning tips
+and 11/19 holdout tips. The eight remaining holdout errors were five wrong
+ends, two wrong structures and one prediction past or short of the tip.
+The shifted 768 px goal-only window kept 23/29 tuning tips and 16/19 holdout
+tips at least 32 px from the crop edges. These are localization results
+from split-0 training episodes.
+
+The Phase 2 segmenter ran five folds on one A100. Its out-of-fold tips
+were within 25 px on 13/29 of the visible tuning cases, with a median
+error of 133 px. The 18/29 rule score above comes from the same cases
+used to select that rule.
 
 ## Iterations
 
