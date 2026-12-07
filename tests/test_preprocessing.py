@@ -4,6 +4,7 @@ import argparse
 from copy import deepcopy
 import math
 import unittest
+from unittest import mock
 
 from PIL import Image, ImageDraw
 import torch
@@ -748,6 +749,16 @@ class WireLocalizationTests(unittest.TestCase):
         prep = DINOv2Preprocessor(size=56, wire_localization=True, crop_size=60)
         box = prep.localize_crop_box(frames, [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0])
         self.assertEqual(box, (30, 20, 90, 80))
+
+    def test_dinov2_wire_localization_runs_on_the_filter_device(self):
+        frames = [Image.new("RGB", (120, 100), (180, 180, 180)) for _ in range(6)]
+        depths = [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0]
+        prep = DINOv2Preprocessor(size=56, wire_localization=True, crop_size=60, filter_device="cuda:1")
+        with mock.patch("guidewire.data.wire_localization.localize_wire_crop",
+                        return_value=(1, 2, 61, 62)) as localize:
+            self.assertEqual(prep.localize_crop_box(frames, depths), (1, 2, 61, 62))
+        localize.assert_called_once_with(
+            frames, depths, static_mask=prep.static_mask, crop_size=60, device="cuda:1")
 
 
 if __name__ == "__main__":

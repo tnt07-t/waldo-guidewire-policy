@@ -156,6 +156,7 @@ class DINOv2Preprocessor:
             depth_relative_mm,
             static_mask=self.static_mask,
             crop_size=self.crop_size,
+            device=self.filter_device,
         )
 
     def preview_image(self, image):

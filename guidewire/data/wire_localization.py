@@ -5,6 +5,14 @@ extract thin dark segments via 7 px black top-hat hysteresis that recur across
 history frames, select the strongest recurring segment by total top-hat
 response, and return a clamped 512x512 crop box centered on its geodesic
 midpoint (falling back to the frame center if no recurring piece is found).
+
+``localize_wire_crop`` runs the dense pixel math of all history frames as one
+PyTorch batch (``batched_stages``), so it can use the GPU: refilling ignored
+pixels, the blur, the top-hat, its 99.9th percentile, the hysteresis
+thresholds and the recurrence dilation. It mirrors the scipy.ndimage
+arithmetic of the numpy functions here, which stay as the reference
+(tests/test_wire_localization.py). Connected pieces, their shapes and the
+geodesics of the chosen piece stay on the CPU with scipy.
 """
 
 import heapq
@@ -12,6 +20,10 @@ import math
 
 import numpy as np
 from scipy import ndimage
+import torch
+import torch.nn.functional as F
+
+from guidewire.data.image_filters import torch_ops
 
 
 NATIVE_SIZE = (1065, 1050)
@@ -524,20 +536,131 @@ def fit_static_mask(dataset, *, margin=EDGE_MARGIN, shift_pad=SHIFT_PAD):
     return static | dilate(box_mask(shape, boxes), shift_pad)
 
 
+def _bounds(mask, pad=0):
+    """Slices of the bounding box of ``mask`` grown by ``pad``, or None if it is empty."""
+    rows, cols = np.flatnonzero(mask.any(axis=1)), np.flatnonzero(mask.any(axis=0))
+    if not len(rows):
+        return None
+    return (
+        slice(max(int(rows[0]) - pad, 0), int(rows[-1]) + 1 + pad),
+        slice(max(int(cols[0]) - pad, 0), int(cols[-1]) + 1 + pad),
+    )
+
+
+def _coded_pieces(code, **shape):
+    """``select_pieces`` of the hysteresis of a threshold code (1: >= low, 2: >= high)."""
+    kept = hysteresis(code, 1, 2)
+    out = np.zeros(kept.shape, dtype=bool)
+    # One background pixel around the pieces keeps their distance transform unchanged.
+    box = _bounds(kept, 1)
+    if box is not None:
+        out[box] = select_pieces(kept[box], **shape)
+    return out
+
+
+def recurring_pieces(masks, *, radius, min_support, device="cpu"):
+    """``keep_recurring`` with the dilation and the overlap lookups batched on ``device``."""
+    labelled = [label_pieces(mask) for mask in masks]
+    out = [np.zeros(mask.shape, dtype=bool) for mask in masks]
+    if not any(count for _, count in labelled):
+        return out
+    device = torch.device(device)
+    with torch.inference_mode():
+        near = torch.from_numpy(np.stack(masks)[:, None]).to(device).float()
+        if radius > 0:
+            # Padding never wins a max, like scipy's reflected edge (it repeats window pixels).
+            size = 2 * radius + 1
+            near = F.max_pool2d(near, (1, size), stride=1, padding=(0, radius))
+            near = F.max_pool2d(near, (size, 1), stride=1, padding=(radius, 0))
+        near = near[:, 0] > 0
+        for index, (labels, count) in enumerate(labelled):
+            if count == 0:
+                continue
+            ys, xs = np.nonzero(labels)
+            piece = labels[ys, xs]
+            sizes = np.bincount(piece, minlength=count + 1)
+            hits = near[:, torch.from_numpy(ys).to(device), torch.from_numpy(xs).to(device)].cpu().numpy()
+            support = np.zeros(count + 1, dtype=np.int64)
+            for other_index, other in enumerate(hits):
+                if other_index != index:
+                    support += 2 * np.bincount(piece[other], minlength=count + 1) >= sizes
+            keep = support >= min_support
+            keep[0] = False
+            out[index] = keep[labels]
+    return out
+
+
+def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
+    """``relative_stages`` of the cleaned ``grays``, with the dense pixel math batched on ``device``.
+
+    ``grays`` are same-sized raw gray frames and ``ignores`` their ignore
+    masks; the frames are cleaned here. ``faint=False`` skips the ``faint``
+    pieces, which do not affect ``thin`` or ``recurring``.
+    """
+    o = merged_options(RELATIVE_WIRE, options)
+    kinds = [("thin", o["low"], o["high"], o["min_length"], o["min_elongation"])]
+    if faint:
+        kinds.append(("faint", o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]))
+    device = torch.device(device)
+    with torch.inference_mode(), torch_ops.exact_float32():
+        gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
+        ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
+        clean = torch_ops.smooth_fill(gray, ignore)
+        if WIRE_BLUR > 0:
+            clean = torch_ops.gaussian(clean, WIRE_BLUR)
+        response = torch_ops.black_tophat(clean, WIRE_WINDOW)
+        response = torch.where(ignore, torch.zeros_like(response), response)
+        tops = torch_ops.masked_quantile(response, ~ignore, 0.999)
+        # numpy compares a float32 frame with these levels rounded to float32.
+        lows = [[max(kind[1] * top, o["min_contrast"] / 2) for kind in kinds] for top in tops]
+        highs = [[max(kind[2] * top, o["min_contrast"]) for kind in kinds] for top in tops]
+        above = [
+            response >= torch.from_numpy(np.array(levels, dtype=np.float32)).to(device)[:, :, None, None]
+            for levels in (lows, highs)
+        ]
+        codes = (above[0].to(torch.uint8) + above[1].to(torch.uint8)).cpu().numpy()
+        responses = response[:, 0].cpu().numpy()
+    stages = []
+    for frame, code in zip(responses, codes):
+        stage = {"response": frame}
+        for (name, _, _, length, elongation), marks in zip(kinds, code):
+            stage[name] = _coded_pieces(
+                marks,
+                width_range=o["width_range"],
+                min_length=length,
+                min_elongation=elongation,
+            )
+        stages.append(stage)
+    recurring = recurring_pieces(
+        [stage["thin"] for stage in stages],
+        radius=o["recur_radius"],
+        min_support=o["min_support"] if len(stages) > 1 else 0,
+        device=device,
+    )
+    for stage, mask in zip(stages, recurring):
+        stage["recurring"] = mask
+    return stages
+
+
 def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
-                       crop_size=CROP_SIZE, margin=EDGE_MARGIN):
-    """Locate the strongest recurring wire piece across history and return a clamped crop box."""
-    cleans, ignores = [], []
+                       crop_size=CROP_SIZE, margin=EDGE_MARGIN, device="cpu"):
+    """Locate the strongest recurring wire piece across history and return a clamped crop box.
+
+    The dense pixel math of all frames runs as one batch on ``device``.
+    """
+    grays, ignores = [], []
     for image in history:
         gray = gray_array(image)
         eff_margin = _effective_margin(gray.shape, margin)
-        ignore = ignore_mask(gray, static=static_mask, margin=eff_margin, cursor=CURSOR)
-        cleans.append(clean_frame(gray, ignore))
-        ignores.append(ignore)
-    stages = relative_stages(cleans, ignores)
-    chosen = select_wire(stages, depth_relative_mm)
-    piece = chosen["seed"]
-    height, width = cleans[-1].shape
-    midpoint = piece_midpoint(piece) if piece.any() else None
-    center = midpoint if midpoint is not None else (width // 2, height // 2)
+        ignores.append(ignore_mask(gray, static=static_mask, margin=eff_margin, cursor=CURSOR))
+        grays.append(gray)
+    newest = batched_stages(grays, ignores, device=device, faint=False)[-1]
+    height, width = grays[-1].shape
+    center = (width // 2, height // 2)
+    # Piece labels, scores and geodesics only depend on the pieces' bounding box.
+    box = _bounds(newest["recurring"])
+    if box is not None:
+        chosen = select_wire([{key: newest[key][box] for key in ("recurring", "response")}], depth_relative_mm)
+        x, y = piece_midpoint(chosen["seed"])
+        center = (x + box[1].start, y + box[0].start)
     return clamped_crop_box(center, width, height, size=crop_size)
