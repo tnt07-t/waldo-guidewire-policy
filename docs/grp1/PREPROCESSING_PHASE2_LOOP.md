@@ -127,6 +127,20 @@ were within 25 px on 13/29 of the visible tuning cases, with a median
 error of 133 px. The 18/29 rule score above comes from the same cases
 used to select that rule.
 
+### Manual review of proposed logo-free crops
+
+Sabrina reviewed 20 split-0 training cases with visible hand-marked tips
+from the tuning sample, split evenly between ADVANCE and RETRACT. Using
+[Tran's crop proposals](https://github.com/tnt07-t/waldo-guidewire-policy/blob/d09502e/notebooks/dino_poster_logo_free_review.ipynb),
+18 cases used the detector-guided 768 px crop and two used the wider
+bottom-trimmed view. The review compared full-frame and cropped pairs at
+the model's 518 × 518 input resolution.
+
+All 20 crops kept the latest-frame tip and the goal marker visible.
+Seventeen kept the wire tip visible in both images. The other three
+clipped the tip in the goal image. Check both images when reviewing a
+crop proposal. The audit measures visibility in these 20 training cases.
+
 ## Iterations
 
 | Iteration | Found | Result |
