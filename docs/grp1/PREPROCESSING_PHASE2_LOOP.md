@@ -87,6 +87,24 @@ Set `RUN_PROBE = True` for section 10 in a GPU session.
 
 Resume marking from `$PSCRATCH/waldo-explorations/tip_marks_split0.csv` (shared with explorations). Do not set `EVALUATE_HOLDOUT = True` until `WIRE_CHOICE` is final on the full tune set.
 
+### Compare coverage from saved marks
+
+Run this from the repository root on Perlmutter with `DATA_DIR` set. Pass the
+path to your Phase 2 annotation CSV.
+
+```sh
+python -m guidewire.diagnostics.annotation_coverage \
+  --marks-csv "$PSCRATCH/waldo-explorations/tip_marks_split0.csv"
+```
+
+The report reads split-0 training metadata and prints aggregate coverage and
+95% Wilson intervals for centered and shifted-in-frame 512 px and 768 px
+goal-only crops. It uses a 32 px margin and counts visible tips separately
+for RETRACT and ADVANCE. Choose any crop settings on the tuning marks first,
+then use `--role holdout` for the corresponding held-out reading. The
+shifted crop uses frame bounds only. Logo exclusion and tip-guided placement
+are separate crop geometries.
+
 ## Iterations
 
 | Iteration | Found | Result |
