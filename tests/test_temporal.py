@@ -180,6 +180,8 @@ class TemporalTests(unittest.TestCase):
                 self.seen += len(x)
                 return x.mean((-1, -2)).repeat(1, 3)[:, :8]
         class Prepare:
+            def filter_images(self, images):
+                return list(images)
             def prepare_image(self, image):
                 return {'tensor': torch.ones(3, 8, 8)}
         case = {'goal': Image.new('RGB', (8, 8)), 'history': [Image.new('RGB', (8, 8))] * 6,

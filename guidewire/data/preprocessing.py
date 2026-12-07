@@ -96,10 +96,11 @@ class DINOv2Preprocessor:
     ``size`` is the square trial input size, not a training-size decision.
     Padding uses the nearest 8-bit RGB representation of the checkpoint mean,
     so its normalized value is approximately (rather than exactly) zero.
+    ``filter_device`` is where batched full-frame filters run, e.g. "cuda".
     """
 
     def __init__(self, size=518, *, wire_localization=False, static_mask=None, crop_size=512,
-                 image_filters=()):
+                 image_filters=(), filter_device="cpu"):
         if type(size) is not int or size <= 0 or size % 14:
             raise ValueError("size must be a positive integer divisible by 14")
         if type(crop_size) is not int or crop_size <= 0:
@@ -112,6 +113,7 @@ class DINOv2Preprocessor:
         if unknown:
             raise ValueError(f"Unknown image filters: {sorted(unknown)}")
         self.image_filters = tuple(name for name in IMAGE_FILTERS if name in image_filters)
+        self.filter_device = filter_device
         self.padding_rgb = tuple(round(value * 255) for value in MEAN)
         self.mean = torch.tensor(MEAN, dtype=torch.float32).view(3, 1, 1)
         self.std = torch.tensor(STD, dtype=torch.float32).view(3, 1, 1)
@@ -126,12 +128,25 @@ class DINOv2Preprocessor:
     def needs_static_mask(self):
         return self.wire_localization or bool(self.image_filters)
 
+    def filter_images(self, images):
+        """Apply the enabled full-frame filters to each image; raw images are returned if none.
+
+        Filters with an ``apply_batch`` process all images at once on
+        ``filter_device``; the others run image by image on the CPU.
+        """
+        from importlib import import_module
+        images = list(images)
+        for name in self.image_filters:
+            module = import_module(f"guidewire.data.image_filters.{name}")
+            if hasattr(module, "apply_batch"):
+                images = module.apply_batch(images, self.static_mask, device=self.filter_device)
+            else:
+                images = [module.apply(image, self.static_mask) for image in images]
+        return images
+
     def filter_image(self, image):
         """Apply the enabled full-frame filters; the raw image is returned unchanged if none."""
-        from importlib import import_module
-        for name in self.image_filters:
-            image = import_module(f"guidewire.data.image_filters.{name}").apply(image, self.static_mask)
-        return image
+        return self.filter_images([image])[0]
 
     def localize_crop_box(self, history, depth_relative_mm):
         """Return the wire-localized crop box (left, top, right, bottom)."""
@@ -173,8 +188,7 @@ class DINOv2Preprocessor:
             if self.wire_localization
             else None
         )
-        goal_image = self.filter_image(case["goal"])
-        history_images = [self.filter_image(frame) for frame in case["history"]]
+        goal_image, *history_images = self.filter_images([case["goal"], *case["history"]])
         if crop_box is not None:
             goal_image = goal_image.crop(crop_box)
             history_images = [frame.crop(crop_box) for frame in history_images]
