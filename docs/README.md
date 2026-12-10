@@ -13,6 +13,7 @@ Read only what you need, in this order:
 7. [Attention experiment log](grp2/ATTENTION_EXPERIMENTS.md) — completed comparisons, key discoveries, limitations and next decisions.
 
 8. [Saved-result review](grp2/EXPERIMENT_REVIEW.md) — review permitted aggregates with the output-free notebook; no new training.
+9. [Geometry-aware DINOv2 transformer](grp2/GEOMETRY_TRANSFORMER.md) - geometry, temporal and state-of-the-art-reuse architecture hypotheses with cited papers; nothing run yet.
 
 ## Working together
 
