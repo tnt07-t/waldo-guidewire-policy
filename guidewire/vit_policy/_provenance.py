@@ -4,6 +4,7 @@ from pathlib import Path
 
 REPO_ROOT = Path(__file__).resolve().parents[2]
 SHARED = {
+    'crop_review.py': 'guidewire/data/crop_review.py',
     'dataset.py': 'guidewire/data/dataset.py',
     'preprocessing.py': 'guidewire/data/preprocessing.py',
     'vit.py': 'guidewire/encoders/vit.py',
