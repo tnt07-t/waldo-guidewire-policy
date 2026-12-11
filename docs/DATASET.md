@@ -171,6 +171,35 @@ Use `--count 1` in place of `--all-training` for a smoke check. Each comparison 
 
 Inference uses the pilot’s cleaned grayscale and black top-hat channels. The printed gallery directory also contains `nnunet-masks`. To rerender, replace `--nnunet-model` with `--nnunet-masks /path/to/nnunet-masks` and omit `--device cuda` for CPU rendering. The mask directory must cover every requested position. Keep the source images, channels, masks, and galleries on Perlmutter. This is a visual review of the steering training split, which includes cases the segmenter trained on.
 
+Review the three-frame heuristic below before starting learned-mask inference. For the later nnU-Net comparison, use real learned masks from one case or the six saved validation predictions if available. Compare the original, heuristic wire/tip overlay, and learned mask on the same `f6` frames. Inspect wire continuity, false positives, and the visible endpoint before expanding to all 267 training cases. A reliable learned tip can then be evaluated as a start point for the existing Frangi route search toward `goal_xy`.
+
+### Review wire progression across two or three frames
+
+Run the full split-0 training comparison directly from the updated Perlmutter checkout in a compute allocation. Set workers to fit the allocated CPUs and memory. The temporal heuristic runs on CPU.
+
+```bash
+module load pytorch/2.13.0
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --frames 3 --layers compare --workers 2
+```
+
+Each training PNG shows original f4, f5 and f6 above three cleaned f6 overlays. Edge, native-size fixed overlay (including warning and logo), and cursor masking plus smooth filling feed all three detectors. Read left to right. `baseline` preserves the overlap tracker. `appearance` rescores up to four strong pieces by contrast, projected length, smoothness, historical support, intensity and width consistency. It rejects a candidate if any five-sample centerline median differs from its overall median by more than 24 grayscale levels. Among candidates scoring at least 70% of the best, it prefers coherent endpoint travel with overlapping shafts and stable appearance. A border-only tip has no motion history. `combined` adds a short aligned faint extension in orange only if its median intensity and width agree within 24 levels and 45% and it passes internal consistency checks. Gaps remain unfilled. These are provisional tolerances. Check false rejections at crossings and meaningful changes in tip position. The printed processing times cover the selected variants together and exclude image I/O, learned inference and panel rendering.
+
+Select one variant with `--layers baseline`, `--layers appearance` or `--layers combined`. Omitting `--layers` keeps the original temporal review.
+
+Use `--frames 2` for `f5–f6` or omit the flag for the original `f6` review. For a comparison on a GPU allocation, use the existing nnU-Net environment and run:
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --all-training --frames 3 \
+  --wire-mode compare --nnunet-model "${NNUNET_MODEL:?Set NNUNET_MODEL to Suhani's Dataset 503 model directory}"
+```
+
+Use `--wire-mode nnunet` to show only the learned detections. The temporal gallery shows each detector’s chronological frames, the latest tip estimate, and a map of where the earlier masks overlap. Cyan marks the selected wire, muted purple marks other candidates, and gold connects the estimated tip positions. The cyan arrow is the latest local wire tangent. The tip can travel in the opposite direction during retraction.
+
+The detector runs separately on each frame. Recent overlap gives matching candidates a modest boost, with the final shape constrained to pixels detected in `f6`. The track requires overlapping components and one endpoint that moves more than the other. Missing or ambiguous matches are labeled in the panel. Sudden image motion, foreshortening, and stable tips can make this cue inconclusive. Suhani trained on `f6`, so masks from older frames are an exploratory use of the checkpoint.
+
+Saved masks use `case_<id>_f4.png`, `case_<id>_f5.png`, and the existing `case_<id>.png` for `f6`. A three-frame mask cache also works with two or one frame. Keep the masks and gallery on Perlmutter.
+
 ### Single-frame review gate and paired classifier plan
 
 The following protocol is proposed. The local synthetic pilot verified panel generation. The independent Perlmutter audit and classifier comparison are pending.
