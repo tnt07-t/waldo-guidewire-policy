@@ -179,3 +179,23 @@ class LayerTests(unittest.TestCase):
         self.assertEqual(track.status, "No uniform candidate")
         self.assertFalse(track.selected[-1].any())
         self.assertIsNone(track.tips)
+
+    def test_cleaned_overlay_and_masked_candidates(self):
+        from guidewire.diagnostics.single_frame_geometry import wire_stage
+        from guidewire.diagnostics.review_single_frame import _temporal_panel
+        from guidewire.data.wire_localization import NATIVE_SIZE
+        frame = Image.new("L", NATIVE_SIZE, 160)
+        draw = ImageDraw.Draw(frame)
+        artifacts = [(5, 300), (200, 1020), (820, 990), (962, 55),
+                     (956, 224), (1038, 255), (600, 500)]
+        for x, y in artifacts:
+            draw.rectangle((x-3, y-3, x+3, y+3), fill=255 if x == 600 else 0)
+        stage = wire_stage(frame)
+        track = track_wire([stage["thin"]] * 3, [stage["response"]] * 3)
+        panel = _temporal_panel([frame] * 3, (300, 330), [("Test", track)] * 3,
+                                [stage["clean"]] * 3)
+        for x, y in artifacts:
+            self.assertFalse(stage["thin"][y, x] or stage["faint"][y, x])
+            self.assertEqual(stage["response"][y, x], 0)
+            self.assertEqual(panel.getpixel((x, y+32))[0], frame.getpixel((x, y)))
+            self.assertAlmostEqual(panel.getpixel((x, y+frame.height+64))[0], 160, delta=1)

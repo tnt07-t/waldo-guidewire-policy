@@ -184,19 +184,36 @@ def _find_route(response, ignore, tip, goal, flags):
     return route, direction
 
 
+def _prepare_frame(frame):
+    gray = wire.gray_array(frame)
+    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
+    boxes = wire.MANUAL_BOXES.values() if frame.size == wire.NATIVE_SIZE else ()
+    fixed = wire.dilate(wire.box_mask(gray.shape, boxes), wire.SHIFT_PAD)
+    ignore = wire.ignore_mask(gray, static=fixed, margin=margin)
+    return wire.clean_frame(gray, ignore), ignore, margin
+
+
+def wire_stage(frame):
+    """Return thin heuristic pieces and their contrast scores without computing vessels."""
+    clean, ignore, _ = _prepare_frame(frame)
+    stage, = wire.relative_stages([clean], [ignore])
+    stage["clean"] = clean
+    return stage
+
+
+def wire_candidates(frame):
+    stage = wire_stage(frame)
+    return stage["thin"], stage["response"]
+
+
 def analyze_frame(f6, goal_xy, *, device="cpu"):
     """Return a reviewable geometry estimate with all points in native (x, y) pixels."""
-    gray = wire.gray_array(f6)
-    height, width = gray.shape
+    clean, ignore, margin = _prepare_frame(f6)
+    height, width = clean.shape
     x, y = map(float, goal_xy)
     if not (0 <= x <= width - 1 and 0 <= y <= height - 1):
         raise ValueError("goal_xy must be inside f6")
     goal = x, y
-    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
-    boxes = wire.MANUAL_BOXES.values() if f6.size == wire.NATIVE_SIZE else ()
-    fixed = wire.dilate(wire.box_mask(gray.shape, boxes), wire.SHIFT_PAD)
-    ignore = wire.ignore_mask(gray, static=fixed, margin=margin)
-    clean = wire.clean_frame(gray, ignore)
     with torch.inference_mode(), torch_ops.exact_float32():
         clean_tensor = torch.as_tensor(clean, device=device)[None, None]
         ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]

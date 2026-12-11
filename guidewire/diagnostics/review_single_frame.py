@@ -1,6 +1,9 @@
 """Render single-frame panels from split-0 training for review on Perlmutter."""
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
+from time import perf_counter
 import os
 from pathlib import Path
 import shutil
@@ -11,7 +14,8 @@ import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 
 from guidewire.data.dataset import GuidewireDataset
-from guidewire.diagnostics.single_frame_geometry import analyze_frame
+from guidewire.diagnostics.single_frame_geometry import analyze_frame, wire_stage
+from guidewire.diagnostics.temporal_wire import track_wire, layered_wire, recover_tip
 from guidewire.nnunet.export import fit_static_mask, write_image_channels
 
 
@@ -121,15 +125,27 @@ def _mask_name(dataset, position):
     return f"case_{dataset.records[dataset.indices[position]]['case_id']}"
 
 
-def _predict_masks(dataset, positions, model_folder, output):
-    print(f"Preparing nnU-Net channels for {len(positions)} training frames.", flush=True)
+def _mask_stems(dataset, position, count):
+    stem = _mask_name(dataset, position)
+    return tuple(f"{stem}_f{number}" for number in range(7 - count, 6)) + (stem,)
+
+
+def _read_frames(dataset, position, count):
+    if count == 1:
+        frame, goal = dataset.read_latest(position)
+        return (frame,), goal
+    return dataset.read_recent(position, count)
+
+
+def _predict_masks(dataset, positions, model_folder, output, count):
+    print(f"Preparing nnU-Net channels for {len(positions) * count} training frames.", flush=True)
     with tempfile.TemporaryDirectory(prefix="waldo-nnunet-input-", dir=output.parent) as temporary:
         inputs = Path(temporary)
         static = fit_static_mask(dataset)
         for position in positions:
-            frame, _ = dataset.read_latest(position)
-            write_image_channels(frame, static, inputs, _mask_name(dataset, position),
-                                 extra_tophat=True)
+            frames, _ = _read_frames(dataset, position, count)
+            for frame, stem in zip(frames, _mask_stems(dataset, position, count)):
+                write_image_channels(frame, static, inputs, stem, extra_tophat=True)
         print("Running Dataset 503 fold-0 inference.", flush=True)
         subprocess.run([
             "nnUNetv2_predict_from_modelfolder", "-i", str(inputs), "-o", str(output),
@@ -158,6 +174,122 @@ def _mask_panel(frame, goal, mask, geometry=None):
     return panel
 
 
+def _temporal_panel(frames, goal, detectors, cleaned=None):
+    width, height = frames[-1].size
+    row_height = height + 32
+    compact = len(detectors) >= 3
+    size = (len(detectors) * width, 2 * row_height) if compact else (
+        (len(frames) + 2) * width, len(detectors) * row_height)
+    panel = Image.new("RGB", size, "#181818")
+    draw = ImageDraw.Draw(panel)
+    font = ImageFont.load_default(size=16)
+    if compact:
+        for col, frame in enumerate(frames):
+            panel.paste(frame, (col * width, 32))
+            draw.text((col * width + 8, 7), f"Original f{7-len(frames)+col}", fill="white", font=font)
+    for row, (name, track) in enumerate(detectors):
+        panels = []
+        for number, (frame, candidates, selected) in enumerate(
+            zip(frames, track.candidates, track.selected), start=7 - len(frames)
+        ):
+            if compact and number != 6:
+                continue
+            base = frame.convert("RGB") if cleaned is None else _gray_image(cleaned[number - (7 - len(frames))])
+            overlay = np.array(base)
+            overlay[candidates] = (134, 112, 177)
+            overlay[selected] = (57, 216, 255)
+            if number == 6 and track.recovered is not None:
+                overlay[track.recovered] = (255, 155, 40)
+            panels.append((f"{name} f{number} | Candidates and matched wire", Image.fromarray(overlay)))
+        latest = panels[-1][1].copy()
+        marks = ImageDraw.Draw(latest)
+        _marker(marks, goal, GOAL_COLOR, 8)
+        if track.tips is not None:
+            points = [tuple(point) for point in track.tips]
+            if len(points) > 1:
+                marks.line(points, fill=CONNECTOR_COLOR, width=3)
+            for point in points:
+                _marker(marks, point, CONNECTOR_COLOR, 4)
+            _marker(marks, points[-1], WIRE_COLOR, 7)
+            if track.tangent is not None:
+                _arrow(marks, points[-1], track.tangent, WIRE_COLOR)
+        label = name if cleaned is None else name + " (cleaned f6)"
+        panels.append((label + " | " + track.status, latest))
+        if compact:
+            panel.paste(latest, (row * width, row_height + 32))
+            draw.text((row * width + 8, row_height + 7), panels[-1][0], fill="white", font=font)
+            continue
+        support = np.array(frames[-1].convert("RGB"))
+        support[track.support == 1] = (134, 112, 177)
+        support[track.support >= 2] = (57, 216, 255)
+        panels.append(("Prior detector support | One or two frames", Image.fromarray(support)))
+        for column, (caption, image) in enumerate(panels):
+            x, y = column * width, row * row_height
+            panel.paste(image, (x, y + 32))
+            draw.text((x + 8, y + 7), caption, fill="white", font=font)
+    return panel
+
+
+def _read_masks(directory, stems, frames):
+    masks = []
+    for stem, frame in zip(stems, frames):
+        with Image.open(directory / f"{stem}.png") as image:
+            if image.size != frame.size:
+                raise ValueError("Mask and frame dimensions differ")
+            masks.append(np.asarray(image.convert("L")) > 0)
+    return tuple(masks)
+
+
+def _render_case(dataset, args, mask_dir, output, position):
+    frames, goal = _read_frames(dataset, position, args.frames)
+    masks = None
+    if mask_dir:
+        try:
+            masks = _read_masks(mask_dir, _mask_stems(dataset, position, args.frames), frames)
+        except ValueError as exc:
+            raise ValueError(f"Training position {position + 1}: {exc}") from exc
+    start = perf_counter()
+    frame = frames[-1]
+    if args.frames > 1:
+        detectors = []
+        if args.wire_mode != "nnunet":
+            stages = [wire_stage(image) for image in frames]
+            if args.layers in ("baseline", "compare"):
+                detectors.append(("Baseline", track_wire(
+                    tuple(s["thin"] for s in stages), tuple(s["response"] for s in stages))))
+            if args.layers != "baseline":
+                appearance = layered_wire(stages, recover=False)
+                if args.layers != "combined":
+                    detectors.append(("Appearance", appearance))
+                if args.layers != "appearance":
+                    detectors.append(("Combined", recover_tip(appearance, stages[-1])))
+        if masks is not None:
+            detectors.append(("nnU-Net", track_wire(masks, masks)))
+        elapsed = perf_counter() - start
+        cleaned = None if args.wire_mode == "nnunet" else [s["clean"] for s in stages]
+        panel = _temporal_panel(frames, goal, detectors, cleaned)
+    elif masks is not None:
+        geometry = analyze_frame(frame, goal, device=args.device) if args.wire_mode == "compare" else None
+        panel = _mask_panel(frame, goal, masks[0], geometry)
+    else:
+        geometry = analyze_frame(frame, goal, device=args.device)
+        panel = review_panel(frame, geometry)
+    panel.save(output / f"train-{position + 1:03d}.png", compress_level=1)
+    return elapsed if args.frames > 1 else None
+
+
+def _report(results, total):
+    times = []
+    for completed, elapsed in enumerate(results, 1):
+        if elapsed is not None:
+            times.append(elapsed)
+        if completed % 25 == 0:
+            print(f"Rendered {completed}/{total} panels.", flush=True)
+    if times:
+        median, p95 = np.percentile(times, [50, 95])
+        print(f"Temporal processing excluding I/O, inference and rendering: median {median:.3f}s, p95 {p95:.3f}s")
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
@@ -168,10 +300,19 @@ def main():
                            help="One panel per training case in split order")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Frangi filter device")
     parser.add_argument("--wire-mode", choices=("heuristic", "nnunet", "compare"), default="heuristic")
+    parser.add_argument("--frames", type=int, choices=(1, 2, 3), default=1,
+                        help="Use the latest one, two or three history frames")
+    parser.add_argument("--workers", type=int, default=1)
+    parser.add_argument("--layers", choices=("baseline", "appearance", "combined", "compare"),
+                        default="baseline", help="Temporal heuristic variants")
     masks = parser.add_mutually_exclusive_group()
     masks.add_argument("--nnunet-masks", type=Path, help="Existing native-resolution case_<id>.png predictions")
     masks.add_argument("--nnunet-model", type=Path, help="Dataset 503 trained model folder containing fold_0")
     args = parser.parse_args()
+    if args.layers != "baseline" and (args.frames == 1 or args.wire_mode == "nnunet"):
+        parser.error("--layers requires temporal heuristic frames")
+    if args.workers < 1 or (args.workers > 1 and args.frames == 1):
+        parser.error("Use positive workers and temporal frames for parallel rendering")
     if args.count < 1:
         parser.error("--count must be positive")
     uses_masks = args.wire_mode != "heuristic"
@@ -193,27 +334,18 @@ def main():
     mask_dir = args.nnunet_masks
     if args.nnunet_model:
         mask_dir = output / "nnunet-masks"
-        _predict_masks(dataset, positions, args.nnunet_model, mask_dir)
+        _predict_masks(dataset, positions, args.nnunet_model, mask_dir, args.frames)
     if mask_dir:
-        missing = sum(not (mask_dir / f"{_mask_name(dataset, pos)}.png").is_file()
-                      for pos in positions)
+        missing = sum(not (mask_dir / f"{stem}.png").is_file()
+                      for pos in positions for stem in _mask_stems(dataset, pos, args.frames))
         if missing:
-            parser.error(f"Missing {missing}/{len(positions)} requested masks in {mask_dir}")
-    for completed, position in enumerate(positions, start=1):
-        frame, goal = dataset.read_latest(position)
-        if mask_dir:
-            with Image.open(mask_dir / f"{_mask_name(dataset, position)}.png") as image:
-                if image.size != frame.size:
-                    parser.error(f"Mask and f6 dimensions differ at training position {position + 1}")
-                mask = np.asarray(image.convert("L")) > 0
-            geometry = analyze_frame(frame, goal, device=args.device) if args.wire_mode == "compare" else None
-            panel = _mask_panel(frame, goal, mask, geometry)
-        else:
-            geometry = analyze_frame(frame, goal, device=args.device)
-            panel = review_panel(frame, geometry)
-        panel.save(output / f"train-{position + 1:03d}.png")
-        if completed % 25 == 0:
-            print(f"Rendered {completed}/{len(positions)} panels.", flush=True)
+            parser.error(f"Missing {missing}/{len(positions) * args.frames} requested masks in {mask_dir}")
+    render = partial(_render_case, dataset, args, mask_dir, output)
+    if args.workers == 1:
+        _report(map(render, positions), len(positions))
+    else:
+        with ProcessPoolExecutor(max_workers=args.workers) as pool:
+            _report(pool.map(render, positions), len(positions))
     print(f"Wrote {len(positions)} split-0 training panels.", flush=True)
 
 
