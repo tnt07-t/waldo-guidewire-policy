@@ -7,9 +7,36 @@ from PIL import Image, ImageDraw
 
 from guidewire.diagnostics.review_single_frame import review_panel
 from guidewire.diagnostics.single_frame_geometry import _find_route, analyze_frame
+from guidewire.diagnostics.temporal_wire import track_wire
 
 
 class SingleFrameGeometryTests(unittest.TestCase):
+    def test_retracting_tip_track_keeps_outward_tangent(self):
+        masks = []
+        for end in (103, 92, 78):
+            mask = np.zeros((110, 150), dtype=bool)
+            mask[56, 12:end + 1] = True
+            masks.append(mask)
+        for count in (2, 3):
+            result = track_wire(tuple(masks[-count:]), tuple(masks[-count:]))
+            np.testing.assert_array_equal(result.tips[:, 0], [103, 92, 78][-count:])
+            np.testing.assert_allclose(result.tangent, [1, 0])
+            self.assertEqual(result.support.max(), count - 1)
+
+    def test_history_can_select_latest_wire_without_adding_old_pixels(self):
+        older = np.zeros((100, 150), dtype=bool)
+        older[40, 10:85] = True
+        latest = older.copy()
+        latest[40, 85:95] = True
+        latest[70, 5:100] = True
+        result = track_wire((older, latest), (older, latest))
+        self.assertFalse(result.selected[-1][70].any())
+        self.assertFalse((result.selected[-1] & ~latest).any())
+
+        stationary = track_wire((older, older), (older, older))
+        self.assertIsNone(stationary.tips)
+        self.assertIsNone(stationary.tangent)
+
     def test_follow_bent_vessel_from_tip(self):
         frame = Image.new("L", (420, 360), 190)
         draw = ImageDraw.Draw(frame)
@@ -54,3 +81,101 @@ class SingleFrameGeometryTests(unittest.TestCase):
         self.assertIsNone(result.angle_degrees)
         self.assertEqual(len(result.route_xy), 0)
         self.assertIn("No thin wire candidate", result.flags)
+
+
+class LayerTests(unittest.TestCase):
+    def stages(self):
+        stages = []
+        for end in (79, 89, 99):
+            mask = np.zeros((150, 180), bool)
+            mask[40, 10:end+1] = True
+            mask[90, 10:110] = True
+            faint = mask.copy()
+            faint[40, end+1:end+15] = True
+            stages.append(dict(thin=mask, faint=faint, clean=np.where(faint, .2, .8), response=mask.astype(float) + faint * .2))
+        return stages
+
+    def test_motion_breaks_close_ranking_and_recovers_extension(self):
+        from guidewire.diagnostics.temporal_wire import layered_wire
+        stages = self.stages()
+        a = layered_wire(stages, recover=False)
+        b = layered_wire(stages)
+        np.testing.assert_array_equal(a.tips[-1], [99, 40])
+        np.testing.assert_array_equal(b.tips[-1], [113, 40])
+        self.assertEqual(b.recovered.sum(), 14)
+        self.assertFalse((b.recovered & ~stages[-1]["faint"]).any())
+
+    def test_stationary_border_and_sideways_rejection(self):
+        from guidewire.diagnostics.temporal_wire import layered_wire
+        stage = self.stages()[-1]
+        stage["thin"][90] = False
+        stage["faint"] = stage["thin"].copy()
+        stage["faint"][40:65, 100] = True
+        result = layered_wire([stage] * 3)
+        np.testing.assert_array_equal(result.tips, [[99, 40]])
+        self.assertIsNone(result.recovered)
+
+    def test_uneven_moving_candidate_loses_despite_equal_median(self):
+        from guidewire.diagnostics.temporal_wire import layered_wire
+        stages = self.stages()
+        for stage in stages:
+            stage["clean"][40, 10:100:3] = .55
+        track = layered_wire(stages)
+        self.assertTrue(track.selected[-1][90, 20])
+        self.assertFalse(track.selected[-1][40, 20])
+
+    def test_coherent_motion_beats_longer_stationary_piece_but_jitter_does_not(self):
+        from guidewire.diagnostics.temporal_wire import layered_wire
+        stages = self.stages()
+        for s in stages:
+            s["thin"][90, 110:135] = True
+            s["response"][90, 110:135] = 1.2
+            s["clean"][90, 110:135] = .2
+        self.assertTrue(layered_wire(stages).selected[-1][40, 20])
+        jitter = [stages[2], stages[1], stages[2]]
+        self.assertTrue(layered_wire(jitter).selected[-1][90, 20])
+
+    def test_unstable_intensity_across_frames_disables_motion_preference(self):
+        from guidewire.diagnostics.temporal_wire import layered_wire
+        stages = self.stages()
+        stages[0]["clean"][40] = .6
+        self.assertTrue(layered_wire(stages).selected[-1][90, 20])
+
+    def test_fragment_gray_or_width_mismatch_does_not_move_tip(self):
+        from guidewire.diagnostics.temporal_wire import layered_wire
+        for mismatch in ("gray", "width"):
+            with self.subTest(mismatch=mismatch):
+                stages = self.stages()
+                s = stages[-1]
+                if mismatch == "gray":
+                    s["clean"][40, 100:114] = .55
+                else:
+                    s["faint"][39:42, 100:114] = True
+                    s["clean"][39:42, 100:114] = .2
+                    s["response"][39:42, 100:114] = .2
+                result = layered_wire(stages)
+                self.assertIsNone(result.recovered)
+                self.assertIn("Fragment mismatch", result.status)
+                np.testing.assert_array_equal(result.tips[-1], [99, 40])
+
+    def test_width_variation_penalized(self):
+        from guidewire.diagnostics.temporal_wire import _profile
+        mask = np.zeros((25, 100), bool)
+        mask[10:13, 10:90] = True
+        gray = np.full(mask.shape, .25)
+        even = _profile(mask, gray)
+        mask[8:15, 40:70] = True
+        self.assertGreater(_profile(mask, gray).variation, even.variation)
+
+    def test_uniformity_rejects_sustained_changes_but_tolerates_single_pixel(self):
+        from guidewire.diagnostics.temporal_wire import layered_wire
+        stages = self.stages()
+        for s in stages:
+            s["thin"][90] = False
+            s["clean"][40, 48] = .65
+        self.assertTrue(layered_wire(stages).selected[-1].any())
+        stages[-1]["clean"][40, 47:55] = .5
+        track = layered_wire(stages)
+        self.assertEqual(track.status, "No uniform candidate")
+        self.assertFalse(track.selected[-1].any())
+        self.assertIsNone(track.tips)
