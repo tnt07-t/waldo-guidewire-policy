@@ -144,6 +144,30 @@ The local-only `notebooks/vit_tip_occlusion_pilot.ipynb` uses one split-0 traini
 
 For scoring, use the saved split-0 summary-static checkpoint and its saved movement scales. Each occlusion changes only the newest frame. Compare the change in ADVANCE probability from the original for the tip and nearby patches. The tip patch may also cover surrounding structures, so use this case to check that the edits are interpretable and the workflow runs. Keep images, patch coordinates and per-case scores on Perlmutter.
 
+## Single-frame geometry review on Perlmutter
+
+From a Perlmutter checkout containing the review code, run this in the project Python environment with PyTorch, NumPy, SciPy, and Pillow:
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --count 6
+```
+
+The command selects the first six distinct episodes in the split-0 training list and decodes only `f6` for each. It uses `DATA_DIR` when set and otherwise reads `$PSCRATCH/CS5470_FinalProject/shorthorizon2`. Start with `--count 1` for a smoke check. Use `--device cuda` on a GPU allocation to put the Frangi filter on the GPU. Open the PNG panels from the printed scratch directory in the Perlmutter VS Code session. Keep panels and per-case notes on Perlmutter.
+
+Run `python -m guidewire.diagnostics.review_single_frame --all-training` to render all 267 split-0 training cases in split order. Each PNG is named for its one-based training position, from `train-001.png` through `train-267.png`.
+
+For each case, first inspect the native `f6` and identify the visible wire and tip independently. Compare with the cleaned frame, then check whether the cyan wire and tip arrow follow the physical wire. The pink ring shows the original `goal_xy`. Compare the continuous Frangi response to the green route and its entrance arrow. Gold dashes show gaps from the tip or goal to the nearest supported route cell. Verify that the green path follows a vessel and that the displayed angle agrees with the visible directions. A small angle indicates alignment and an angle near 180° indicates opposing directions. The endpoint order, Frangi response and path are image-based estimates. Record ambiguous human judgments, false tips, and implausible routes independently of the automatic flags.
+
+### Single-frame review gate and paired classifier plan
+
+The following protocol is proposed. The local synthetic pilot verified panel generation. The independent Perlmutter audit and classifier comparison are pending.
+
+1. **Fix the audit sample.** Use the episode-diverse six-case split-0 training pilot above. Keep a separate challenge set for difficult cases. Audit both flagged and unflagged predictions and report each sample separately so enrichment for failures does not distort pilot coverage.
+2. **Record independent marks before revealing estimates.** In a staged review, show only raw native-resolution `f6`, with action and predictions hidden. Mark the tip and a nearby proximal point on the wire. Their displacement from proximal point to tip defines the forward direction. Then reveal `goal_xy` and mark the visible vessel branch toward it and its entrance direction, or record ambiguous branch or unreadable anatomy. Save the marks before revealing cleanup, continuous vessel response and the overlay. The current combined panel already draws wire and route arrows. Highlight the actual tangent segments used for both arrows in the proposed review and keep both endpoint snap gaps visible. Verify that 0° means aligned and 180° means opposite.
+3. **Set and apply the gate.** Use repeated independent human marks on training cases to set native-pixel and angular tolerances before scoring predictions. Check tip offset, tip direction and reversals, route entrance direction, agreement with the chosen branch, vessel support across the route, snap gaps, and whether cleanup removes visible anatomy or leaves artifacts that drive a prediction. Report usable and ambiguous counts over all reviewed cases, plus pass/failure counts with the number assessable for each check. Count confident-looking failures among unflagged cases. Revise the estimator or flags for unflagged reversals or unsupported routes, then repeat the gate on fresh, previously untouched training episodes. Tran reviews the evidence and approves moving to classification.
+4. **Lock both inputs and the analysis after signoff.** Freeze geometry features and flags. Compare geometry alone against identical geometry plus one frozen DINOv2 embedding of cleaned `f6` before any review annotations. Fix the encoder, input preparation and pooling before fitting. Keep the encoder frozen throughout. Use the same 267 split-0 training rows and 80 validation rows in both arms, retaining ambiguous rows with shared flags and imputing missing geometry from each fold’s training rows.
+5. **Fit and compare matched predictions.** Use identical episode-grouped training-only cross-validation folds, logistic heads, scaling procedure, class-weight rule, decision threshold and candidate `C` grid. Fit scaling and imputation inside each training fold and select `C` separately per arm by training-fold cross-validation. Refit on all training episodes and score validation once. Report each arm’s balanced accuracy and per-action recall, the paired balanced-accuracy difference (embedding arm minus geometry), and an interval from resampling whole validation episodes with both arms’ predictions kept together. Report discordant correctness counts in both directions and usable/ambiguous coverage with denominators. This split-0 comparison is exploratory. Reserve all 69 test rows. Action labels represent operator decisions. Keep images, marks, embeddings and per-case predictions on Perlmutter and share only aggregates.
+
 ## Independent tip and crop audit on Perlmutter
 
 **Question.** Can a person identify the physical guidewire tip in the latest frame, and does Andrew’s frozen estimate agree well enough to inform crop coverage? The goal marker shows where the operator is aiming and can be far from the tip.
