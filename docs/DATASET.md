@@ -158,6 +158,19 @@ Run `python -m guidewire.diagnostics.review_single_frame --all-training` to rend
 
 For each case, first inspect the native `f6` and identify the visible wire and tip independently. Compare with the cleaned frame, then check whether the cyan wire and tip arrow follow the physical wire. The pink ring shows the original `goal_xy`. Compare the continuous Frangi response to the green route and its entrance arrow. Gold dashes show gaps from the tip or goal to the nearest supported route cell. Verify that the green path follows a vessel and that the displayed angle agrees with the visible directions. A small angle indicates alignment and an angle near 180° indicates opposing directions. The endpoint order, Frangi response and path are image-based estimates. Record ambiguous human judgments, false tips, and implausible routes independently of the automatic flags.
 
+### Compare the heuristic with Suhani’s nnU-Net
+
+From the updated checkout on a Perlmutter GPU allocation, activate the existing nnU-Net environment and set `NNUNET_MODEL` to the accessible Dataset 503 model directory containing `fold_0/checkpoint_best.pth`, `dataset.json`, and `plans.json`. Run:
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --all-training \
+  --wire-mode compare --device cuda --nnunet-model "${NNUNET_MODEL:?Set NNUNET_MODEL to Suhani's Dataset 503 model directory}"
+```
+
+Use `--count 1` in place of `--all-training` for a smoke check. Each comparison panel shows native `f6`, the heuristic overlay, and the nnU-Net mask in the same native coordinates. Switch to `--wire-mode nnunet` for just the original and learned overlay. For the original four-panel gallery, use the default `heuristic` mode without any nnU-Net argument.
+
+Inference uses the pilot’s cleaned grayscale and black top-hat channels. The printed gallery directory also contains `nnunet-masks`. To rerender, replace `--nnunet-model` with `--nnunet-masks /path/to/nnunet-masks` and omit `--device cuda` for CPU rendering. The mask directory must cover every requested position. Keep the source images, channels, masks, and galleries on Perlmutter. This is a visual review of the steering training split, which includes cases the segmenter trained on.
+
 ### Single-frame review gate and paired classifier plan
 
 The following protocol is proposed. The local synthetic pilot verified panel generation. The independent Perlmutter audit and classifier comparison are pending.
