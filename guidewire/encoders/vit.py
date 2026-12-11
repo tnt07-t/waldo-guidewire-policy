@@ -78,6 +78,30 @@ class DINOv2Encoder:
         return {'goal_features': features[0], 'history_features': features[1:2]}
 
     @torch.inference_mode()
+    def encode_patches(self, images, *, image_chunk_size=8):
+        """Frozen full-view patch tokens [N, 1369, 384] of normalized [N, 3, 518, 518] images.
+
+        Row-major 37x37 grid, CLS removed; token ``p`` covers input pixels
+        rows 14*(p // 37) and columns 14*(p % 37), 14 px each.
+        """
+        if type(image_chunk_size) is not int or image_chunk_size <= 0:
+            raise ValueError('image_chunk_size must be a positive integer')
+        if images.ndim != 4 or tuple(images.shape[1:]) != (3, 518, 518) or len(images) == 0:
+            raise ValueError('Expected normalized [N,3,518,518] images')
+        if images.dtype != torch.float32 or not torch.isfinite(images).all():
+            raise ValueError('Inputs must be finite normalized float32 tensors')
+        if getattr(self.backbone, 'num_prefix_tokens', None) != 1:
+            raise ValueError('Expected one CLS prefix token for the selected checkpoint')
+        self.backbone.eval()
+        outputs = []
+        for chunk in images.split(image_chunk_size):
+            tokens = self.backbone.forward_features(chunk.to(self.device))
+            if tokens.shape != (len(chunk), 1370, 384) or not torch.isfinite(tokens).all():
+                raise ValueError('Expected finite CLS + 37x37 patch tokens of width 384')
+            outputs.append(tokens[:, 1:])
+        return torch.cat(outputs)
+
+    @torch.inference_mode()
     def encode_latest(self, goal, latest, *, image_chunk_size=1):
         """Encode only one goal and latest image; preserve the shared preparation."""
         if type(image_chunk_size) is not int or image_chunk_size <= 0:
