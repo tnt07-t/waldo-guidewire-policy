@@ -61,3 +61,7 @@ python -m unittest discover -s tests -p 'test_cnn_gru_train.py' -v
 All 35 synthetic training tests passed locally. Tests cover effective presets, CSV accuracy and interruption handling, matched
 sweeps and baseline differences, preservation of inputs, and existing model and
 training behavior. Real-data regularization outcomes remain unmeasured.
+
+## nnU-Net 2D wire-segmentation pilot (`suhani/nnunet`)
+
+A 2D nnU-Net v2 wire-segmentation workflow (`guidewire/nnunet/`, `scripts/nnunet/`, `tests/test_nnunet.py`, Perlmutter commit `a8c6847`) was implemented and verified (7/7 unit tests passing; 10-case Frangi smoke test Dataset 599 passing). On Dataset 503 (29 tune cases from the shared 50-mark CSV; annotation holdout reserved), fold-0 full-image validation (6 cases, `checkpoint_best.pth`, stopped after 67/250 epochs) achieved **0.810 mean Dice**, **0.684 mean IoU**, **0.972 mean clDice**, and **3.0 mean connected components**. Downstream ADVANCE/RETRACT performance with nnU-Net features is not yet measured; the next step is a matched Split 0 no-GRU probe comparison (baseline frozen ResNet-18 latest+goal vs. baseline + nnU-Net wire features, with 0.547 metadata-only BA as reference). See [NNUNET_WIRE_PILOT.md](NNUNET_WIRE_PILOT.md).

@@ -14,6 +14,7 @@ Read only what you need, in this order:
 
 8. [Saved-result review](grp2/EXPERIMENT_REVIEW.md) — review permitted aggregates with the output-free notebook; no new training.
 9. [Wire-vessel geometry transformer](grp2/GEOMETRY_TRANSFORMER.md) - soft wire and vessel geometry on the DINOv2 patch grid, a cheap arm comparison in `guidewire/geometry/`, and further hypotheses; not yet run on the dataset.
+10. [nnU-Net 2D wire-segmentation pilot](grp1/NNUNET_WIRE_PILOT.md) — completed Dataset 503 fold-0 wire-segmentation pilot (`suhani/nnunet`) and next Split 0 no-GRU ADVANCE/RETRACT comparison.
 
 ## Working together
 
