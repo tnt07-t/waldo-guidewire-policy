@@ -75,12 +75,16 @@ def vesselness(eigenvalues, *, c, beta=BETA):
     return torch.where(c > 0, out, torch.zeros_like(out))
 
 
-def _respond(gray, ignore):
-    """[N,1,H,W] float32 gray and bool ignore -> [N,H,W] uint8 vessel response."""
-    clean = smooth_fill(gray, ignore)
+def cleaned_vesselness(clean, ignore):
+    """Continuous [N,1,H,W] vessel response from cleaned grayscale and an ignore mask."""
     eigenvalues = [hessian_eigenvalues(clean, sigma) for sigma in VESSEL_SIGMAS]
     response = vesselness(eigenvalues, c=quantile_c(eigenvalues, ~ignore))
-    response = torch.where(ignore, torch.zeros_like(response), response)
+    return torch.where(ignore, torch.zeros_like(response), response)
+
+
+def _respond(gray, ignore):
+    """[N,1,H,W] float32 gray and bool ignore -> [N,H,W] uint8 vessel response."""
+    response = cleaned_vesselness(smooth_fill(gray, ignore), ignore)
     return torch.round(response * 255.0).clamp(0, 255).to(torch.uint8)[:, 0]
 
 

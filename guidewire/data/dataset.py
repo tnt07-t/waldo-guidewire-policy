@@ -90,6 +90,11 @@ class GuidewireDataset:
         latest = self._read_image(paths[-1], row_index)
         return goal, latest, tuple(record["goal_xy"])
 
+    def read_latest(self, index):
+        """Decode f6 alone and return it with the native target coordinates."""
+        row_index, record = self._image_record(index)
+        return self._read_image(record["paths"][-1], row_index), tuple(record["goal_xy"])
+
     def __getitem__(self, index):
         row_index, record = self._image_record(index)
         depth = record["depth_relative_mm"]

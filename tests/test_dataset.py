@@ -86,6 +86,17 @@ class DatasetTests(unittest.TestCase):
         self.assertEqual(latest.getpixel((0, 0)), 26)
         self.assertEqual(xy, (8.25, 4.75))
 
+    def test_latest_only_decodes_f6(self):
+        dataset = self.dataset()
+        record = dataset.records[dataset.indices[0]]
+        for path in record["paths"][:-1] + record["clean_paths"]:
+            (self.root / path).unlink()
+        del record["depth_relative_mm"], record["history_offsets_s"]
+
+        latest, goal = dataset.read_latest(0)
+        self.assertEqual(latest.getpixel((0, 0)), 26)
+        self.assertEqual(goal, (8.25, 4.75))
+
     def test_color_images_are_not_converted(self):
         Image.new("RGBA", (17, 19), (11, 22, 33, 44)).save(
             self.root / "row2-image0.png")
