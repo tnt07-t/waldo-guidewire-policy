@@ -106,17 +106,17 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
 def probabilities(head, data):
     head.eval()
     with torch.no_grad():
-        return head(*data[:3]).softmax(-1)[:, 1].cpu().numpy()
+        return head(*data[:-1]).softmax(-1)[:, 1].cpu().numpy()
 
 
 def assess(head, data):
     """Full-partition eval-mode metrics; no updates or dropout sampling."""
     head.eval()
     with torch.no_grad():
-        logits = head(*data[:3])
+        logits = head(*data[:-1])
         probability = logits.softmax(-1)[:, 1].cpu().numpy()
-        result = metrics(data[3].cpu().numpy(), probability)
-        result["loss"] = nn.functional.cross_entropy(logits, data[3]).item()
+        result = metrics(data[-1].cpu().numpy(), probability)
+        result["loss"] = nn.functional.cross_entropy(logits, data[-1]).item()
         predicted = probability >= .5
         result["prediction_counts"] = {"retract": int((~predicted).sum()),
                                        "advance": int(predicted.sum())}
@@ -127,13 +127,16 @@ def assess(head, data):
 def fit(head, train, validation, *, epochs=100, patience=15, batch_size=32,
         lr=0.001, weight_decay=0.001, seed=0, epoch_callback=None,
         final_checkpoint_callback=None):
-    """Train-only weighted loss; select checkpoint by validation BA, ties earliest."""
+    """Train-only weighted loss; select checkpoint by validation BA, ties earliest.
+
+    ``train`` and ``validation`` are tuples of model inputs followed by labels.
+    """
     if min(epochs, patience, batch_size) < 1 or lr <= 0 or weight_decay < 0:
         raise ValueError("Invalid training budget")
-    counts = torch.bincount(train[3], minlength=2)
+    counts = torch.bincount(train[-1], minlength=2)
     if (counts == 0).any():
         raise ValueError("Both training labels required")
-    weights = len(train[3]) / (2 * counts.float())
+    weights = len(train[-1]) / (2 * counts.float())
     loss_fn = nn.CrossEntropyLoss(weight=weights)
     optimizer = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=weight_decay)
     generator = torch.Generator().manual_seed(seed)
@@ -143,13 +146,13 @@ def fit(head, train, validation, *, epochs=100, patience=15, batch_size=32,
     start = time.perf_counter()
     for epoch in range(1, epochs + 1):
         head.train()
-        order = torch.randperm(len(train[3]), generator=generator)
+        order = torch.randperm(len(train[-1]), generator=generator)
         total = 0.
         for indices in order.split(batch_size):
-            indices = indices.to(train[3].device)
+            indices = indices.to(train[-1].device)
             optimizer.zero_grad(set_to_none=True)
-            logits = head(*(x[indices] for x in train[:3]))
-            loss = loss_fn(logits, train[3][indices])
+            logits = head(*(x[indices] for x in train[:-1]))
+            loss = loss_fn(logits, train[-1][indices])
             if not torch.isfinite(loss):
                 raise RuntimeError("Non-finite loss")
             loss.backward()
@@ -162,7 +165,7 @@ def fit(head, train, validation, *, epochs=100, patience=15, batch_size=32,
             total += loss.item() * len(indices)
         train_metrics, val_metrics = assess(head, train), assess(head, validation)
         score = val_metrics["balanced_accuracy"]
-        history.append({"epoch": epoch, "batch_weighted_loss_mean": total / len(train[3]),
+        history.append({"epoch": epoch, "batch_weighted_loss_mean": total / len(train[-1]),
                         "validation_balanced_accuracy": score, "train": train_metrics,
                         "validation": val_metrics})
         if score > best_score:

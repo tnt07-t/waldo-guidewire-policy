@@ -1,0 +1,172 @@
+"""Per-case wire-vessel geometry: patch descriptors, frame series and pairwise distances.
+
+One case is the unmarked goal frame plus the six history frames, all of one
+native size, and ``goal_xy`` in the same pixel coordinates. The wire maps
+come from notebooks 07 and 08 and the vessel maps from notebook 09, through
+the package ports of those techniques; see docs/grp2/GEOMETRY_TRANSFORMER.md.
+"""
+
+import numpy as np
+import torch
+
+from guidewire.data.image_filters import vessel_enhancement, wire_enhancement
+from guidewire.data.image_filters.torch_ops import exact_float32, frame_batches
+from guidewire.data.wire_localization import batched_stages
+from guidewire.geometry.fields import (
+    GRID, along_vessel, coarse_node, line_orientation, log_distance, patch_centers, patch_index,
+    pool_max, pool_mean, sample_coarse, structure_tensor,
+)
+
+
+CHANNELS = (
+    "wire_mean", "wire_max", "wire_cos2", "wire_sin2", "recurring",
+    "vessel_mean", "roadmap_mean", "roadmap_cos2", "roadmap_sin2",
+    "wire_on_vessel", "wire_off_vessel", "alignment",
+    "goal_geodesic", "goal_euclidean", "wire_change", "ignored",
+)
+SERIES = ("depth_mm", "time_s", "route_progress_px", "wire_goal_px",
+          "on_vessel_fraction", "wire_found")
+FRAMES = 7
+TOKENS = 128
+# Patches within this many grid steps of the goal patch are always kept.
+GOAL_RADIUS = 2
+GOAL_BONUS = 10.0
+# Dijkstra grids: the goal field at 1/4 and the pairwise distances at 1/8 resolution.
+GOAL_FACTOR = 4
+PAIR_FACTOR = 8
+
+
+def frame_maps(images, static_mask, device):
+    """Wire and vessel responses (0-1), ignore masks and recurring wire pieces for each frame.
+
+    ``images[0]`` is the goal frame and gets no recurring pieces, since
+    recurrence is defined across the history frames only.
+    """
+    groups = list(frame_batches(images, static_mask, device=device, chunk_size=len(images)))
+    if len(groups) != 1:
+        raise ValueError("All frames of a case must share one size")
+    _, gray, ignore = groups[0]
+    with torch.inference_mode(), exact_float32():
+        wire = wire_enhancement._respond(gray, ignore).float() / 255
+        vessel = vessel_enhancement._respond(gray, ignore).float() / 255
+    grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
+    stages = batched_stages(list(grays[1:]), list(ignores[1:]), device=device, faint=False)
+    recurring = np.zeros(grays.shape, dtype=bool)
+    for frame, stage in enumerate(stages, start=1):
+        recurring[frame] = stage["recurring"]
+    return wire, vessel, ignore[:, 0], recurring
+
+
+def fill_missing(values, found, fallback):
+    """Carry the nearest earlier (else later) found value into frames without a wire."""
+    values = np.asarray(values, dtype=np.float64).copy()
+    if not found.any():
+        return np.full_like(values, fallback)
+    seen = np.flatnonzero(found)
+    for frame in np.flatnonzero(~found):
+        earlier = seen[seen < frame]
+        values[frame] = values[earlier[-1] if len(earlier) else seen[0]]
+    return values
+
+
+def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time):
+    """[6, len(SERIES)] per history frame; missing-wire frames are filled and flagged."""
+    route, distance, found = [], [], []
+    for mask in recurring[1:]:
+        ys, xs = np.nonzero(mask)
+        found.append(len(ys) > 0)
+        if len(ys):
+            points = np.stack((xs, ys), 1)
+            route.append(sample_coarse(goal_field, points, GOAL_FACTOR).min())
+            distance.append(np.hypot(xs - goal_xy[0], ys - goal_xy[1]).min())
+        else:
+            route.append(np.nan)
+            distance.append(np.nan)
+    found = np.asarray(found)
+    far = float(np.quantile(goal_field[np.isfinite(goal_field)], 0.95))
+    diagonal = float(np.hypot(*recurring.shape[1:]))
+    history = wire[1:]
+    on_vessel = ((history * roadmap).sum((1, 2)) / history.sum((1, 2)).clamp_min(1e-6)).cpu().numpy()
+    return np.stack((
+        np.asarray(depth, dtype=np.float64),
+        np.asarray(time, dtype=np.float64),
+        fill_missing(route, found, far),
+        fill_missing(distance, found, diagonal),
+        on_vessel,
+        found.astype(np.float64),
+    ), 1).astype(np.float32)
+
+
+def select_tokens(score, goal_patch, count):
+    """Sorted ids of the ``count`` highest-scoring patches, with the goal neighbourhood forced in."""
+    rows, cols = torch.arange(GRID * GRID) // GRID, torch.arange(GRID * GRID) % GRID
+    near = ((rows - goal_patch // GRID).abs() <= GOAL_RADIUS) & ((cols - goal_patch % GRID).abs() <= GOAL_RADIUS)
+    score = score.cpu().double() + GOAL_BONUS * near.double()
+    return score.topk(count).indices.sort().values
+
+
+def pairwise(roadmap, points):
+    """[K, K, 2] log distances between patch centers: along vessels, then straight."""
+    fields = along_vessel(roadmap, points, PAIR_FACTOR)
+    flat = fields.reshape(len(points), -1)
+    nodes = coarse_node(points, PAIR_FACTOR, fields.shape[1:])
+    vessel = flat[:, nodes]
+    vessel = np.minimum(vessel, vessel.T)
+    straight = np.hypot(*(points[:, None, :] - points[None, :, :]).transpose(2, 0, 1))
+    return np.stack((log_distance(vessel), log_distance(straight)), -1).astype(np.float32)
+
+
+def case_geometry(images, goal_xy, depth, time, *, static_mask=None, tokens=TOKENS, device="cpu"):
+    """Geometry of one case for ``WireVesselTransformer``.
+
+    ``images`` is [goal_raw, f1, ..., f6] as Pillow images. Returns numpy
+    ``positions`` [K] (patch ids, ascending), ``patch`` [7, K, 16]
+    (``CHANNELS``), ``series`` [6, 6] (``SERIES``) and ``pair`` [K, K, 2].
+    """
+    if len(images) != FRAMES or len(depth) != 6 or len(time) != 6:
+        raise ValueError("Expected the goal frame, six history frames, depths and times")
+    if not 0 < tokens <= GRID * GRID:
+        raise ValueError("tokens must be between 1 and the patch count")
+    size = images[0].size
+    goal = np.asarray(goal_xy, dtype=np.float64)
+    wire, vessel, ignore, recurring = frame_maps(images, static_mask, device)
+    roadmap = vessel.amax(0)
+    cells = GRID * GRID
+    index = patch_index(size).to(wire.device)
+    centers = patch_centers(size).numpy().astype(np.float64)
+
+    def mean(maps):
+        return pool_mean(maps, index, cells)
+
+    with torch.inference_mode():
+        wire_mean, wire_max = mean(wire), pool_max(wire, index, cells)
+        wire_tensor = mean(structure_tensor(wire).reshape(-1, *wire.shape[1:])).reshape(3, FRAMES, cells)
+        wire_orient = line_orientation(wire_tensor)
+        road_tensor = mean(structure_tensor(roadmap[None])[:, 0])
+        road_orient = line_orientation(road_tensor)[:, None].expand(2, FRAMES, cells)
+        roadmap_mean = mean(roadmap[None]).expand(FRAMES, cells)
+        recurring_mean = mean(torch.from_numpy(recurring).to(wire.device).float())
+        change = torch.zeros_like(wire_mean)
+        change[2:] = wire_mean[2:] - wire_mean[1:-1]
+        goal_field = along_vessel(roadmap, goal[None], GOAL_FACTOR)[0]
+        goal_geodesic = log_distance(sample_coarse(goal_field, centers, GOAL_FACTOR))
+        goal_straight = log_distance(np.hypot(*(centers - goal).T))
+        per_case = [torch.as_tensor(values, dtype=torch.float32, device=wire.device).expand(FRAMES, cells)
+                    for values in (goal_geodesic, goal_straight)]
+        patch = torch.stack((
+            wire_mean, wire_max, wire_orient[0], wire_orient[1], recurring_mean,
+            mean(vessel), roadmap_mean, road_orient[0], road_orient[1],
+            mean(wire * roadmap), mean(wire * (1 - roadmap)), (wire_orient * road_orient).sum(0),
+            per_case[0], per_case[1], change, mean(ignore.float()),
+        ), -1)
+        goal_patch = int(index[int(min(max(goal[1], 0), size[1] - 1)),
+                               int(min(max(goal[0], 0), size[0] - 1))])
+        positions = select_tokens(wire_max[1:].amax(0) + roadmap_mean[0], goal_patch, tokens)
+        series = frame_series(wire, roadmap, recurring, goal_field, goal, depth, time)
+        pair = pairwise(roadmap, centers[positions.numpy()])
+    return {
+        "positions": positions.numpy(),
+        "patch": patch[:, positions.to(patch.device)].cpu().numpy().astype(np.float32),
+        "series": series,
+        "pair": pair,
+    }
