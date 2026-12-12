@@ -657,10 +657,14 @@ def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
     newest = batched_stages(grays, ignores, device=device, faint=False)[-1]
     height, width = grays[-1].shape
     center = (width // 2, height // 2)
-    # Piece labels, scores and geodesics only depend on the pieces' bounding box.
     box = _bounds(newest["recurring"])
     if box is not None:
-        chosen = select_wire([{key: newest[key][box] for key in ("recurring", "response")}], depth_relative_mm)
-        x, y = piece_midpoint(chosen["seed"])
-        center = (x + box[1].start, y + box[0].start)
+        labels, ranking = rank_pieces(newest["recurring"][box], newest["response"][box])
+        # The crop uses the midpoint only. Avoid computing and ordering a tip,
+        # and restrict the geodesic maps to the selected component.
+        piece = labels == ranking[0]["label"]
+        piece_box = _bounds(piece)
+        x, y = piece_midpoint(piece[piece_box])
+        center = (x + piece_box[1].start + box[1].start,
+                  y + piece_box[0].start + box[0].start)
     return clamped_crop_box(center, width, height, size=crop_size)
