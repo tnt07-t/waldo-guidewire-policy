@@ -103,7 +103,7 @@ def _snap(point, nodes, centers):
     return int(eligible[nearest]) if distance[nearest] <= SNAP_LIMIT else None
 
 
-def _trace(strength, nodes, blocked, centers, source, target):
+def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
     """Shortest supported route, with inverse Frangi response as cost per pixel."""
     height, width = nodes.shape
     ids = np.arange(nodes.size).reshape(nodes.shape)
@@ -122,6 +122,9 @@ def _trace(strength, nodes, blocked, centers, source, target):
         step = np.linalg.norm(centers[first][usable] - centers[second][usable], axis=1)
         mean_strength = (strength[first][usable] + strength[second][usable]) / 2
         costs.append(step / mean_strength)
+    if bend and source != target:
+        return _turn_path(centers.reshape(-1, 2), source, target, bend,
+                          np.concatenate(starts), np.concatenate(stops), np.concatenate(costs))
     graph = csr_matrix(
         (np.concatenate(costs), (np.concatenate(starts), np.concatenate(stops))),
         shape=(nodes.size, nodes.size),
@@ -135,6 +138,41 @@ def _trace(strength, nodes, blocked, centers, source, target):
     return centers.reshape(-1, 2)[path[::-1]]
 
 
+def _turn_path(points, source, target, bend, starts, stops, costs):
+    """A directed edge is a state. Charge bend * (1 - cos(turn)) per transition."""
+    tail = np.r_[starts, stops]
+    head = np.r_[stops, starts]
+    cost = np.tile(costs, 2)
+    first = np.flatnonzero(tail == source)
+    last = np.flatnonzero(head == target)
+    if not len(first) or not len(last):
+        return None
+    direction = points[head] - points[tail]
+    direction /= np.linalg.norm(direction, axis=1, keepdims=True)
+    root = len(head)
+    # Group outgoing edge IDs by grid cell, then pair with each incoming edge.
+    outgoing = csr_matrix((np.arange(root), (tail, head)), shape=(len(points), len(points)))
+    next_edges = outgoing[head]
+    before = np.repeat(np.arange(root), np.diff(next_edges.indptr))
+    after = next_edges.data
+    forward = head[after] != tail[before]
+    before, after = before[forward], after[forward]
+    cosine = np.einsum("ij,ij->i", direction[before], direction[after])
+    weights = cost[after] + bend * (1 - cosine)
+    graph = csr_matrix((np.r_[weights, cost[first]],
+                        (np.r_[before, np.full(len(first), root)], np.r_[after, first])),
+                       shape=(root + 1, root + 1))
+    distances, previous = dijkstra(graph, indices=root, return_predecessors=True)
+    edge = last[np.argmin(distances[last])]
+    if not np.isfinite(distances[edge]):
+        return None
+    path = []
+    while edge != root:
+        path.append(head[edge])
+        edge = previous[edge]
+    return points[[source, *path[::-1]]]
+
+
 def _route_direction(route):
     length = np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))
     if not len(length) or length[-1] < 8:
@@ -143,7 +181,7 @@ def _route_direction(route):
     return _unit(route[stop] - route[0])
 
 
-def _find_route(response, ignore, tip, goal, flags):
+def _find_route(response, ignore, tip, goal, flags, *, bend=0):
     strength, blocked, centers = _route_grid(response, ignore)
     nodes = ~blocked & (strength >= VESSEL_MIN)
     source = _snap(tip, nodes, centers)
@@ -154,7 +192,7 @@ def _find_route(response, ignore, tip, goal, flags):
         flags.append("No vessel response close to the goal")
     if source is None or target is None:
         return np.empty((0, 2)), None
-    route = _trace(strength, nodes, blocked, centers, source, target)
+    route = _trace(strength, nodes, blocked, centers, source, target, bend=bend)
     if route is None:
         flags.append("No connected vessel response between tip and goal")
         return np.empty((0, 2)), None
@@ -169,7 +207,7 @@ def _find_route(response, ignore, tip, goal, flags):
     strong_target = _snap(goal, strong, centers)
     alternative = None
     if strong_source is not None and strong_target is not None:
-        alternative = _trace(strength, strong, blocked, centers, strong_source, strong_target)
+        alternative = _trace(strength, strong, blocked, centers, strong_source, strong_target, bend=bend)
     if alternative is None:
         flags.append("Route depends on weaker vessel response")
     else:

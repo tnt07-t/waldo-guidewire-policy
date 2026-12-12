@@ -200,6 +200,23 @@ The detector runs separately on each frame. Recent overlap gives matching candid
 
 Saved masks use `case_<id>_f4.png`, `case_<id>_f5.png`, and the existing `case_<id>.png` for `f6`. A three-frame mask cache also works with two or one frame. Keep the masks and gallery on Perlmutter.
 
+### Compare vessel maps at a fixed tip
+
+In an interactive Perlmutter compute shell with this checkout, run the CPU gallery on split 0. Keep the entire output in scratch.
+
+```bash
+module load pytorch/2.13.0
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_vessels --all-training --workers 16
+```
+
+Use at most the allocated CPU count. The default tip is Appearance on f4–f6, with no faint extension. Select `--tip single`, `baseline`, `appearance` or `combined` for a separate run. A border estimate has no motion evidence. One tip and tangent are held fixed within each panel. When there is no estimate or an endpoint is masked, inspect the maps alone. Snapped vessel cells can differ between maps. Gold connectors show those distances. Both columns use the same Dijkstra settings. Optional `--turn-cost` applies a heading penalty of 18 times one minus the cosine of the turn to **both** paths. It can discourage false turns at crossings but can also penalize real forks.
+
+The two columns show **Baseline** and **Layered**. Read the unmarked maps above the route overlays. Baseline uses Frangi on cleaned f6. Layered divides out the sigma-60 background and adds back 70% of the seven-pixel black top-hat before Frangi to reduce narrow wire shortcuts. This can also weaken narrow vessels. The same processing applies to any accepted history frame. Without a clearer aligned frame the candidate uses processed f6 alone. This compares the combined method as a whole and cannot attribute gains to individual layers.
+
+History adapts notebook 10 to one case. Rank usable half-resolution area above or equal to 0.15 with a common sensitivity (median of the six half-maximum Hessian norms). This differs from the training-wide calibration and episode grouping. Relative rank can favor clutter. Check only scores above f6, in descending order. Estimate translation by cross-correlating masked band-pass images at half resolution. Require correlation at least 0.55, peak margin 0.05 outside four half-resolution pixels and shifts up to 16 native pixels per axis. Local motion can still misalign branches. Take the larger of current and 75% of aligned earlier response only on jointly valid pixels with current response at least 0.08 or response at least 0.20 within a five-pixel square radius. These settings are exploratory. No future cases, action labels or marked goal image enter the maps.
+
+Review tip validity separately. For each map record visible branch coverage, lost anatomy and false lines even if routing abstains. For readable anatomy with a credible tip, compare branch choice, gaps, crossing errors and entrance direction. Keep border-only tips and unreadable cases separate. Higher connection counts alone do not show better routing. Private JSON beside each PNG includes tip source and status, history selection, route flags, projected lengths, length-to-chord ratios, entrance vectors, angles, snap gaps and processing times in the order printed by the runner. Angles compare the wire tangent with the route entrance, independent of travel direction. These are 2D diagnostics only.
+
 ### Single-frame review gate and paired classifier plan
 
 The following protocol is proposed. The local synthetic pilot verified panel generation. The independent Perlmutter audit and classifier comparison are pending.
