@@ -36,11 +36,13 @@ GOAL_FACTOR = 4
 PAIR_FACTOR = 8
 
 
-def frame_maps(images, static_mask, device):
+def frame_maps(images, static_mask, device, wire_masks=None):
     """Wire and vessel responses (0-1), ignore masks and recurring wire pieces for each frame.
 
     ``images[0]`` is the goal frame and gets no recurring pieces, since
-    recurrence is defined across the history frames only.
+    recurrence is defined across the history frames only. ``wire_masks``
+    replaces the heuristic wire response with one binary mask per frame,
+    so a learned detector can supply the same geometry inputs.
     """
     groups = list(frame_batches(images, static_mask, device=device, chunk_size=len(images)))
     if len(groups) != 1:
@@ -50,10 +52,17 @@ def frame_maps(images, static_mask, device):
         wire = wire_enhancement._respond(gray, ignore).float() / 255
         vessel = vessel_enhancement._respond(gray, ignore).float() / 255
     grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
-    stages = batched_stages(list(grays[1:]), list(ignores[1:]), device=device, faint=False)
     recurring = np.zeros(grays.shape, dtype=bool)
-    for frame, stage in enumerate(stages, start=1):
-        recurring[frame] = stage["recurring"]
+    if wire_masks is None:
+        stages = batched_stages(list(grays[1:]), list(ignores[1:]), device=device, faint=False)
+        for frame, stage in enumerate(stages, start=1):
+            recurring[frame] = stage["recurring"]
+    else:
+        stacked = np.stack([np.asarray(mask, dtype=bool) for mask in wire_masks])
+        if stacked.shape != tuple(grays.shape):
+            raise ValueError("wire_masks must match the seven case frames")
+        wire = torch.from_numpy(stacked.astype(np.float32)).to(device=wire.device)
+        recurring[1:] = stacked[1:]
     return wire, vessel, ignore[:, 0], recurring
 
 
@@ -116,7 +125,8 @@ def pairwise(roadmap, points):
     return np.stack((log_distance(vessel), log_distance(straight)), -1).astype(np.float32)
 
 
-def case_geometry(images, goal_xy, depth, time, *, static_mask=None, tokens=TOKENS, device="cpu"):
+def case_geometry(images, goal_xy, depth, time, *, static_mask=None, tokens=TOKENS, device="cpu",
+                  wire_masks=None):
     """Geometry of one case for ``WireVesselTransformer``.
 
     ``images`` is [goal_raw, f1, ..., f6] as Pillow images. Returns numpy
@@ -129,7 +139,7 @@ def case_geometry(images, goal_xy, depth, time, *, static_mask=None, tokens=TOKE
         raise ValueError("tokens must be between 1 and the patch count")
     size = images[0].size
     goal = np.asarray(goal_xy, dtype=np.float64)
-    wire, vessel, ignore, recurring = frame_maps(images, static_mask, device)
+    wire, vessel, ignore, recurring = frame_maps(images, static_mask, device, wire_masks=wire_masks)
     roadmap = vessel.amax(0)
     cells = GRID * GRID
     index = patch_index(size).to(wire.device)

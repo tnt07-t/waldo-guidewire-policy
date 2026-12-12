@@ -8,6 +8,7 @@ from scipy import ndimage
 import torch
 
 from guidewire.data.image_filters import wire_enhancement
+from guidewire.data.image_filters.torch_ops import masked_quantile
 from guidewire.data.image_filters.wire_enhancement import BLUR, TOP_QUANTILE, WINDOW
 from guidewire.data.wire_localization import (
     CURSOR, EDGE_MARGIN, _effective_margin, clean_frame, gray_array, ignore_mask, wire_response,
@@ -55,6 +56,30 @@ def gray_of(image):
 
 
 class WireEnhancementTests(unittest.TestCase):
+    def test_upper_quantiles_with_different_valid_pixel_counts(self):
+        rng = np.random.default_rng(12)
+        values = rng.random((4, 1, 16, 32)).astype(np.float32)
+        valid = rng.random(values.shape) > 0.25
+        valid[0] = False
+        valid[1] = False
+        valid[1, 0, 0, 0] = True
+        values[~valid] = 2.0
+        devices = ("cpu", "cuda") if torch.cuda.is_available() else ("cpu",)
+        for device in devices:
+            for quantile in (0.5, 0.99, 0.999, 1.0):
+                with self.subTest(device=device, quantile=quantile):
+                    expected = [
+                        float(np.quantile(frame[mask], quantile)) if mask.any() else 0.0
+                        for frame, mask in zip(values, valid)
+                    ]
+                    actual = masked_quantile(
+                        torch.from_numpy(values).to(device),
+                        torch.from_numpy(valid).to(device),
+                        quantile,
+                    )
+                    np.testing.assert_allclose(actual, expected, rtol=1e-7, atol=0)
+
+
     def assertMatchesReference(self, actual, expected):
         difference = np.abs(actual.astype(int) - expected.astype(int))
         # Float32 rounding can move a value across a half-level; nothing more.

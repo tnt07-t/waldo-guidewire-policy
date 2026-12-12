@@ -13,8 +13,9 @@ Read only what you need, in this order:
 7. [Attention experiment log](grp2/ATTENTION_EXPERIMENTS.md) — completed comparisons, key discoveries, limitations and next decisions.
 
 8. [Saved-result review](grp2/EXPERIMENT_REVIEW.md) — review permitted aggregates with the output-free notebook; no new training.
-9. [Wire-vessel geometry transformer](grp2/GEOMETRY_TRANSFORMER.md) - soft wire and vessel geometry on the DINOv2 patch grid, a cheap arm comparison in `guidewire/geometry/`, and further hypotheses; not yet run on the dataset.
+9. [Wire-vessel geometry transformer](grp2/GEOMETRY_TRANSFORMER.md) - soft wire and vessel geometry on the DINOv2 patch grid, split-0 and split-1 recall comparisons, crop-latency notes, and the train-only threshold check in `guidewire/geometry/recall_balance.py`.
 10. [nnU-Net 2D wire-segmentation pilot](grp1/NNUNET_WIRE_PILOT.md) — completed Dataset 503 fold-0 wire-segmentation pilot (`suhani/nnunet`) and next Split 0 no-GRU ADVANCE/RETRACT comparison.
+11. [Dual-detector ADVANCE/RETRACT pipeline](grp1/DETECTOR_PIPELINE.md) — heuristic or nnU-Net wire detection, shared crop + geometry, and the matched Split 0 comparison commands.
 
 ## Working together
 
