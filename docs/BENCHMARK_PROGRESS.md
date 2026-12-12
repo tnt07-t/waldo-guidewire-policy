@@ -45,7 +45,7 @@ The split‑1 integrated vote with Suhani’s binary strongest-segment masks sco
 
 The original geometry vote scored **69.16% BA on the same split**. The integrated input narrowed the recurring set to one segment per frame and replaced the continuous wire response with that binary mask. The 12.67-point gap does not isolate either change. Array `63093493` holds the data, training, and vote fixed and tests two controls against the completed binary-mask run:
 
-1. **Strongest + soft:** keep the strongest segment for recurrence and restore the continuous response in the geometry channels.
-2. **Original soft:** restore the continuous response and the original set of recurring segments.
+1. **Strongest + soft, completed:** keeping the strongest segment for recurrence and restoring the continuous response raised split-1 scores to **71.23% overall and 70.63% BA**, with **21/34 RETRACT** and **31/39 ADVANCE** correct. The run recovered 10 decisions and 14.14 BA points over the binary-input run on these 73 cases. The vote timed **1.47 s median / 1.78 s p95** on 16 decoded-frame cases, with 4.66 ms median for the heads. Job 63093493_1 finished in 17:24. This isolates the effect of retaining graded wire evidence in this model and split.
+2. **Original soft, queued:** restore the continuous response and the original set of recurring segments.
 
 Job `63093599` repeats Suhani’s ResNet crop + geometry training recipe on split 1 to check whether its 70.16% split‑0 BA generalizes. Once accuracy is replicated, benchmark the selected trained pipeline with the same latency boundary and check whether the detector and crop can reuse one preprocessing pass. [Controlled wire-input code](https://github.com/tnt07-t/waldo-guidewire-policy/commit/cc64fae)
