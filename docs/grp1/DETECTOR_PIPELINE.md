@@ -58,8 +58,10 @@ Use the heuristic history masks and the geometry-transformer feature path from t
 
 ```sh
 python -m guidewire.pipeline.geometry_vote \
-  --data-dir "$DATA_DIR" --split-position 1 --device cuda \
+  --data-dir "$DATA_DIR" --split-position 1 --device cuda --wire-input strongest-soft \
   --output-dir "$PSCRATCH/waldo-pipeline/geometry-vote-split1"
 ```
 
 The command evaluates every validation case and writes aggregate accuracy, balanced accuracy, both recalls, and private checkpoints. It then replays up to 16 evenly spaced validation cases from decoded frames, with a fresh heuristic detection and geometry extraction for each case. The median and p95 include the vote and exclude disk decode, initialization, and warm-up. The test partition remains reserved.
+
+The strongest-soft mode keeps the selected history masks for recurrence and retains the continuous wire-filter response. On split 1 it reached 71.23% overall and 70.63% balanced accuracy, versus 57.53% and 56.49% for strongest-binary. Use strongest-binary to reproduce the earlier mask-only benchmark. Use original-soft to restore all recurring segments and the continuous response.
