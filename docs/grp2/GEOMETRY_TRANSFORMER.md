@@ -1,8 +1,27 @@
 # Wire-vessel geometry transformer on DINOv2
 
-Status: proposal with a first cheap test implemented in `guidewire/geometry/`.
-The code is written and unit-tested against invented inputs only.
-Nothing on this page has run on the dataset yet.
+Status: geometry models have been trained on real split-0 data on Perlmutter. The held-out test partition remains reserved.
+
+## Split-0 recall comparison
+
+The matched run used the same cached features, 267 training cases, 80 validation cases and three seeds. Both arms used the same spatial geometry and vessel-distance bias. The second arm kept depth and time as its sequence summary and removed the derived route and wire-motion measurements from that summary branch.
+
+| Arm | Balanced accuracy | RETRACT recall | ADVANCE recall | ROC AUC |
+|---|---:|---:|---:|---:|
+| Full geometry | 63.60% | 76.47% | 50.72% | 0.645 |
+| Spatial geometry with depth and time | 65.84% | 68.63% | 63.04% | 0.631 |
+
+Balanced accuracy improved by 3.2, 0.6 and 2.9 points across the seeds. The absolute recall gap fell from 28.6 to 4.6, 32.4 to 7.5, and 16.2 to 4.6 points. The summary branch affected the operating point on this split. These runs changed the derived summaries as a group, so they do not isolate an individual feature.
+
+Run again with the existing training entry point:
+
+```bash
+python -m guidewire.geometry train --cache-dir "$CACHE_DIR" --output-dir "$OUTPUT_DIR" \
+  --device cuda --seeds 3 --epochs 100 --patience 15 --arms geometry custom \
+  --base geometry --series metadata --name geometry_metadata_series
+```
+
+The separate threshold experiment used three episode-grouped training folds and 15 fixed epochs. On its own matched fit, replacing the 0.5 threshold with a training-selected threshold changed validation balanced accuracy from 56.59% to 54.90%. RETRACT and ADVANCE recalls changed from 58.82% and 54.35% to 59.80% and 50.00%. The threshold change did not improve recall balance on this split.
 
 ## Objective
 
