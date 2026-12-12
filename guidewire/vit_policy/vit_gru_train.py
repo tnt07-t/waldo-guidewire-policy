@@ -4,6 +4,7 @@ Fresh initialization only. Checkpoints support evaluation, not training resume.
 """
 
 from guidewire.vit_policy._provenance import source_hashes
+from guidewire.data.crop_review import CropReview, PREVIEW_SIZE
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, nullcontext
 import argparse
@@ -401,6 +402,20 @@ def run_worker(args):
     check_partitions(train, validation)
     if (len(train), len(validation)) != (267, 80):
         raise ValueError('Real split-0 counts must be 267/80')
+    review_context = {}
+    if args.crop_review is not None:
+        review = CropReview(args.crop_review, args.data_dir)
+        review_options = dict(include_screened=args.include_screened, apply_crop=not args.review_full_frame)
+        train, train_counts = review.partition(train, **review_options)
+        validation, validation_counts = review.partition(validation, **review_options)
+        coverage = {'train': train_counts, 'validation': validation_counts}
+        print('Crop review coverage:', json.dumps(coverage), flush=True)
+        review_context = {'crop_review_sha256': review.digest, 'crop_review_coverage': coverage,
+                          'crop_review_include_screened': args.include_screened,
+                          'crop_review_view': 'full_frame' if args.review_full_frame else 'crop'}
+        if not all(group['approved'][action] + group.get('screened', {}).get(action, 0) > 0
+                   for group in coverage.values() for action in ('RETRACT', 'ADVANCE')):
+            raise ValueError('Selected crops must include both classes in training and validation')
     # Learn unit-conversion scales from training metadata only.
     metadata, labels, scales = training_inputs(train)
     val_metadata, val_labels = validation_inputs(validation, scales)
@@ -416,24 +431,32 @@ def run_worker(args):
     crop_size = config.get('goal_crop_size')
     timings = {}
     start = time.monotonic()
-    features = extract((train, validation), DINOv2Preprocessor(), encoder,
+    prepare = DINOv2Preprocessor(size=PREVIEW_SIZE) if review_context else DINOv2Preprocessor()
+    features = extract((train, validation), prepare, encoder,
                        seconds=config['extraction_seconds'], model=config['model'],
                        goal_crop_size=crop_size, timings=timings)
     extraction_seconds = time.monotonic()-start
     verify_frozen(encoder.backbone, snapshot)
     preparation = 'Existing full-view 518-square DINOv2Preprocessor; no augmentation'
+    source_files = ['vit_gru_train.py', 'vit_gru.py', 'vit_static.py', 'vit_grid.py', 'vit_gru_debug.py',
+                    'vit.py', 'preprocessing.py', 'dataset.py']
     if crop_size is not None:
         preparation = f'Shared {crop_size}-square in-frame RGB goal crop, then 518-square DINOv2Preprocessor; no augmentation'
+    if review_context:
+        if not args.review_full_frame:
+            preparation = f'Selected shared logo-free crop, then {PREVIEW_SIZE}-square DINOv2Preprocessor; no augmentation'
+        source_files.append('crop_review.py')
     context = dict(config=config, head=head_description(make_head(config)), checkpoint=CHECKPOINT,
                    preparation=preparation,
                    metadata_scale_depth_time=scales.tolist(), metadata_scaling='training population std; no centering',
                    train_rows=list(train.indices), validation_rows=list(validation.indices),
-                   code_sha256=source_hashes(('vit_gru_train.py', 'vit_gru.py', 'vit_static.py', 'vit_grid.py', 'vit_gru_debug.py', 'vit.py', 'preprocessing.py', 'dataset.py')),
+                   code_sha256=source_hashes(source_files),
                    git_commit=subprocess.run(['git','rev-parse','HEAD'], cwd=Path(__file__).parent,
                                              capture_output=True, text=True).stdout.strip(),
                    git_dirty=bool(subprocess.run(['git','status','--porcelain'], cwd=Path(__file__).parent,
                                                  capture_output=True, text=True).stdout.strip()),
-                   versions={name: importlib.metadata.version(name) for name in ('torch','timm','Pillow')})
+                   versions={name: importlib.metadata.version(name) for name in ('torch','timm','Pillow')},
+                   **review_context)
     save_json(args.output_dir, 'run_context.json', context)
     data = [tuple(x.to(device) for x in (*feature, meta, target))
             for feature, meta, target in zip(features, (metadata,val_metadata), (labels,val_labels))]
@@ -443,6 +466,7 @@ def run_worker(args):
                   peak_cuda_allocated_bytes=torch.cuda.max_memory_allocated(device) if device.type=='cuda' else None)
     if timings:
         result['extraction_stages_seconds'] = timings
+    result.update(review_context)
     save_json(args.output_dir, 'summary.json', result)
     return 0 if result['status']=='completed' else 2
 
@@ -461,6 +485,12 @@ def main(argv=None):
     parser.add_argument('--weight-decay', type=float, default=None, help='Default: 0.01 for GRU; 0 for static')
     parser.add_argument('--goal-crop-size', type=int,
                         help='In-frame RGB crop size in native pixels for static_latest_goal_metadata (default: full view)')
+    parser.add_argument('--crop-review', type=Path,
+                        help='Train the static model on approved logo-free crops in this review manifest')
+    parser.add_argument('--include-screened', action='store_true',
+                        help='Also use automatically screened crops without a manual decision')
+    parser.add_argument('--review-full-frame', action='store_true',
+                        help='Use the manifest-selected rows with original full-frame images')
     parser.add_argument('--worker', action='store_true', help=argparse.SUPPRESS)
     args = parser.parse_args(argv)
     try:
@@ -468,6 +498,12 @@ def main(argv=None):
                                  goal_crop_size=args.goal_crop_size)
     except ValueError as error:
         parser.error(str(error))
+    if args.crop_review is not None and (args.model != 'static_latest_goal_metadata' or args.goal_crop_size is not None):
+        parser.error('--crop-review requires static_latest_goal_metadata and cannot combine with --goal-crop-size')
+    if args.include_screened and args.crop_review is None:
+        parser.error('--include-screened requires --crop-review')
+    if args.review_full_frame and args.crop_review is None:
+        parser.error('--review-full-frame requires --crop-review')
     if not os.environ.get('SLURM_JOB_ID') or not os.environ.get('PSCRATCH') or args.data_dir is None:
         parser.error('Use an allocated Perlmutter compute node with PSCRATCH and DATA_DIR set')
     scratch = Path(os.environ['PSCRATCH']).resolve()
@@ -478,6 +514,10 @@ def main(argv=None):
         parser.error('Output must be outside dataset')
     if not args.data_dir.is_dir():
         parser.error('Missing dataset directory')
+    if args.crop_review is not None:
+        args.crop_review = args.crop_review.resolve()
+        if scratch not in args.crop_review.parents or not args.crop_review.is_file():
+            parser.error('Crop review must be an existing manifest beneath PSCRATCH')
     if args.worker:
         return run_worker(args)
     if args.output_dir.exists():
@@ -493,6 +533,12 @@ def main(argv=None):
                '--weight-decay', str(config['weight_decay'])]
     if args.goal_crop_size is not None:
         command.extend(['--goal-crop-size', str(args.goal_crop_size)])
+    if args.crop_review is not None:
+        command.extend(['--crop-review', str(args.crop_review)])
+    if args.include_screened:
+        command.append('--include-screened')
+    if args.review_full_frame:
+        command.append('--review-full-frame')
     code, timeout = supervise(command, seconds=config['overall_seconds'])
     path = args.output_dir/'summary.json'
     result = json.loads(path.read_text()) if path.exists() else {}
