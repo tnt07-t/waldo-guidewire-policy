@@ -21,17 +21,21 @@ SEEDS = (0, 1, 2)
 TRAINING = dict(epochs=100, patience=15, batch_size=32, lr=1e-3, weight_decay=1e-2)
 
 
-def case_inputs(case, static_mask, device):
-    masks = heuristic_history_masks(case["history"], static_mask=static_mask, device=device)
-    return transformer_inputs(case, masks, static_mask, device)
+def case_inputs(case, static_mask, device, wire_input):
+    masks = None
+    if wire_input != "original-soft":
+        masks = heuristic_history_masks(case["history"], static_mask=static_mask, device=device)
+    return transformer_inputs(
+        case, masks, static_mask, device, preserve_wire_response=wire_input == "strongest-soft",
+    )
 
 
-def load_partition(dataset, static_mask, device):
+def load_partition(dataset, static_mask, device, wire_input):
     rows = []
     labels = []
     for index in range(len(dataset)):
         case = dataset[index]
-        rows.append(case_inputs(case, static_mask, device))
+        rows.append(case_inputs(case, static_mask, device, wire_input))
         labels.append(case["label"])
         if (index + 1) % 20 == 0 or index + 1 == len(dataset):
             print(f"{dataset.partition}: {index + 1}/{len(dataset)}", flush=True)
@@ -53,7 +57,7 @@ def vote(models, data):
     return votes.sum(0) >= 2
 
 
-def benchmark(dataset, static_mask, device, models, expected):
+def benchmark(dataset, static_mask, device, models, expected, wire_input):
     indices = np.linspace(0, len(dataset) - 1, min(16, len(dataset)), dtype=int)
     milliseconds = []
     head_milliseconds = []
@@ -62,7 +66,7 @@ def benchmark(dataset, static_mask, device, models, expected):
         if device == "cuda":
             torch.cuda.synchronize()
         start = time.perf_counter()
-        features = batch_inputs([case_inputs(case, static_mask, device)], device)
+        features = batch_inputs([case_inputs(case, static_mask, device, wire_input)], device)
         if device == "cuda":
             torch.cuda.synchronize()
         head_start = time.perf_counter()
@@ -75,7 +79,7 @@ def benchmark(dataset, static_mask, device, models, expected):
     return {
         "cases": len(indices),
         "warmup_cases": 2,
-        "scope": "decoded frames through fresh heuristic masks, geometry, and three model votes",
+        "scope": "decoded frames through fresh wire extraction, geometry, and three model votes",
         "milliseconds_median": float(np.median(milliseconds[2:])),
         "milliseconds_p95": float(np.percentile(milliseconds[2:], 95)),
         "head_milliseconds_median": float(np.median(head_milliseconds[2:])),
@@ -88,6 +92,11 @@ def main(argv=None):
     parser.add_argument("--output-dir", required=True, type=Path)
     parser.add_argument("--split-position", type=int, required=True)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument(
+        "--wire-input", choices=("strongest-binary", "strongest-soft", "original-soft"),
+        default="strongest-binary",
+        help="Change wire evidence while holding training and voting fixed",
+    )
     args = parser.parse_args(argv)
     root = _scratch_root()
     data_dir = _require_scratch(args.data_dir, root, "--data-dir")
@@ -102,8 +111,8 @@ def main(argv=None):
     output.mkdir(parents=True, exist_ok=False, mode=0o700)
     train_ds, val_ds = datasets["train"], datasets["validation"]
     static_mask = fit_static_mask(train_ds)
-    train = load_partition(train_ds, static_mask, args.device)
-    validation = load_partition(val_ds, static_mask, args.device)
+    train = load_partition(train_ds, static_mask, args.device, args.wire_input)
+    validation = load_partition(val_ds, static_mask, args.device, args.wire_input)
     config = model_config("geometry", series="metadata")
     runs, models = [], []
     for seed in SEEDS:
@@ -120,13 +129,14 @@ def main(argv=None):
         "split_position": args.split_position,
         "device": args.device,
         "detector": "heuristic",
+        "wire_input": args.wire_input,
         "train_cases": len(train_ds),
         "validation_cases": len(val_ds),
         "seeds": list(SEEDS),
         "training": TRAINING,
         "runs": runs,
         "vote": {key: scores[key] for key in ("balanced_accuracy", "accuracy", "retract_recall", "advance_recall")},
-        "timing": benchmark(val_ds, static_mask, args.device, models, predictions),
+        "timing": benchmark(val_ds, static_mask, args.device, models, predictions, args.wire_input),
     }
     result = json.dumps(report, indent=2, allow_nan=False)
     (output / "metrics.json").write_text(result + "\n", encoding="utf-8")
