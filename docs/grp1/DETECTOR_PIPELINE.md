@@ -51,3 +51,15 @@ python -m guidewire.pipeline \
 `--geometry-transformer` trains the existing geometry arm and the depth/time-only summary arm on detector masks. Heuristic masks are the strongest recurring piece on each history frame. nnU-Net masks are predicted for all six history frames with the same out-of-fold rule.
 
 If the marks CSV is elsewhere, pass that Perlmutter path. Validation cases with a segmenter-training episode are dropped. Steering-training masks use the fold that held that episode out. A single fold-0 checkpoint cannot supply out-of-fold training masks.
+
+## Simpler geometry vote
+
+Use the heuristic history masks and the geometry-transformer feature path from this branch. Train the three depth/time-summary models on those features. Each decision uses one geometry extraction and a majority vote from the three fitted classifiers.
+
+```sh
+python -m guidewire.pipeline.geometry_vote \
+  --data-dir "$DATA_DIR" --split-position 1 --device cuda \
+  --output-dir "$PSCRATCH/waldo-pipeline/geometry-vote-split1"
+```
+
+The command evaluates every validation case and writes aggregate accuracy, balanced accuracy, both recalls, and private checkpoints. It then replays up to 16 evenly spaced validation cases from decoded frames, with a fresh heuristic detection and geometry extraction for each case. The median and p95 include the vote and exclude disk decode, initialization, and warm-up. The test partition remains reserved.

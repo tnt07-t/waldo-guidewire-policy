@@ -1,0 +1,137 @@
+"""Validate the three-seed geometry vote with the heuristic pipeline."""
+import argparse
+import json
+from pathlib import Path
+import time
+
+import numpy as np
+import torch
+
+from guidewire.data.dataset import GuidewireDataset
+from guidewire.data.wire_localization import fit_static_mask
+from guidewire.evaluation.probes import check_partitions, metrics
+from guidewire.geometry.model import load_checkpoint, model_config
+from guidewire.geometry.train import run_arm
+from guidewire.pipeline.detect import heuristic_history_masks
+from guidewire.pipeline.evaluate import _require_scratch, _scratch_root
+from guidewire.pipeline.features import transformer_inputs
+
+
+SEEDS = (0, 1, 2)
+TRAINING = dict(epochs=100, patience=15, batch_size=32, lr=1e-3, weight_decay=1e-2)
+
+
+def case_inputs(case, static_mask, device):
+    masks = heuristic_history_masks(case["history"], static_mask=static_mask, device=device)
+    return transformer_inputs(case, masks, static_mask, device)
+
+
+def load_partition(dataset, static_mask, device):
+    rows = []
+    labels = []
+    for index in range(len(dataset)):
+        case = dataset[index]
+        rows.append(case_inputs(case, static_mask, device))
+        labels.append(case["label"])
+        if (index + 1) % 20 == 0 or index + 1 == len(dataset):
+            print(f"{dataset.partition}: {index + 1}/{len(dataset)}", flush=True)
+    return batch_inputs(rows, device) + (torch.tensor(labels, device=device),)
+
+
+def batch_inputs(rows, device):
+    geometry = torch.stack([row["geometry"] for row in rows]).to(device)
+    pair = torch.stack([row["pair"] for row in rows]).to(device).float()
+    positions = torch.stack([row["positions"] for row in rows]).to(device)
+    series = torch.stack([row["series"] for row in rows]).to(device)
+    visual = geometry.new_empty((*geometry.shape[:-1], 0))
+    return visual, geometry, pair, positions, series
+
+
+@torch.inference_mode()
+def vote(models, data):
+    votes = torch.stack([model(*data).softmax(-1)[:, 1] >= 0.5 for model in models])
+    return votes.sum(0) >= 2
+
+
+def benchmark(dataset, static_mask, device, models, expected):
+    indices = np.linspace(0, len(dataset) - 1, min(16, len(dataset)), dtype=int)
+    milliseconds = []
+    head_milliseconds = []
+    for index in [*indices[:2], *indices]:
+        case = dataset[int(index)]
+        if device == "cuda":
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        features = batch_inputs([case_inputs(case, static_mask, device)], device)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        head_start = time.perf_counter()
+        prediction = vote(models, features).item()
+        stop = time.perf_counter()
+        if prediction != expected[index]:
+            raise RuntimeError("Raw-frame and cached validation votes differ")
+        milliseconds.append((stop - start) * 1000)
+        head_milliseconds.append((stop - head_start) * 1000)
+    return {
+        "cases": len(indices),
+        "warmup_cases": 2,
+        "scope": "decoded frames through fresh heuristic masks, geometry, and three model votes",
+        "milliseconds_median": float(np.median(milliseconds[2:])),
+        "milliseconds_p95": float(np.percentile(milliseconds[2:], 95)),
+        "head_milliseconds_median": float(np.median(head_milliseconds[2:])),
+    }
+
+
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--data-dir", required=True, type=Path)
+    parser.add_argument("--output-dir", required=True, type=Path)
+    parser.add_argument("--split-position", type=int, required=True)
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    args = parser.parse_args(argv)
+    root = _scratch_root()
+    data_dir = _require_scratch(args.data_dir, root, "--data-dir")
+    output = _require_scratch(args.output_dir, root, "--output-dir")
+    if args.device == "cuda" and not torch.cuda.is_available():
+        parser.error("CUDA unavailable")
+    datasets = {
+        name: GuidewireDataset(data_dir, split_position=args.split_position, partition=name)
+        for name in ("train", "validation", "test")
+    }
+    check_partitions(datasets)
+    output.mkdir(parents=True, exist_ok=False, mode=0o700)
+    train_ds, val_ds = datasets["train"], datasets["validation"]
+    static_mask = fit_static_mask(train_ds)
+    train = load_partition(train_ds, static_mask, args.device)
+    validation = load_partition(val_ds, static_mask, args.device)
+    config = model_config("geometry", series="metadata")
+    runs, models = [], []
+    for seed in SEEDS:
+        checkpoint = output / f"geometry_metadata_series_seed{seed}.pt"
+        runs.append(run_arm(config, train, validation, seed=seed, training=TRAINING, checkpoint=checkpoint))
+        models.append(load_checkpoint(checkpoint, args.device)[0])
+        print(f"Finished seed {seed}", flush=True)
+    predictions = torch.cat([vote(models, tuple(value[start:start + 8] for value in validation[:-1]))
+                             for start in range(0, len(val_ds), 8)]).cpu().numpy()
+    labels = validation[-1].cpu().numpy()
+    scores = metrics(labels, predictions.astype(float))
+    # Hard votes encode a decision rather than a probability.
+    report = {
+        "split_position": args.split_position,
+        "device": args.device,
+        "detector": "heuristic",
+        "train_cases": len(train_ds),
+        "validation_cases": len(val_ds),
+        "seeds": list(SEEDS),
+        "training": TRAINING,
+        "runs": runs,
+        "vote": {key: scores[key] for key in ("balanced_accuracy", "accuracy", "retract_recall", "advance_recall")},
+        "timing": benchmark(val_ds, static_mask, args.device, models, predictions),
+    }
+    result = json.dumps(report, indent=2, allow_nan=False)
+    (output / "metrics.json").write_text(result + "\n", encoding="utf-8")
+    print(json.dumps({"vote": report["vote"], "timing": report["timing"]}), flush=True)
+
+
+if __name__ == "__main__":
+    main()
