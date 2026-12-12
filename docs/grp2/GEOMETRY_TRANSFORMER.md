@@ -23,6 +23,14 @@ python -m guidewire.geometry train --cache-dir "$CACHE_DIR" --output-dir "$OUTPU
 
 The separate threshold experiment used three episode-grouped training folds and 15 fixed epochs. On its own matched fit, replacing the 0.5 threshold with a training-selected threshold changed validation balanced accuracy from 56.59% to 54.90%. RETRACT and ADVANCE recalls changed from 58.82% and 54.35% to 59.80% and 50.00%. The threshold change did not improve recall balance on this split.
 
+## Split-1 replication
+
+Extract a new cache with `python -m guidewire.geometry extract --split-position 1 --device cuda --output-dir "$CACHE_DIR"`. Use the same two arms and seeds from the split-0 command above and add `--save-checkpoints` for paired evaluation.
+
+Split 1 has 271 training cases and 73 validation cases from 20 validation episodes, with no training/validation episode overlap. Nine validation cases and two validation episodes also appeared in split 0 validation. Report results on all split-1 validation cases, the 64 cases absent from split-0 validation, and the 18 episodes absent from split-0 validation. The last two views use checkpoints selected on the full split-1 validation set and serve as development checks.
+
+For each view, report balanced accuracy, both action recalls, and per-seed paired balanced-accuracy differences. Resample validation episodes with both models and all seeds kept together to estimate uncertainty in the mean difference. The simpler arm replicates the split-0 result if it improves balanced accuracy and narrows the recall gap. Keep split-1 test predictions reserved.
+
 ## Objective
 
 Build a small transformer that predicts ADVANCE or RETRACT from frozen DINOv2 patch features plus an explicit description of where the guidewire is relative to the vessels and the goal, and how that relation changes over the six history frames.
