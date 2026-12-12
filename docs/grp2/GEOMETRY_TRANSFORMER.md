@@ -1,6 +1,6 @@
 # Wire-vessel geometry transformer on DINOv2
 
-Status: geometry models have been trained on real split-0 data on Perlmutter. The held-out test partition remains reserved.
+Status: geometry models have been trained on real split-0 and split-1 data on Perlmutter. A separate Split 0 detector-mask pipeline run is recorded below. The held-out test partition remains reserved.
 
 ## Split-0 recall comparison
 
@@ -49,13 +49,37 @@ The paired balanced-accuracy differences (simpler minus full) were −1.09, −6
 
 Perlmutter jobs `63073869` (cache extraction and training) and `63073922` (paired evaluation) finished in 16:58 and 0:39. These are job times. The aggregate paired output is under `${PSCRATCH}/waldo-component-runs/geometry-split1-63073869/paired-validation.json`.
 
+## Split-0 detector-mask pipeline run — December 12
+
+This record is separate from the split-0 recall comparison, the split-1 replication, and the crop-localization benchmark. It uses the end-to-end pipeline at `88e5775` with heuristic wire masks. The earlier geometry runs used the original cached heuristic maps from `guidewire.geometry.extract`. Those caches are a different wire input, so the scores below are not a matched rerun of the 63.60% / 65.84% table.
+
+The Perlmutter command was `python -m guidewire.pipeline --split-position 0 --wire-detector heuristic --geometry-transformer --seeds 0 1 2 --benchmark`. Split 0 used 267 training cases and 80 development validation cases. Checkpoints were selected by validation balanced accuracy, with the earliest epoch on a tie. Test cases stayed reserved. nnU-Net masks were unused in this steering run. Aggregate reports remain in `heuristic-geometry-split0-20261212-141221` on Perlmutter. The full arm table, seed scores, and timing limits are in [DETECTOR_PIPELINE.md](../grp1/DETECTOR_PIPELINE.md).
+
+`geometry` keeps the preset inputs: no DINOv2 tokens, all 16 patch geometry channels, vessel-distance attention bias, all seven frames, and the full series branch. `geometry_metadata_series` is spatial geometry with a depth-and-time series branch. It also uses the patch geometry maps and vessel-distance bias, and its series branch keeps the six depth values and six time offsets.
+
+| Arm | Mean BA | Std | Mean RETRACT recall | Mean ADVANCE recall |
+|---|---:|---:|---:|---:|
+| Heuristic crop + geometry | 70.16% | 3.07 pp | 82.35% | 57.97% |
+| `geometry` | 64.56% | 3.48 pp | 75.49% | 53.62% |
+| `geometry_metadata_series` | 68.61% | 0.37 pp | 84.31% | 52.90% |
+
+Per-seed BA was 59.91%, 65.47%, and 68.29% for `geometry`, and 68.29%, 68.41%, and 69.12% for `geometry_metadata_series`. Standard deviation is the population standard deviation across the three seeds. Balanced accuracy is the mean of the two class recalls at threshold 0.5.
+
+Heuristic crop + geometry led the current Split 0 development run at 70.16% mean balanced accuracy, with 82.35% RETRACT recall and 57.97% ADVANCE recall across three seeds. `geometry_metadata_series` varied least across seeds and still had a mean ADVANCE recall of 52.90%.
+
+Shuffling validation history frames lowered BA in every seed: mean BA moved from 64.56% to 51.92% for `geometry` and from 68.61% to 57.95% for `geometry_metadata_series`. The cause of that frame-shuffle drop remains open.
+
+The 5,582.87 ms median and 5,602.98 ms p95 are timings for the in-memory heuristic crop-and-geometry path with a newly constructed head. Trained-model decision latency and geometry-transformer latency remain unmeasured. Missing-tip rate, localization error, wrong-end counts, and test-set performance remain open.
+
+The teammate's 69.0% result and the Dataset 503 fold-0 scores of 0.810 mean Dice and 0.972 mean clDice stay separate records. The next steps are to repeat the heuristic setup on Split 1, run a matched heuristic-versus-nnU-Net steering comparison, and benchmark the trained pipeline with the classifier head loaded once and reused.
+
 ## Crop latency and next experiments
 
-The separate Perlmutter GPU crop benchmark (job `63060774`) produced identical crop coordinates on all 16 cases. Median crop-stage time went from 814.8 ms to 801.0 ms. The median per-case saving was 19.9 ms. Batched preprocessing took 795.6 ms at the median, and midpoint selection took 10.7 ms. This benchmark timed crop localization. End-to-end inference still needs direct measurement.
+The separate Perlmutter GPU crop benchmark (job `63060774`) produced identical crop coordinates on all 16 cases. Median crop-stage time went from 814.8 ms to 801.0 ms. The median per-case saving was 19.9 ms. Batched preprocessing took 795.6 ms at the median, and midpoint selection took 10.7 ms. This benchmark timed crop localization. The later detector-pipeline timer measured a separate batch-one crop+geometry path and did not time the trained geometry-transformer models. Full trained-model inference still needs direct measurement.
 
 1. **Profile full inference first.** Measure synchronized batch-1 p50 and p95 from input frames to logits. Time image preparation, wire and vessel filters, vessel-distance calculations, encoding and the head separately. Where inputs are reused between decisions, cache the goal image features and reuse per-frame work across overlapping history windows. Benchmark any rolling cache against the existing calculation.
 2. **Isolate the source of the recall shift.** Fit both summary variants on the same episode splits and inspect action reversals, weak vessel maps and missing or fragmented wire detections. Add route, wire-to-goal, and wire-quality summaries back one group at a time. Use episode-held-out training folds for any threshold or feature selection.
-3. **Compare lightweight wire inputs.** On the same steering splits, compare a latest-frame-plus-goal probe, the probe with heuristic wire features, and the probe with the same features computed from Suhani's nnU-Net masks. Start with centroid, area, missing-mask indicator and wire-to-goal distance after checking alignment. Train the segmenter on steering-training episodes and use out-of-fold predictions where training annotations overlap. Score both recalls, balanced accuracy, and p50/p95 latency. Once the wire input is fixed, compare Tran's layered roadmap to the current roadmap with a shared wire input, including a weak-dye subgroup.
+3. **Compare lightweight wire inputs.** The Split 0 heuristic detector-mask run is recorded above. Repeat that heuristic setup on Split 1, then run a matched heuristic-versus-nnU-Net steering comparison on the same eligible cases, with the same fitting protocol and out-of-fold nnU-Net predictions where training annotations overlap. Report balanced accuracy and both class recalls. Benchmark the trained pipeline with the classifier head loaded once and reused. Once the wire input is fixed, compare Tran's layered roadmap to the current roadmap with a shared wire input, including a weak-dye subgroup.
 4. **Evaluate a simpler inference path.** Compare goal plus latest against a short history and the full history. For the geometry variants, measure the path with DINOv2 extraction skipped. If image features improve enough cases to justify their cost, test a fallback that calls the visual model only when geometry confidence is low. Select the fallback threshold on training folds and measure how often it triggers.
 
 ## Objective
