@@ -1,5 +1,7 @@
 # Documentation guide
 
+[Benchmark progress](BENCHMARK_PROGRESS.md) covers completed team runs, current comparisons, and what each timing includes.
+
 ## For people
 
 Read only what you need, in this order:

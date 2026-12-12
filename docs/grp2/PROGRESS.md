@@ -1,5 +1,7 @@
 # Group 2 — Transformer models
 
+See [benchmark progress](../BENCHMARK_PROGRESS.md) for the latest geometry votes, integrated pipeline results, and controlled comparisons.
+
 ## ViT experiment status — evidence through November 9, 2026
 
 Five frozen-encoder development runs are complete. Last-block adaptation saved eight epochs before its 20-minute overall deadline; best saved validation balanced accuracy (BA) was **57.03%**, versus **61.13%** for summary-static. Final checkpoint reload and frozen-state verification were not saved. This is a budget-limited result, not a converged sixth run or proof against adaptation. Test data remain reserved.

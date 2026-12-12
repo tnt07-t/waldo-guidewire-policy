@@ -1,0 +1,51 @@
+# Waldo benchmark progress
+
+Updated December 12, 2026. **Balanced accuracy (BA)** averages RETRACT and ADVANCE recall. **Overall accuracy** is the fraction of correct decisions. The supplied always-ADVANCE reference is about 62% overall accuracy and 50% BA. The figures below are development validation unless stated otherwise. The test partitions remain reserved. [Evaluation protocol](EVALUATION.md)
+
+## Steering experiments
+
+| Run | Development result | Reason and limitation |
+|---|---|---|
+| Frozen ResNet-18 and DINOv2 probes | Split 0 BA: metadata 54.7%, DINOv2 goal only 60.9%, DINOv2 latest + goal 57.0%, ResNet latest + goal 54.7% | Cheap input controls. Adding full-image features sometimes increased training fit without improving validation. [Full probe table](EVALUATION.md) |
+| CNN history heads | Initial split‑0 BA: latest MLP 59.7%, mean history 60.1%, temporal attention 50.0% | Mean history added little. The attention checkpoint predicted one class throughout validation. [Attention and regularization runs](grp2/ATTENTION_EXPERIMENTS.md) |
+| DINOv2 temporal and static heads | Split‑0 BA: GRU Adam 59.2%, GRU AdamW 57.5%, early-goal GRU 60.9%, static 61.1%, grid 59.7%, last-block adaptation 57.0% | Tested goal fusion and spatial detail. The adaptation run timed out before its final checks. [Checkpoint metrics](../tran/selected_metrics.csv) |
+| DINOv2 crops and filters | Marked full frame and raw 512 px crop both about 61.1% BA. Screened logo-free crop 60.1% BA, 62.5% overall, 44.1% RETRACT recall, 76.1% ADVANCE recall | Crops preserve local detail but can clip the wire. Raw crops also changed marker visibility. The screened run used 229 of 267 training cases and all 80 validation cases. [Crop runs and preprocessing variants](grp2/PROGRESS.md#current-poster-comparison--december-6) |
+| Wire crop + tip-independent features | Split 0 mean BA over three seeds rose from 65.13% to 69.01% (job `63069678`). Seed pairs: 62.34→70.72%, 67.46→66.30%, 65.60→70.01% | Added latest wire-to-goal distance, distance reduction, and two missingness flags on 267 training and 80 validation cases. Improvement varied by seed. |
+| Suhani’s heuristic ResNet crop + geometry | Split 0 **70.16% mean BA**, 82.35% RETRACT recall and 57.97% ADVANCE recall over three seeds. Mean overall accuracy was **68.33%**, calculated from the class counts and recalls. | Cropped ResNet goal/latest features plus geometry and depth/time. This is the 70% result. The detector-mask full and simpler transformers in that run scored 64.56% and 68.61% mean BA. [Split‑0 pipeline and seed metrics](grp1/DETECTOR_PIPELINE.md#split-0-heuristic-steering-benchmark--december-12) |
+
+Andrew’s seed‑0 snapshot reported 56.8%, 66.1%, 65.2%, and 59.1% for full view, wire crop, crop + filling, and crop + wire enhancement. The progress log flags the metric headers and exact settings as pending verification. [Preprocessing log](grp2/PROGRESS.md#current-poster-comparison--december-6)
+
+## Geometry comparison on the original wire features
+
+Both arms use spatial wire and vessel maps. The simpler model keeps only depth and time in the series summary. They used identical cases and features within each split, seeds 0–2, up to 100 epochs, and patience 15.
+
+| Split | Validation cases | Full mean BA | Simpler mean BA | Full vote BA | Simpler vote BA |
+|---|---:|---:|---:|---:|---:|
+| 0 | 80 | 63.60% | 65.84% | — | — |
+| 1 | 73 | 64.22% | 61.09% | 65.87% | **69.16%** |
+| 2 | 75 | 59.58% | 62.68% | 61.73% | **63.19%** |
+| 3 | 72 | 60.45% | 67.56% | 62.59% | **66.43%** |
+| 4 | 52 | 65.48% | 66.77% | 64.29% | **67.86%** |
+
+The simpler vote led on splits 1–4, averaging **66.66% vs. 63.62% BA**. Some validation episodes overlap across splits. Its best overall accuracy was 69.86% on split 1. Jobs `63073869`, `63073922`, and `63087824` produced the matched runs. The split‑0 sweep also measured metadata 54.73%, series probe 58.44%, series-only 61.45%, visual 62.25%, and vessel-biased hybrid 63.38% BA (job `63060505`). A training-only threshold experiment reduced BA from 56.59% to 54.90%. [Geometry methods and rerun commands](grp2/GEOMETRY_TRANSFORMER.md)
+
+On split 1, the two votes disagreed on 17 cases. Full geometry uniquely got 5 RETRACT and 2 ADVANCE cases right. The simpler arm uniquely got 2 RETRACT and 8 ADVANCE cases right. Both missed 15. Each uniquely recovered one of the 16 large-route-jump cases, so this audit gives little support for switching models based on those jumps.
+
+## Wire, crop, and latency checks
+
+- **Cleaning and vessel response.** Overlay masking reduced median near-overlay response from 0.355 to 0.037. Background flattening helped one example and changed little in two others. Frangi scaling raised the share of goals within 10 px of a candidate vessel mask from 9% to 47%. [Preprocessing diagnostics](grp2/GEOMETRY_TRANSFORMER.md#what-the-preprocessing-supplies)
+- **Crop coverage and tip errors.** The shifted 768 px window retained 16/19 held-out annotated tips with a 32 px margin. The tuned tip rule hit 11/19 within 25 px, with five wrong ends among eight misses. In a separate 20-crop review, all retained the latest tip and target marker and 17 kept the tip in both images. These were samples from steering-training episodes. [Annotation audits](https://github.com/tnt07-t/waldo-guidewire-policy/blob/97d02f3d7b565cc693b49d7be5c9a679ce7a7f34/docs/grp1/PREPROCESSING_PHASE2_LOOP.md)
+- **Detector alternatives.** A later 19-tip replay gave 12/19 within 10 px for the single-frame arm (3 wrong ends, 0 missed detections), 1/19 for temporal baseline (16 missed detections), and 0/19 for appearance and combined (9 missed detections each). The route pilot did not establish a better tip detector (jobs `63067939` and `63067125`). Tran’s layered vessel map and fixed-tip comparisons are separate diagnostics. Suhani’s nnU-Net scored Dice 0.810 and clDice 0.972 on six fold‑0 images. A matched steering result using out-of-fold nnU-Net masks remains open. [Vessel work](https://github.com/tnt07-t/waldo-guidewire-policy/tree/3fcf156) · [nnU-Net pilot](grp1/NNUNET_WIRE_PILOT.md)
+- **Component timing.** Two-image preparation plus encoding took 46.83 ms for DINOv2 and 33.87 ms for ResNet at the median. Crop localization fell from 814.8 to 801.0 ms with 16/16 exact boxes (job `63060774`). A separate percentile test preserved 16/16 boxes with a 2.4 ms median paired saving (job `63067532`). Cached CPU classifier time was 6.3 ms for one head and 19.0 ms for three. Dropping unused image tensors preserved all 48 tested logits. [Encoder timing](EVALUATION.md) · [Crop timing](grp2/GEOMETRY_TRANSFORMER.md#crop-latency-and-next-experiments)
+- **Pipeline timing.** Suhani’s split‑0 crop-and-ResNet benchmark took 5.58 s median / 5.60 s p95 on one repeated case with a newly initialized head. The trained transformer vote below times a different path. [Timing protocol](grp1/DETECTOR_PIPELINE.md)
+
+## Integrated vote and accuracy checks
+
+The split‑1 integrated vote with Suhani’s binary strongest-segment masks scored **57.53% overall, 56.49% BA**, with **14/34 RETRACT** and **28/39 ADVANCE** correct. Job `63090685` finished in 16:32. Its 16-case benchmark took **1.52 s median / 1.88 s p95** from decoded frames through fresh detection, geometry, and voting. The three trained heads took 4.81 ms median. PNG reading and decoding were outside the timer. [Integrated runner](https://github.com/tnt07-t/waldo-guidewire-policy/commit/4ae759e)
+
+The original geometry vote scored **69.16% BA on the same split**. The integrated input narrowed the recurring set to one segment per frame and replaced the continuous wire response with that binary mask. The 12.67-point gap does not isolate either change. Array `63093493` holds the data, training, and vote fixed and tests two controls against the completed binary-mask run:
+
+1. **Strongest + soft:** keep the strongest segment for recurrence and restore the continuous response in the geometry channels.
+2. **Original soft:** restore the continuous response and the original set of recurring segments.
+
+Job `63093599` repeats Suhani’s ResNet crop + geometry training recipe on split 1 to check whether its 70.16% split‑0 BA generalizes. Once accuracy is replicated, benchmark the selected trained pipeline with the same latency boundary and check whether the detector and crop can reuse one preprocessing pass. [Controlled wire-input code](https://github.com/tnt07-t/waldo-guidewire-policy/commit/cc64fae)
