@@ -43,7 +43,7 @@ def tensors(features, device):
             meta.to(device), torch.tensor(features["y"], dtype=torch.long, device=device))
 
 
-def collect_static_images(dataset, prepare, encoder, name, include_latest, *, batch_size=32):
+def collect_static_images(dataset, prepare, encoder, name, include_latest, *, batch_size=32, crop_features=None):
     """Decode/encode only goal and optionally latest; skip earlier image IO.
 
     Rows go in batches of ``batch_size``: images decode and resize on a thread
@@ -55,6 +55,10 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
     goals, latest = [], []
     shared = {k: [] for k in ('metadata','y','episode','case_id','row_index')}
     use_localization = getattr(prepare, 'wire_localization', False)
+    if crop_features is not None:
+        if not use_localization:
+            raise ValueError("Crop features require wire localization")
+        shared["wire_geometry"] = []
 
     def load(row):
         record = dataset.records[row]
@@ -63,9 +67,14 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
         goal = dataset._read_image(record['paths'][0], row)
         if use_localization:
             history_images = [dataset._read_image(path, row) for path in record['paths'][1:]]
-            crop_box = prepare.localize_crop_box(history_images, record['depth_relative_mm'])
-            return record, goal, history_images[-1] if include_latest else None, crop_box
-        return (record, goal, dataset._read_image(record['paths'][-1], row) if include_latest else None, None)
+            if crop_features is None:
+                crop_box = prepare.localize_crop_box(history_images, record['depth_relative_mm'])
+                geometry = None
+            else:
+                crop_box, geometry = crop_features(history_images, record)
+            return record, goal, history_images[-1] if include_latest else None, crop_box, geometry
+        latest = dataset._read_image(record['paths'][-1], row) if include_latest else None
+        return record, goal, latest, None, None
 
     def encode(images):
         values = torch.stack(list(pool.map(lambda image: prepare.prepare_image(image)['tensor'], images)))
@@ -80,17 +89,19 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
         for start in range(0, len(dataset.indices), batch_size):
             rows = dataset.indices[start:start + batch_size]
             loaded = list(pool.map(load, rows))
-            images = [goal for _, goal, _, _ in loaded]
+            images = [goal for _, goal, _, _, _ in loaded]
             if include_latest:
-                images += [frame for _, _, frame, _ in loaded]
+                images += [frame for _, _, frame, _, _ in loaded]
             images = prepare.filter_images(images)
-            boxes = [crop_box for *_, crop_box in loaded]
+            boxes = [crop_box for *_, crop_box, _ in loaded]
             if include_latest:
                 boxes += boxes
             encoded = encode([image if box is None else image.crop(box) for image, box in zip(images, boxes)])
             goals.extend(encoded[:len(rows)])
             latest.extend(encoded[len(rows):])
-            for row, (record, *_) in zip(rows, loaded):
+            for row, (record, *_, geometry) in zip(rows, loaded):
+                if crop_features is not None:
+                    shared["wire_geometry"].append(geometry)
                 shared['metadata'].append(record['depth_relative_mm'] + record['history_offsets_s'])
                 for key, source in (('y','label'),('episode','episode'),('case_id','case_id')):
                     shared[key].append(record[source])

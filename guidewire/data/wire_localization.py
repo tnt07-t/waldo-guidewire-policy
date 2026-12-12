@@ -642,20 +642,20 @@ def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
     return stages
 
 
-def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
-                       crop_size=CROP_SIZE, margin=EDGE_MARGIN, device="cpu"):
-    """Locate the strongest recurring wire piece across history and return a clamped crop box.
-
-    The dense pixel math of all frames runs as one batch on ``device``.
-    """
+def wire_crop_stages(history, *, static_mask=None, margin=EDGE_MARGIN, device="cpu"):
+    """Prepare the recurring wire masks used for localization across history."""
     grays, ignores = [], []
     for image in history:
         gray = gray_array(image)
         eff_margin = _effective_margin(gray.shape, margin)
         ignores.append(ignore_mask(gray, static=static_mask, margin=eff_margin, cursor=CURSOR))
         grays.append(gray)
-    newest = batched_stages(grays, ignores, device=device, faint=False)[-1]
-    height, width = grays[-1].shape
+    return batched_stages(grays, ignores, device=device, faint=False)
+
+
+def crop_box_from_stage(newest, depth_relative_mm, *, crop_size=CROP_SIZE):
+    """Return the clamped crop about the strongest recurring wire piece."""
+    height, width = newest["recurring"].shape
     center = (width // 2, height // 2)
     # Piece labels, scores and geodesics only depend on the pieces' bounding box.
     box = _bounds(newest["recurring"])
@@ -664,3 +664,10 @@ def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
         x, y = piece_midpoint(chosen["seed"])
         center = (x + box[1].start, y + box[0].start)
     return clamped_crop_box(center, width, height, size=crop_size)
+
+
+def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
+                       crop_size=CROP_SIZE, margin=EDGE_MARGIN, device="cpu"):
+    """Locate the strongest recurring wire piece across history and return a clamped crop box."""
+    stages = wire_crop_stages(history, static_mask=static_mask, margin=margin, device=device)
+    return crop_box_from_stage(stages[-1], depth_relative_mm, crop_size=crop_size)
