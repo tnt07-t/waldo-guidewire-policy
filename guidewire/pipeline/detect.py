@@ -1,0 +1,269 @@
+"""Wire masks, tips, and the shared missing-tip fallback.
+
+Heuristic detection reuses notebook 08 recurring pieces and ``select_wire``.
+nnU-Net supplies a binary mask. Both masks use the same endpoint rule: the
+longest-path end farther from the image border. Empty masks are explicit.
+Coordinates are native-frame (x, y) pixels.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+import numpy as np
+from scipy import ndimage
+
+from guidewire.data import wire_localization as wire
+from guidewire.diagnostics import single_frame_geometry as geo
+
+
+TIP_RULE = (
+    "longest-path end farther from the image border; "
+    "same rule for the heuristic recurring piece and the nnU-Net mask"
+)
+
+
+@dataclass
+class Detection:
+    detector: str
+    mask: np.ndarray
+    tip_xy: tuple[int, int] | None
+    centroid_xy: tuple[float, float] | None
+    resolved_xy: tuple[float, float]
+    missing_tip: bool
+    fallback: str
+    tip_kind: str
+    flags: tuple[str, ...]
+
+
+def frame_center(shape):
+    height, width = shape
+    return (width // 2, height // 2)
+
+
+def mask_centroid(mask):
+    """Pixel-mean (x, y) of a binary mask, or None when the mask is empty."""
+    mask = np.asarray(mask, dtype=bool)
+    ys, xs = np.nonzero(mask)
+    if len(xs) == 0:
+        return None
+    return (float(xs.mean()), float(ys.mean()))
+
+
+def largest_component(mask):
+    """Keep the largest 8-connected component; empty masks stay empty."""
+    mask = np.asarray(mask, dtype=bool)
+    if not mask.any():
+        return mask
+    labels, count = ndimage.label(mask, structure=np.ones((3, 3), dtype=bool))
+    if count <= 1:
+        return mask
+    sizes = np.bincount(labels.ravel())
+    sizes[0] = 0
+    return labels == int(np.argmax(sizes))
+
+
+def tip_from_mask(mask):
+    """Existing border-inset endpoint rule on one mask.
+
+    Returns ``(tip_xy, other_end, tip_kind)``. ``tip_xy`` is None for an empty
+    mask. The other end is the opposite longest-path endpoint, used only for
+    wrong-end scoring against hand marks.
+    """
+    selected = largest_component(mask)
+    if not selected.any():
+        return None, None, "empty mask"
+    ends = wire.piece_ends(selected)
+    insets = [geo._border_inset(point, selected.shape) for point in ends]
+    distal = int(np.argmax(insets))
+    other = ends[1 - distal]
+    kind = "border"
+    if abs(insets[0] - insets[1]) < 12:
+        kind = "uncertain border"
+    return ends[distal], other, kind
+
+
+def resolve_missing_tip(tip_xy, centroid_xy, shape):
+    """Shared fallback: centroid if present, otherwise the frame center."""
+    if tip_xy is not None:
+        return (float(tip_xy[0]), float(tip_xy[1])), False, "tip"
+    if centroid_xy is not None:
+        return (float(centroid_xy[0]), float(centroid_xy[1])), True, "centroid"
+    center = frame_center(shape)
+    return (float(center[0]), float(center[1])), True, "frame_center"
+
+
+def _detection(detector, mask, *, flags=()):
+    mask = np.asarray(mask, dtype=bool)
+    tip, _other, kind = tip_from_mask(mask)
+    centroid = mask_centroid(mask)
+    resolved, missing, fallback = resolve_missing_tip(tip, centroid, mask.shape)
+    notes = list(flags)
+    if missing:
+        notes.append("missing tip; " + fallback)
+    return Detection(
+        detector=detector,
+        mask=mask,
+        tip_xy=tip,
+        centroid_xy=centroid,
+        resolved_xy=resolved,
+        missing_tip=missing,
+        fallback=fallback,
+        tip_kind=kind,
+        flags=tuple(notes),
+    )
+
+
+def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device="cpu"):
+    """Strongest recurring thin piece on the newest history frame."""
+    grays, ignores = [], []
+    for image in history:
+        gray = wire.gray_array(image)
+        margin = wire._effective_margin(gray.shape)
+        ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
+        grays.append(gray)
+    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
+    chosen = wire.select_wire(stages, depth_relative_mm)
+    flags = () if chosen["tip"] is not None else ("No thin wire candidate",)
+    detection = _detection("heuristic", chosen["wire"], flags=flags)
+    # select_wire already applies the same border rule; keep its tip when present.
+    if chosen["tip"] is not None:
+        tip = (int(chosen["tip"][0]), int(chosen["tip"][1]))
+        centroid = detection.centroid_xy
+        resolved, missing, fallback = resolve_missing_tip(tip, centroid, detection.mask.shape)
+        detection = Detection(
+            detector="heuristic",
+            mask=detection.mask,
+            tip_xy=tip,
+            centroid_xy=centroid,
+            resolved_xy=resolved,
+            missing_tip=missing,
+            fallback=fallback,
+            tip_kind=chosen["tip_kind"],
+            flags=detection.flags,
+        )
+    return detection
+
+
+def heuristic_history_masks(history, *, static_mask=None, device="cpu"):
+    """One strongest recurring or thin piece per history frame, native resolution."""
+    grays, ignores = [], []
+    for image in history:
+        gray = wire.gray_array(image)
+        margin = wire._effective_margin(gray.shape)
+        ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
+        grays.append(gray)
+    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
+    masks = []
+    for stage in stages:
+        source = stage["recurring"] if stage["recurring"].any() else stage["thin"]
+        labels, ranking = wire.rank_pieces(source, stage["response"])
+        if ranking:
+            masks.append(labels == ranking[0]["label"])
+        else:
+            masks.append(np.zeros(source.shape, dtype=bool))
+    return masks
+
+
+def case_wire_masks(history_masks, goal_shape):
+    """Seven geometry-transformer masks: empty goal frame, then the six history masks."""
+    if len(history_masks) != 6:
+        raise ValueError("Expected six history wire masks")
+    goal = np.zeros(goal_shape, dtype=bool)
+    return [goal, *[np.asarray(mask, dtype=bool) for mask in history_masks]]
+
+
+def nnunet_detection(mask):
+    """Mask-to-tip conversion for one Dataset 503 prediction."""
+    mask = np.asarray(mask) > 0
+    flags = () if mask.any() else ("empty mask",)
+    return _detection("nnunet", mask, flags=flags)
+
+
+def other_end(mask):
+    tip, other, _kind = tip_from_mask(mask)
+    return tip, other
+
+
+def localization_against_marks(detection, points):
+    """Compare a predicted tip with a hand polyline.
+
+    The last marked point is treated as the hand tip and the first as the
+    opposite end. ``wrong_end`` is true when the prediction is closer to the
+    opposite end than to the marked tip. Missing tips are not scored as
+    localized; they still count in the missing-tip rate.
+    """
+    if not points:
+        return None
+    marked_tip = points[-1]
+    marked_other = points[0]
+    result = {
+        "n_marks": 1,
+        "missing_tip": detection.missing_tip,
+        "localization_error_px": None,
+        "wrong_end": None,
+    }
+    if detection.tip_xy is None:
+        return result
+    pred = np.asarray(detection.tip_xy, dtype=np.float64)
+    tip_err = float(np.hypot(*(pred - np.asarray(marked_tip, dtype=np.float64))))
+    other_err = float(np.hypot(*(pred - np.asarray(marked_other, dtype=np.float64))))
+    result["localization_error_px"] = tip_err
+    result["wrong_end"] = bool(other_err + 1e-6 < tip_err)
+    return result
+
+
+def geometry_from_detection(frame, goal_xy, detection, *, device="cpu"):
+    """Single-frame vessel route from the detector tip, native coordinates."""
+    clean, ignore, _margin = geo._prepare_frame(frame)
+    height, width = clean.shape
+    goal = tuple(map(float, goal_xy))
+    flags = list(detection.flags)
+    tip = None if detection.missing_tip else detection.tip_xy
+    route = np.empty((0, 2))
+    route_direction = None
+    angle = None
+    wire_direction = None
+    if tip is not None:
+        import torch
+        from guidewire.data.image_filters import torch_ops
+        from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness
+
+        with torch.inference_mode(), torch_ops.exact_float32():
+            clean_tensor = torch.as_tensor(clean, device=device)[None, None]
+            ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]
+            response = cleaned_vesselness(clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
+        ends, *distances = (None, None, None)
+        if detection.mask.any() and detection.mask.shape == clean.shape:
+            try:
+                ends, first, second = wire.end_distances(largest_component(detection.mask))
+                distal = 0 if ends[0] == tip else 1
+                distance = (first, second)[distal]
+                near_tip = detection.mask & (distance > 0) & (distance <= geo.DIRECTION_WINDOW)
+                if (distance[near_tip] >= 8).any():
+                    rows, cols = np.nonzero(near_tip)
+                    wire_direction = geo._unit(np.asarray(tip) - np.array([cols.mean(), rows.mean()]))
+            except ValueError:
+                wire_direction = None
+        route, route_direction = geo._find_route(response, ignore, tip, goal, flags)
+        if wire_direction is not None and route_direction is not None:
+            angle = geo._angle(wire_direction, route_direction)
+    else:
+        flags.append("Route skipped because the tip is missing")
+    route_length = 0.0
+    if len(route) > 1:
+        route_length = float(np.linalg.norm(np.diff(route, axis=0), axis=1).sum())
+    return {
+        "goal_xy": goal,
+        "tip_xy": detection.tip_xy,
+        "resolved_xy": detection.resolved_xy,
+        "centroid_xy": detection.centroid_xy,
+        "missing_tip": detection.missing_tip,
+        "fallback": detection.fallback,
+        "mask_area": float(detection.mask.mean()) if detection.mask.size else 0.0,
+        "route_found": bool(len(route) > 1),
+        "route_length": route_length,
+        "angle_degrees": angle,
+        "flags": tuple(flags),
+        "frame_size": (width, height),
+    }
