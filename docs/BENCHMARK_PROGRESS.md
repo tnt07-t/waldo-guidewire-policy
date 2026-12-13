@@ -49,3 +49,16 @@ The original geometry vote scored **69.16% BA on the same split**. The integrate
 2. **Original soft, completed:** restoring the continuous response and all recurring segments scored **67.12% overall and 66.03% BA**, with **17/34 RETRACT** and **32/39 ADVANCE** correct. The 16-case decoded-frame benchmark took **1.36 s median / 1.64 s p95**, including 4.71 ms median for the heads. Job 63093493_2 finished in 16:06. Its BA was 4.60 points below strongest + soft in the same runner. This version uses the integrated code revision, so the historical 69.16% replay and this rerun remain separate.
 
 The ResNet crop + geometry repeat (job `63093599`, 271 training and 73 validation cases) completed in 41:18. Split‑1 means over three seeds were **59.59% BA, 58.90% overall accuracy, 69.61% RETRACT recall, and 49.57% ADVANCE recall**. The three seed BAs were 60.71%, 60.75%, and 57.32%. The 70.16% split‑0 BA fell by 10.57 points on split 1. The benchmark took 6.38 s median and 6.55 s p95 for five repeats of one decoded case with the newly initialized crop head. The trained geometry vote’s 16-case benchmark uses a different timing protocol. Once accuracy is replicated, benchmark the selected trained pipeline with the same latency boundary and check whether the detector and crop can reuse one preprocessing pass. [Controlled wire-input code](https://github.com/tnt07-t/waldo-guidewire-policy/commit/cc64fae)
+
+## Full graded-wire pipeline on splits 2–4
+
+Perlmutter array `63096007` completed at about 9:35 p.m. ET. Each split trained all three strongest-soft models from the saved frames, using the same settings as split 1. Commit [5eda915](https://github.com/tnt07-t/waldo-guidewire-policy/commit/5eda915) added separate timing for reading and decoding images. The timing change did not alter training or feature extraction. Each latency benchmark used 16 validation cases and excluded two warmups.
+
+| Split | Validation cases | Overall accuracy | BA | RETRACT recall | ADVANCE recall | Decoded frame to decision, median / p95 | File to decision, median / p95 |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 1, prior run | 73 | 71.23% | 70.63% | 61.76% | 79.49% | 1.470 / 1.784 s | — |
+| 2 | 75 | 62.67% | 63.19% | 65.52% | 60.87% | 1.456 / 1.670 s | 2.765 / 3.185 s |
+| 3 | 72 | 63.89% | 63.87% | 63.64% | 64.10% | 1.541 / 1.812 s | 2.400 / 2.651 s |
+| 4 | 52 | 69.23% | 69.35% | 70.83% | 67.86% | 1.543 / 1.731 s | 2.373 / 2.537 s |
+
+The split-1 result above 70% did not repeat. Mean BA across splits 1–4 was **66.76%** for strongest-soft and **66.66%** for the original-feature simpler vote. Strongest-soft tied the original-feature vote on split 2, trailed by 2.56 points on split 3, and led by 1.48 points on split 4. These are descriptive split means and validation episodes can overlap. Median load and decode time was **0.85–1.31 s** on splits 2–4, measured after model fitting and validation extraction, so filesystem caches may have been warm.
