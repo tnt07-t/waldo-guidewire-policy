@@ -166,6 +166,27 @@ Thin dark bone lines still pass this single-frame check, and only motion or dye 
 
 For each case, first inspect the native `f6` and identify the visible wire and tip independently. Compare with the cleaned frame, then check whether the cyan wire and tip arrow follow the physical wire. The pink ring shows the original `goal_xy`. The vessel map shows connected vessels in white on black. Frangi pieces of at least 0.10 response are joined across gaps of up to about 24 empty pixels along the cheapest path, which follows faint response where it exists. A joined group stays white when it reaches a strong seed (at least 0.35) and covers at least 400 pixels. Bridged gaps take the brightness of the vessel ends they join. Weak or isolated response stays dim gray. Compare the vessel map to the green route and its entrance arrow. Gold dashes show gaps from the tip or goal to the nearest supported route cell. Verify that the green path follows a vessel and that the displayed angle agrees with the visible directions. A small angle indicates alignment and an angle near 180° indicates opposing directions. The endpoint order, Frangi response and path are image-based estimates. Record ambiguous human judgments, false tips, and implausible routes independently of the automatic flags.
 
+### Compare the current wire with the catheter-anchored detector
+
+The current single-frame wire ranks thin pieces by their absolute top-hat, so a wire inside dye loses to the walls of a hollow catheter over bright lung.
+The anchored detector divides the top-hat by the local closing (`1 - I / closing(I)`), so a wire over dye and over lung score alike.
+It marks the catheter where a thin ridge has a parallel partner 4-10 px away across a brighter lumen, drops thin pieces that lie mostly on it, and resets the thresholds without it.
+From the catheter end nearest `goal_xy` it follows the cheapest path toward the goal, preferring thin dark ridges and crossing dye or a contrast-filled catheter tip when needed.
+The wire is the chain of thin pieces met along that path without a gap of more than 40 px, and the tip is its end farthest from the catheter.
+Without a catheter or a chain it falls back to the strongest remaining piece, weighted by catheter proximity when a catheter end exists.
+
+```bash
+module load pytorch/2.13.0
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --wire-detector anchored --workers 8
+```
+
+Use `--count 6` for a smoke check.
+Each panel shows native `f6`, the relative top-hat with the catheter in brown, the current wire, and the anchored wire with the orange catheter mask and end marker and the gold path.
+The two status lines below report the current flags and how the anchored wire was found.
+Record per case whether each detector follows the physical wire and where each tip lands, and note cases where the catheter is missed or covers a vessel.
+These parameters are first guesses tuned only on invented frames.
+
 ### Compare the heuristic with Suhani’s nnU-Net
 
 From the updated checkout on a Perlmutter GPU allocation, activate the existing nnU-Net environment and set `NNUNET_MODEL` to the accessible Dataset 503 model directory containing `fold_0/checkpoint_best.pth`, `dataset.json`, and `plans.json`. Run:
