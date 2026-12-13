@@ -32,10 +32,15 @@ ROUTE_COLOR = "#7af052"
 GOAL_COLOR = "#ff507e"
 CONNECTOR_COLOR = "#f4be68"
 # Display only. Pieces at or above ``low`` are linked across short gaps by the cheapest
-# path, where each pixel costs 1 - response / low. A linked group stays when it holds a
-# ``high`` seed and ``min_pixels`` pixels. Kept vessels are white over dimmed response.
+# path, where each pixel costs 1 - response / low, or less where an optional darkness
+# guide says the pixel is darker than its surroundings. A linked group stays when it holds
+# a ``high`` seed and ``min_pixels`` pixels. Kept vessels are white over dimmed response.
 VESSEL_MAP = {"low": VESSEL_MIN / 2, "high": VESSEL_STRONG, "min_piece": 40, "min_pixels": 400,
               "max_gap": 24, "background": 0.25, "floor": 0.55, "gamma": 0.6}
+# Gap pixels this many local-texture units darker than their surroundings (after a light
+# blur against single-pixel noise) are free to bridge; brighter ones cost proportionally more.
+# Guided bridges are cheaper per pixel, so the search reaches ``reach`` times ``max_gap``.
+DARKNESS = {"full": 1.5, "blur": 2.0, "reach": 3}
 
 
 def _gray_image(array):
@@ -72,10 +77,14 @@ def _bridge(shape, path, radius):
     return mask
 
 
-def connected_vessels(response, *, low=VESSEL_MAP["low"], high=VESSEL_MAP["high"],
+def connected_vessels(response, guide=None, *, low=VESSEL_MAP["low"], high=VESSEL_MAP["high"],
                       min_piece=VESSEL_MAP["min_piece"], min_pixels=VESSEL_MAP["min_pixels"],
                       max_gap=VESSEL_MAP["max_gap"]):
-    """Return kept vessel pixels and the response to display, with bridged gaps filled in."""
+    """Return kept vessel pixels and the response to display, with bridged gaps filled in.
+
+    ``guide`` (0-1, optional) marks pixels that look like vessel by plain relative darkness.
+    Bridges then follow faint dark valleys that Frangi misses, not straight lines.
+    """
     display = response.astype(np.float32, copy=True)
     labels, count = ndimage.label(response >= low, structure=np.ones((3, 3), dtype=bool))
     sizes = np.bincount(labels.ravel(), minlength=count + 1)
@@ -85,8 +94,12 @@ def connected_vessels(response, *, low=VESSEL_MAP["low"], high=VESSEL_MAP["high"
         return pieces, display
 
     # Geodesic Voronoi regions of all pieces; neighbouring regions meet at the cheapest link.
-    reach = ndimage.distance_transform_edt(~pieces) <= max_gap
-    cost = np.maximum(1 - response / low, 0.01)
+    radius = max_gap if guide is None else DARKNESS["reach"] * max_gap
+    reach = ndimage.distance_transform_edt(~pieces) <= radius
+    cost = 1 - response / low
+    if guide is not None:
+        cost = np.minimum(cost, 1 - guide)
+    cost = np.maximum(cost, 0.01)
     starts, stops, weights = _gap_graph(cost, reach)
     nodes = int(reach.sum())
     graph = csr_matrix((weights, (starts, stops)), shape=(nodes, nodes))
@@ -143,9 +156,9 @@ def connected_vessels(response, *, low=VESSEL_MAP["low"], high=VESSEL_MAP["high"
     return kept, display
 
 
-def vessel_map(response):
+def vessel_map(response, guide=None):
     """Connected vessels in white over the dimmed remaining response."""
-    kept, display = connected_vessels(response)
+    kept, display = connected_vessels(response, guide)
     image = VESSEL_MAP["background"] * response
     low, floor = VESSEL_MAP["low"], VESSEL_MAP["floor"]
     level = np.clip((display[kept] - low) / (1 - low), 0, 1) ** VESSEL_MAP["gamma"]
@@ -202,10 +215,14 @@ def _geometry_overlay(background, geometry):
     return overlay
 
 
-def review_panel(f6, geometry):
-    """Show raw f6, cleanup, the highlighted vessel map, and the combined overlay."""
+def review_panel(f6, geometry, *, guided=False):
+    """Show raw f6, cleanup, the highlighted vessel map, and the combined overlay.
+
+    ``guided`` bridges map gaps along relative-contrast dark valleys.
+    """
     cleaned = _gray_image(geometry.cleaned)
-    response = vessel_map(geometry.vessel_response)
+    guide = darkness(relative_detail(geometry)) if guided else None
+    response = vessel_map(geometry.vessel_response, guide)
     overlay = _geometry_overlay(cleaned, geometry)
     for image in (cleaned, response):
         _marker(ImageDraw.Draw(image), geometry.goal_xy, GOAL_COLOR, 8)
@@ -232,23 +249,37 @@ def review_panel(f6, geometry):
     return panel
 
 
-def contrast_view(geometry):
-    """Relative log contrast in X-ray polarity: vessels dark, one texture unit per 0.1."""
+def relative_detail(geometry):
+    """Log-intensity detail in local-texture units, as numpy; vessels negative, 0 if ignored."""
     with torch.inference_mode(), torch_ops.exact_float32():
         detail = relative_contrast(torch.from_numpy(geometry.cleaned)[None, None],
                                    torch.from_numpy(geometry.ignored)[None, None])[0, 0].numpy()
-    return _gray_image(np.clip(0.5 + 0.1 * np.where(geometry.ignored, 0, detail), 0, 1))
+    return np.where(geometry.ignored, 0, detail)
+
+
+def darkness(detail):
+    """0-1 gap guide: how much darker than its surroundings each pixel is."""
+    smooth = ndimage.gaussian_filter(detail, DARKNESS["blur"], mode="nearest")
+    return np.clip(-smooth / DARKNESS["full"], 0, 1)
+
+
+def contrast_view(detail):
+    """Relative contrast in X-ray polarity: vessels dark, one texture unit per 0.1."""
+    return _gray_image(np.clip(0.5 + 0.1 * detail, 0, 1))
 
 
 def comparison_panel(f6, frangi, contrast):
     """Inputs on top; global-c Frangi and local-contrast maps and routes below."""
+    detail = relative_detail(contrast)
+    guides = {"Frangi": None, "Local contrast": darkness(detail)}
     images = [("Native f6", f6), ("Cleaned f6 | Pink target from goal_xy", _gray_image(frangi.cleaned)),
-              ("Relative contrast | Darker than local surroundings", contrast_view(contrast)),
+              ("Relative contrast | Darker than local surroundings", contrast_view(detail)),
               ("Local-contrast response | Brighter means stronger", _gray_image(contrast.vessel_response))]
     for name, geometry in (("Frangi", frangi), ("Local contrast", contrast)):
         angle = geometry.angle_degrees
         angle_text = "angle unavailable" if angle is None else f"angle {angle:.1f}°"
-        images += [(f"{name} vessel map | White: connected vessels", vessel_map(geometry.vessel_response)),
+        caption = "White: connected vessels" + (" | Gaps follow dark valleys" if guides[name] is not None else "")
+        images += [(f"{name} vessel map | {caption}", vessel_map(geometry.vessel_response, guides[name])),
                    (f"{name} route | {angle_text}", _geometry_overlay(_gray_image(geometry.cleaned), geometry))]
     for _, image in images[1:]:
         _marker(ImageDraw.Draw(image), frangi.goal_xy, GOAL_COLOR, 8)
@@ -438,7 +469,8 @@ def _render_case(dataset, args, mask_dir, output, position):
         panel = comparison_panel(frame, *(analyze_frame(frame, goal, device=args.device, vessels=name)
                                           for name in ("frangi", "contrast")))
     else:
-        panel = review_panel(frame, analyze_frame(frame, goal, device=args.device, vessels=args.vessels))
+        panel = review_panel(frame, analyze_frame(frame, goal, device=args.device, vessels=args.vessels),
+                             guided=args.vessels == "contrast")
     panel.save(output / f"train-{position + 1:03d}.png", compress_level=1)
     return elapsed if args.frames > 1 else None
 

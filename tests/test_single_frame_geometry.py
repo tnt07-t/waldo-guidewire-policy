@@ -84,6 +84,20 @@ class SingleFrameGeometryTests(unittest.TestCase):
                 if bridged:
                     np.testing.assert_array_equal(image[12, 85], image[12, 5])
 
+    def test_darkness_guide_bridges_a_long_faint_gap(self):
+        response = np.zeros((40, 260), dtype=np.float32)
+        response[17:23, 5:90] = 0.15
+        response[17:23, 40:50] = 0.9
+        response[17:23, 150:250] = 0.15
+        guide = np.zeros(response.shape, dtype=np.float32)
+        guide[19:21, 90:150] = 1
+        plain, _ = connected_vessels(response)
+        guided, display = connected_vessels(response, guide)
+        self.assertFalse(plain[17:23, 150:250].any())
+        self.assertTrue(guided[17:23, 150:250].all())
+        self.assertTrue(guided[20, 90:150].all())
+        self.assertGreaterEqual(display[20, 120], 0.15)
+
     def test_disconnected_response_and_mask_do_not_create_routes(self):
         response = np.zeros((60, 90), dtype=np.float32)
         response[30:33, 9:81] = 0.8
