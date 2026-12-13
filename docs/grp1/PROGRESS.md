@@ -1,5 +1,7 @@
 # Group 1 — current training setup
 
+See [benchmark progress](../BENCHMARK_PROGRESS.md) for the latest detector, steering, and latency results across both groups.
+
 The working architecture is frozen ResNet-18, shared LayerNorm and 512-to-64
 projection, a one-layer GRU with hidden size 64, and a 128-to-64-to-2 MLP. The
 head has 67,586 trainable parameters. Depth/time normalization uses training
