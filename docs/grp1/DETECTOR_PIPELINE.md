@@ -2,7 +2,7 @@
 
 Status: the Split 0 heuristic steering benchmark is complete on Perlmutter. The matched nnU-Net steering arm is still pending. The held-out test partition remains reserved.
 
-This note records the runnable crop + geometry path with `--wire-detector heuristic|nnunet`. The implementation reuses notebook 08 cropping, the frozen ResNet-18 latest+goal head, Dataset 503 channel order, and the geometry-transformer series. Crop localization uses the main-branch upper-quantile and midpoint shortcuts. Only aggregate results are included. Real images, marks, masks, predictions, and checkpoints stay on Perlmutter.
+This note records the runnable crop + geometry path with `--wire-detector heuristic|nnunet`. Heuristic preprocessing still uses the notebook 08 recurring-piece crop. The nnU-Net arm places the same 512 crop from the newest-frame mask midpoint, with the frame-center fallback when the mask is empty. The frozen ResNet-18 latest+goal head, Dataset 503 channel order, and the geometry-transformer series are unchanged. Crop localization uses the main-branch upper-quantile and midpoint shortcuts. Only aggregate results are included. Real images, marks, masks, predictions, and checkpoints stay on Perlmutter.
 
 The teammate report of 65.1% to 69.0% balanced accuracy is a separate, unrecovered configuration. The scores below are not a matched comparison with that report.
 
@@ -15,6 +15,8 @@ The teammate report of 65.1% to 69.0% balanced accuracy is a separate, unrecover
 - `geometry_metadata_series` is spatial geometry with a depth-and-time series branch. It also uses the patch geometry maps and vessel-distance bias. Its series branch keeps the six depth values and six time offsets.
 
 Heuristic history masks are the strongest recurring piece on each history frame, or the strongest thin piece when no recurring piece is present. Those masks replace the soft wire-enhancement maps inside `case_geometry`.
+
+Preprocessing can select the same detectors. `python -m guidewire.temporal.evaluation --wire-localization` still crops with the heuristic detector. Adding `--wire-detector nnunet --nnunet-model` predicts the newest history mask and centers the 512 crop on that mask. The nnU-Net steering arm uses that crop. The completed 70.16% run used the heuristic crop only.
 
 Balanced accuracy is the mean of RETRACT recall and ADVANCE recall at threshold 0.5. Checkpoints are selected by validation balanced accuracy, with the earliest epoch on a tie. Standard deviations below are NumPy population standard deviations across the three seeds.
 
@@ -91,3 +93,16 @@ python -m guidewire.pipeline \
 ```
 
 The second command is the pending matched comparison. Validation cases with a segmenter-training episode are dropped. Steering-training masks use the fold that held that episode out. A single fold-0 checkpoint cannot supply out-of-fold training masks. If the marks CSV is elsewhere, pass that Perlmutter path.
+
+The same detector can place the preprocessing crop:
+
+```sh
+python -m guidewire.temporal.evaluation \
+  --data-dir "$DATA_DIR" --split-position 0 \
+  --output-dir "$PSCRATCH/waldo-pipeline/nnunet-preprocess-split0" \
+  --wire-localization --wire-detector nnunet \
+  --nnunet-model "$MODEL" \
+  --nnunet-splits "$nnUNet_preprocessed/Dataset503_GuidewireWire/splits_final.json"
+```
+
+That preprocessing command has not been run for a reported score.

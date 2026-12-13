@@ -38,6 +38,7 @@ from guidewire.pipeline.features import (
     METADATA_NAMES,
     build_crop_preprocessor,
     case_geometry_features,
+    nnunet_crop_preprocessor,
     encode_crop_case,
     metadata_vector,
 )
@@ -262,6 +263,10 @@ def extract_nnunet_geometry(cases, model_folder, splits, case_episodes, cache_di
     }
     np.savez_compressed(cache_dir / "nnunet_geometry.npz", **payload)
     payload["_detections"] = ordered
+    payload["_latest_masks"] = {
+        case_stem(case["case_id"]): detections[str(case["case_id"])][1][-1]
+        for case in cases
+    }
     return payload
 
 
@@ -590,6 +595,8 @@ def main(argv=None):
     )
 
     train_nn = val_nn = None
+    train_nn_crop = val_nn_crop = None
+    nn_prepare = prepare
     if need_nnunet:
         train_nn = extract_nnunet_geometry(
             train_cases, model_folder, splits, case_episodes, cache_dir / "train",
@@ -598,6 +605,18 @@ def main(argv=None):
         val_nn = extract_nnunet_geometry(
             val_cases, model_folder, splits, case_episodes, cache_dir / "validation",
             prepare.static_mask, args.device,
+        )
+        nn_prepare = nnunet_crop_preprocessor(
+            datasets["train"], {**train_nn["_latest_masks"], **val_nn["_latest_masks"]},
+            device=args.device,
+        )
+        train_nn_crop = extract_crop_features(
+            train_cases, nn_prepare, encoder, args.device,
+            _cache_path(cache_dir, "nnunet_crop_train.npz"),
+        )
+        val_nn_crop = extract_crop_features(
+            val_cases, nn_prepare, encoder, args.device,
+            _cache_path(cache_dir, "nnunet_crop_validation.npz"),
         )
 
     marks_train = _marks_by_case(args.marks_csv, datasets["train"]) if args.marks_csv else {}
@@ -614,15 +633,17 @@ def main(argv=None):
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
         )
         arms["nnunet_crop_geometry"] = evaluate_arm(
-            "nnunet_crop_geometry", train_crop, val_crop, train_nn, val_nn,
+            "nnunet_crop_geometry", train_nn_crop, val_nn_crop, train_nn, val_nn,
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
         )
     else:
         geometry_train = train_heur if args.wire_detector == "heuristic" else train_nn
         geometry_val = val_heur if args.wire_detector == "heuristic" else val_nn
+        crop_train = train_crop if args.wire_detector == "heuristic" else train_nn_crop
+        crop_val = val_crop if args.wire_detector == "heuristic" else val_nn_crop
         arm_name = f"{args.wire_detector}_crop_geometry"
         arms[arm_name] = evaluate_arm(
-            arm_name, train_crop, val_crop, geometry_train, geometry_val,
+            arm_name, crop_train, crop_val, geometry_train, geometry_val,
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
         )
 
@@ -639,7 +660,7 @@ def main(argv=None):
                 )
                 history_masks = masks[case_stem(case["case_id"])]
                 return nnunet_detection(history_masks[-1]), history_masks
-            timing = {"nnunet": time_inference(val_cases[0], prepare, encoder, detect_nn, head, args.device)}
+            timing = {"nnunet": time_inference(val_cases[0], nn_prepare, encoder, detect_nn, head, args.device)}
         if args.wire_detector == "heuristic" or args.compare:
             def detect_h(case):
                 detection = heuristic_detection(
@@ -703,7 +724,7 @@ def main(argv=None):
         "requested_wire_detector": args.wire_detector,
         "compare": bool(args.compare),
         "tip_rule": TIP_RULE,
-        "crop": "localize_wire_crop midpoint, 512, frame-center fallback, then 518 RGB",
+        "crop": "heuristic localize_wire_crop midpoint, or nnU-Net mask midpoint, 512, frame-center fallback, then 518 RGB",
         "classifier": "latest_goal_mlp-style head; geometry arms add geometry + metadata",
         "seeds": args.seeds,
         "selection": "validation balanced accuracy; earliest epoch on ties via temporal fit",

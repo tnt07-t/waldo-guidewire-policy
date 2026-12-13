@@ -34,13 +34,31 @@ GEOMETRY_NAMES = BASE_GEOMETRY_NAMES + SERIES_GEOMETRY_NAMES
 METADATA_NAMES = tuple(f"depth_{i}" for i in range(6)) + tuple(f"time_{i}" for i in range(6))
 
 
-def build_crop_preprocessor(train_dataset, device="cpu"):
-    """Notebook-08 wire crop, then the existing 518 RGB preparation."""
+def build_crop_preprocessor(train_dataset, device="cpu", *, wire_detector="heuristic",
+                            wire_mask_provider=None):
+    """Wire-localized 512 crop, then the existing 518 RGB preparation.
+
+    ``heuristic`` keeps the notebook 08 recurring-piece crop. ``nnunet`` places
+    the same crop from the supplied nnU-Net mask.
+    """
     prepare = DINOv2Preprocessor(
-        size=518, wire_localization=True, crop_size=512, filter_device=device
+        size=518, wire_localization=True, crop_size=512, filter_device=device,
+        wire_detector=wire_detector, wire_mask_provider=wire_mask_provider,
     )
     prepare.fit_static_mask(train_dataset)
     return prepare
+
+
+def nnunet_crop_preprocessor(train_dataset, latest_masks, device="cpu"):
+    """Crop preprocessor whose wire box follows each case's newest nnU-Net mask."""
+    from guidewire.pipeline.nnunet_infer import case_stem
+
+    def provider(_history, case_id):
+        return latest_masks[case_stem(case_id)]
+
+    return build_crop_preprocessor(
+        train_dataset, device=device, wire_detector="nnunet", wire_mask_provider=provider
+    )
 
 
 def metadata_vector(case):
