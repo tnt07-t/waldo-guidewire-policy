@@ -13,6 +13,8 @@ import tempfile
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 
 from guidewire.data.dataset import GuidewireDataset
 from guidewire.diagnostics.single_frame_geometry import (
@@ -26,42 +28,126 @@ WIRE_COLOR = "#39d8ff"
 ROUTE_COLOR = "#7af052"
 GOAL_COLOR = "#ff507e"
 CONNECTOR_COLOR = "#f4be68"
-# Display only: connected pieces grown from strong seeds through weaker response.
-VESSEL_MAP = {"low": VESSEL_MIN / 2, "high": VESSEL_STRONG, "min_pixels": 400,
-              "background": 0.25, "gamma": 0.6}
-# Warm ramp from the weakest kept response to the strongest.
-VESSEL_RAMP = ((0.0, (200, 70, 20)), (0.5, (255, 170, 40)), (1.0, (255, 250, 210)))
+# Display only. Pieces at or above ``low`` are linked across short gaps by the cheapest
+# path, where each pixel costs 1 - response / low. A linked group stays when it holds a
+# ``high`` seed and ``min_pixels`` pixels. Kept vessels are white over dimmed response.
+VESSEL_MAP = {"low": VESSEL_MIN / 2, "high": VESSEL_STRONG, "min_piece": 40, "min_pixels": 400,
+              "max_gap": 24, "background": 0.25, "floor": 0.55, "gamma": 0.6}
 
 
 def _gray_image(array):
     return Image.fromarray(np.rint(255 * array).astype(np.uint8)).convert("RGB")
 
 
-def vessel_pieces(response, *, low=VESSEL_MAP["low"], high=VESSEL_MAP["high"],
-                  min_pixels=VESSEL_MAP["min_pixels"]):
-    """Connected pieces at or above ``low`` holding a ``high`` seed and ``min_pixels`` pixels."""
+def _gap_graph(cost, reach):
+    """Undirected 8-neighbour graph over ``reach`` pixels, weighted by mean pixel cost."""
+    height, width = reach.shape
+    ids = np.full(reach.shape, -1)
+    ids[reach] = np.arange(reach.sum())
+    starts, stops, weights = [], [], []
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        left, right = max(0, -dx), width - max(0, dx)
+        first = np.s_[:height - dy, left:right]
+        second = np.s_[dy:, left + dx:right + dx]
+        usable = reach[first] & reach[second]
+        starts.append(ids[first][usable])
+        stops.append(ids[second][usable])
+        weights.append(np.hypot(dy, dx) * (cost[first][usable] + cost[second][usable]) / 2)
+    return np.concatenate(starts), np.concatenate(stops), np.concatenate(weights)
+
+
+def _bridge(shape, path, radius):
+    """Pixels within ``radius`` of a path given as (row, col) points."""
+    top, left = np.maximum(path.min(axis=0) - radius, 0)
+    bottom, right = np.minimum(path.max(axis=0) + radius + 1, shape)
+    local = np.zeros((bottom - top, right - left), dtype=bool)
+    local[path[:, 0] - top, path[:, 1] - left] = True
+    yy, xx = np.ogrid[-radius:radius + 1, -radius:radius + 1]
+    local = ndimage.binary_dilation(local, structure=xx ** 2 + yy ** 2 <= radius ** 2)
+    mask = np.zeros(shape, dtype=bool)
+    mask[top:bottom, left:right] = local
+    return mask
+
+
+def connected_vessels(response, *, low=VESSEL_MAP["low"], high=VESSEL_MAP["high"],
+                      min_piece=VESSEL_MAP["min_piece"], min_pixels=VESSEL_MAP["min_pixels"],
+                      max_gap=VESSEL_MAP["max_gap"]):
+    """Return kept vessel pixels and the response to display, with bridged gaps filled in."""
+    display = response.astype(np.float32, copy=True)
     labels, count = ndimage.label(response >= low, structure=np.ones((3, 3), dtype=bool))
-    if count == 0:
-        return np.zeros(response.shape, dtype=bool)
+    sizes = np.bincount(labels.ravel(), minlength=count + 1)
+    sizes[0] = 0
+    pieces = sizes[labels] >= min_piece
+    if not pieces.any():
+        return pieces, display
+
+    # Geodesic Voronoi regions of all pieces; neighbouring regions meet at the cheapest link.
+    reach = ndimage.distance_transform_edt(~pieces) <= max_gap
+    cost = np.maximum(1 - response / low, 0.01)
+    starts, stops, weights = _gap_graph(cost, reach)
+    nodes = int(reach.sum())
+    graph = csr_matrix((weights, (starts, stops)), shape=(nodes, nodes))
+    distance, previous, source = dijkstra(graph, directed=False, return_predecessors=True,
+                                          indices=np.flatnonzero(pieces[reach]), min_only=True)
+    # Unreached pixels have a negative source and belong to no piece (label 0).
+    region = np.where(source >= 0, labels[reach][np.maximum(source, 0)], 0)
+    first, second = region[starts], region[stops]
+    total = distance[starts] + weights + distance[stops]
+    candidates = np.flatnonzero((first > 0) & (second > 0) & (first != second) & (total <= max_gap))
+
+    # Kruskal: join pieces by their cheapest links and keep one bridge per join.
+    root = np.arange(count + 1)
+
+    def find(label):
+        while root[label] != label:
+            root[label] = root[root[label]]
+            label = root[label]
+        return label
+
+    coords = np.argwhere(reach)
+    width = ndimage.maximum_filter(ndimage.distance_transform_edt(pieces), size=9)
+    nearby = ndimage.maximum_filter(display, size=9)
+    bridges = []
+    for edge in candidates[np.argsort(total[candidates], kind="stable")]:
+        a, b = find(first[edge]), find(second[edge])
+        if a == b:
+            continue
+        root[a] = b
+        path = []
+        for end in (starts[edge], stops[edge]):
+            walk = [end]
+            while previous[walk[-1]] >= 0:
+                walk.append(previous[walk[-1]])
+            path.append(walk)
+        path = coords[path[0][::-1] + path[1]]
+        ends = tuple(path[[0, -1]].T)
+        radius = int(np.clip(np.rint(width[ends].min()), 1, 10))
+        bridges.append((first[edge], path, radius, nearby[ends].min()))
+
+    groups = root
+    while (groups != groups[groups]).any():
+        groups = groups[groups]
     seeded = np.zeros(count + 1, dtype=bool)
-    seeded[labels[response >= high]] = True
-    keep = seeded & (np.bincount(labels.ravel(), minlength=count + 1) >= min_pixels)
-    keep[0] = False
-    return keep[labels]
+    seeded[groups[labels[pieces & (response >= high)]]] = True
+    total_pixels = np.bincount(groups, weights=sizes, minlength=count + 1)
+    keep = seeded & (total_pixels >= min_pixels)
+    kept = pieces & keep[groups[labels]]
+    for label, path, radius, value in bridges:
+        if keep[groups[label]]:
+            mask = _bridge(response.shape, path, radius)
+            kept |= mask
+            display[mask] = np.maximum(display[mask], value)
+    return kept, display
 
 
 def vessel_map(response):
-    """Kept vessel pieces on a warm ramp over the dimmed remaining response."""
-    kept = vessel_pieces(response)
-    background = np.rint(255 * VESSEL_MAP["background"] * response).astype(np.uint8)
-    image = np.repeat(background[..., None], 3, axis=2)
-    low = VESSEL_MAP["low"]
-    level = np.clip((response[kept] - low) / (1 - low), 0, 1) ** VESSEL_MAP["gamma"]
-    stops = [stop for stop, _ in VESSEL_RAMP]
-    for channel in range(3):
-        image[..., channel][kept] = np.rint(
-            np.interp(level, stops, [color[channel] for _, color in VESSEL_RAMP]))
-    return Image.fromarray(image)
+    """Connected vessels in white over the dimmed remaining response."""
+    kept, display = connected_vessels(response)
+    image = VESSEL_MAP["background"] * response
+    low, floor = VESSEL_MAP["low"], VESSEL_MAP["floor"]
+    level = np.clip((display[kept] - low) / (1 - low), 0, 1) ** VESSEL_MAP["gamma"]
+    image[kept] = floor + (1 - floor) * level
+    return _gray_image(np.clip(image, 0, 1))
 
 
 def _marker(draw, point, color, radius):
@@ -125,7 +211,7 @@ def review_panel(f6, geometry):
     angle_text = "Angle unavailable" if angle is None else f"Angle {angle:.1f}°"
     side = f"{angle_text} | Cyan wire and tip | Green route | Pink goal | Gold snap gaps"
     captions = ("Native f6", "Cleaned f6 | Pink target from goal_xy",
-                "Vessel map | Warm: connected Frangi vessels | Dim gray: weak or isolated response", side)
+                "Vessel map | White: connected Frangi vessels | Dim gray: weak or isolated response", side)
     flags = geometry.flags or ("No automatic flags. Check the overlay visually.",)
     width, height = f6.size
     title_height = 32
