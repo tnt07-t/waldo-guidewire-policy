@@ -60,11 +60,14 @@ def vote(models, data):
 def benchmark(dataset, static_mask, device, models, expected, wire_input):
     indices = np.linspace(0, len(dataset) - 1, min(16, len(dataset)), dtype=int)
     milliseconds = []
+    file_milliseconds = []
+    load_milliseconds = []
     head_milliseconds = []
     for index in [*indices[:2], *indices]:
-        case = dataset[int(index)]
         if device == "cuda":
             torch.cuda.synchronize()
+        read_start = time.perf_counter()
+        case = dataset[int(index)]
         start = time.perf_counter()
         features = batch_inputs([case_inputs(case, static_mask, device, wire_input)], device)
         if device == "cuda":
@@ -75,6 +78,8 @@ def benchmark(dataset, static_mask, device, models, expected, wire_input):
         if prediction != expected[index]:
             raise RuntimeError("Raw-frame and cached validation votes differ")
         milliseconds.append((stop - start) * 1000)
+        load_milliseconds.append((start - read_start) * 1000)
+        file_milliseconds.append((stop - read_start) * 1000)
         head_milliseconds.append((stop - head_start) * 1000)
     return {
         "cases": len(indices),
@@ -83,6 +88,11 @@ def benchmark(dataset, static_mask, device, models, expected, wire_input):
         "milliseconds_median": float(np.median(milliseconds[2:])),
         "milliseconds_p95": float(np.percentile(milliseconds[2:], 95)),
         "head_milliseconds_median": float(np.median(head_milliseconds[2:])),
+        "load_and_decode_milliseconds_median": float(np.median(load_milliseconds[2:])),
+        "load_and_decode_milliseconds_p95": float(np.percentile(load_milliseconds[2:], 95)),
+        "file_to_decision_milliseconds_median": float(np.median(file_milliseconds[2:])),
+        "file_to_decision_milliseconds_p95": float(np.percentile(file_milliseconds[2:], 95)),
+        "file_timing_note": "Includes dataset loading and decoding after validation; filesystem caches may be warm.",
     }
 
 
