@@ -49,9 +49,9 @@ Exported from the team's shared CSV (50 saved marks total). The tune-only wire e
 
 ## 3. Project status and next experiment (no-GRU)
 
-The nnU-Net pilot evaluates a learned wire-mask generator only. Downstream **ADVANCE/RETRACT** performance with nnU-Net features is still unmeasured. The project has already chosen a **no-GRU** setup.
+The nnU-Net pilot evaluates a learned wire-mask generator only. The December 12 Split 0 pipeline run measured heuristic steering features: heuristic crop + geometry led that development run at 70.16% mean balanced accuracy, with 82.35% RETRACT recall and 57.97% ADVANCE recall across three seeds. Downstream **ADVANCE/RETRACT** performance with nnU-Net masks is still unmeasured. The project has already chosen a **no-GRU** setup. The completed heuristic run is recorded in [DETECTOR_PIPELINE.md](DETECTOR_PIPELINE.md). The teammate’s 69.0% result stays separate from both the segmentation scores and the 70.16% heuristic reference.
 
-Run a matched comparison on steering **Split 0**:
+The next steering steps are to repeat the heuristic setup on Split 1, run a matched heuristic-versus-nnU-Net comparison, and benchmark the trained pipeline with the classifier head loaded once and reused. The remaining matched nnU-Net comparison on steering **Split 0** is:
 
 1. **Baseline:** frozen ResNet-18 latest-frame + goal embeddings with the existing logistic probe (`guidewire/evaluation/probes.py`). Keep metadata identical across arms if the baseline includes it.
 2. **Baseline + nnU-Net wire features:** start with normalized wire centroid, mask area, and a missing-mask flag. Add wire-to-goal displacement only once coordinate alignment is verified. Tip-based features require a validated endpoint rule first.

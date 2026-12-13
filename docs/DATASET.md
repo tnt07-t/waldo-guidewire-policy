@@ -4,7 +4,15 @@
 
 Every candidate model input must show the physical guidewire tip and exclude the corner logo. In Andrew’s `bb54922` coverage check, goal-centered crops held the marked tip with a 32-pixel margin in 5/30 tuning cases at 512 pixels, 17/30 at 768, and 23/30 at 1024. Wire-centered crops held it in 27/30 at 512 and 28/30 at 768. Those native-pixel measurements motivate the new proposals. Review the final 518 × 518 inputs to verify actual visibility.
 
-From an existing Perlmutter clone, run these commands in the repository root to extract the output-free notebook from the review branch. The final command preserves an existing copy at the destination.
+**Current Perlmutter copy.** For the already deployed screening workflow, open the flagged notebook from the Perlmutter VS Code terminal. No Git update is needed.
+
+```bash
+code ~/waldo-reviewed-crops/notebooks/dino_poster_logo_free_flagged_review.ipynb
+```
+
+Use **Python (waldo ViT)** and **Run All**. The page cell screens the training partition by default and displays only unresolved flags. It saves screening results along the way. Keep the notebook and review manifest on Perlmutter.
+
+**Published preview.** To extract the earlier output-free visual preview from the review branch, run these commands in an existing Perlmutter clone. The final command preserves an existing copy at the destination.
 
 ```bash
 git fetch origin tran/data-preprocessing
@@ -15,6 +23,51 @@ git archive FETCH_HEAD notebooks/dino_poster_logo_free_review.ipynb |
 Open `~/dino_poster_logo_free_review.ipynb` on Perlmutter, select the project Python kernel with PyTorch, Pillow, NumPy, and SciPy, and use **Run All**. The default page shows training positions 6–8. To skim the full split, set `FIRST_CASE = 1` and `CASES_PER_PAGE = 8` in the last cell, then rerun that cell with `FIRST_CASE = 9`, `17`, and so on. The notebook uses `$PSCRATCH/CS5470_FinalProject/shorthorizon2` by default. Set `DATA_DIR` before starting the kernel if your copy uses another directory under `$PSCRATCH`.
 
 For each pair in the [logo-free review notebook](../notebooks/dino_poster_logo_free_review.ipynb), the marked goal is on the left and the latest frame is on the right. Review the detector-guided 768-pixel proposal when it fits and the wider bottom- or right-trimmed options. Confirm the physical tip in both images and the goal marker in the reference image. Leave cases without a verified pair pending. This workflow previews inputs before any training decision. Keep case-level outputs and notes on Perlmutter and share only aggregates.
+
+### Save reviewed crops and train on the approved subset
+
+The page cell defaults to `SHOW = 'flagged'`. It saves a crop automatically when a logo-free window contains the goal and keeps both detected wire segments with a 32-pixel native margin. It shows only cases that need a decision. Set `SHOW = 'all'` to spot-check the automatic choices or see previously reviewed cases. This geometry check can miss a faint physical tip after resizing or accept a segment on the wrong structure. Automatic choices and human approvals are stored separately.
+
+In the review page cell, choose `PARTITION = 'train'` or `'validation'` and render the cases. In the final cell, set `REVIEW_PARTITION` to match and enter one decision per reviewed case, for example `DECISIONS = {6: 'medium', 7: 'bottom', 8: 'exclude'}`. Use `medium`, `bottom`, or `right` only when the displayed crop has a visible physical tip in both images and retains the goal marker. Use `exclude` when no available crop passes. Unreviewed cases stay pending. The notebook shows saved selections and aggregate counts by action. Decisions default to `$PSCRATCH/waldo-logo-free-review.json` and must stay on Perlmutter.
+
+Once the review and run are approved, use the project Python environment on an allocated Perlmutter GPU node. Run this from `~/waldo-reviewed-crops` or a checkout containing the updated reviewed-crop trainer:
+
+```bash
+python -m guidewire.vit_policy.vit_gru_train \
+  --model static_latest_goal_metadata \
+  --data-dir "${DATA_DIR:-$PSCRATCH/CS5470_FinalProject/shorthorizon2}" \
+  --crop-review "${CROP_REVIEW_JSON:-$PSCRATCH/waldo-logo-free-review.json}" \
+  --include-screened \
+  --output-dir "$PSCRATCH/waldo-reviewed-$(date +%Y%m%d-%H%M%S)"
+```
+
+The trainer applies each saved window to the original goal and latest image, then prepares the same 518 × 518 pixels shown during review. With `--include-screened`, it also uses automatically screened crops that have no manual decision. A manual choice or exclusion takes precedence. Unresolved flagged cases and unscanned cases stay out. The report separates manual approvals, screened candidates, exclusions, flagged cases, and pending cases by action. Both action classes must be present in each selected subset. Validation balanced accuracy applies to the selected subset. A controlled comparison needs the same cases in both arms. The test split remains reserved.
+
+### Compare cropped and full-frame inputs on the same cases
+
+On an allocated Perlmutter GPU node, run this block from a checkout containing the trainer with `--review-full-frame`. Both runs use a private snapshot of the same review manifest and each writes to its own directory.
+
+```bash
+(
+  set -eu
+  run_root=$(mktemp -d "$PSCRATCH/waldo-matched.XXXXXXXX")
+  cp "${CROP_REVIEW_JSON:-$PSCRATCH/waldo-logo-free-review.json}" "$run_root/review.json"
+  for view in crop full_frame; do
+    set --
+    if [ "$view" = full_frame ]; then
+      set -- --review-full-frame
+    fi
+    python -m guidewire.vit_policy.vit_gru_train \
+      --model static_latest_goal_metadata \
+      --data-dir "${DATA_DIR:-$PSCRATCH/CS5470_FinalProject/shorthorizon2}" \
+      --crop-review "$run_root/review.json" --include-screened \
+      --output-dir "$run_root/$view" "$@"
+  done
+  printf 'Paired run directory: %s\n' "$run_root"
+)
+```
+
+Check that both private `run_context.json` files have the same `crop_review_sha256`, `train_rows`, `validation_rows`, and training configuration. The `crop_review_view` field identifies which input each run used. Check for completed runs in both `summary.json` files and compare validation balanced accuracy, RETRACT recall, and ADVANCE recall. Share aggregate scores and coverage only.
 
 <a id="current-plan-for-goal-anchored-crops-on-perlmutter"></a>
 
