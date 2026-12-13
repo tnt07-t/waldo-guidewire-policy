@@ -156,6 +156,13 @@ The command selects the first six distinct episodes in the split-0 training list
 
 Run `python -m guidewire.diagnostics.review_single_frame --all-training` to render all 267 split-0 training cases in split order. Each PNG is named for its one-based training position, from `train-001.png` through `train-267.png`.
 
+By default each panel compares two vessel filters side by side (`--vessels compare`); pass `--vessels frangi` or `--vessels contrast` for the earlier four-tile panel with one filter.
+The `frangi` filter is the notebook 09 port, whose sensitivity `c` comes from the 99.5th percentile of the whole frame, so the catheter and bone edges set the scale and faint vessels fall below the map threshold.
+The `contrast` filter first measures each pixel in log intensity against its sigma 30 surroundings, because X-ray attenuation multiplies and the same dye is the same log step in bright and dark regions.
+It divides that detail by the local texture level (sigma 40, clipped at the 95th percentile and floored at the 25th), sets `c` to twice the median Hessian strength, and keeps a scale only where both sides across the tube are brighter than its centre, which damps step edges such as vertebral borders.
+The relative-contrast tile shows that normalized input with vessels dark.
+Thin dark bone lines still pass this single-frame check, and only motion or dye history can separate them.
+
 For each case, first inspect the native `f6` and identify the visible wire and tip independently. Compare with the cleaned frame, then check whether the cyan wire and tip arrow follow the physical wire. The pink ring shows the original `goal_xy`. The vessel map shows connected vessels in white on black. Frangi pieces of at least 0.10 response are joined across gaps of up to about 24 empty pixels along the cheapest path, which follows faint response where it exists. A joined group stays white when it reaches a strong seed (at least 0.35) and covers at least 400 pixels. Bridged gaps take the brightness of the vessel ends they join. Weak or isolated response stays dim gray. Compare the vessel map to the green route and its entrance arrow. Gold dashes show gaps from the tip or goal to the nearest supported route cell. Verify that the green path follows a vessel and that the displayed angle agrees with the visible directions. A small angle indicates alignment and an angle near 180° indicates opposing directions. The endpoint order, Frangi response and path are image-based estimates. Record ambiguous human judgments, false tips, and implausible routes independently of the automatic flags.
 
 ### Compare the heuristic with Suhani’s nnU-Net

@@ -15,8 +15,11 @@ from PIL import Image, ImageDraw, ImageFont
 from scipy import ndimage
 from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
+import torch
 
 from guidewire.data.dataset import GuidewireDataset
+from guidewire.data.image_filters import torch_ops
+from guidewire.data.image_filters.vessel_enhancement import relative_contrast
 from guidewire.diagnostics.single_frame_geometry import (
     VESSEL_MIN, VESSEL_STRONG, analyze_frame, wire_stage,
 )
@@ -229,6 +232,43 @@ def review_panel(f6, geometry):
     return panel
 
 
+def contrast_view(geometry):
+    """Relative log contrast in X-ray polarity: vessels dark, one texture unit per 0.1."""
+    with torch.inference_mode(), torch_ops.exact_float32():
+        detail = relative_contrast(torch.from_numpy(geometry.cleaned)[None, None],
+                                   torch.from_numpy(geometry.ignored)[None, None])[0, 0].numpy()
+    return _gray_image(np.clip(0.5 + 0.1 * np.where(geometry.ignored, 0, detail), 0, 1))
+
+
+def comparison_panel(f6, frangi, contrast):
+    """Inputs on top; global-c Frangi and local-contrast maps and routes below."""
+    images = [("Native f6", f6), ("Cleaned f6 | Pink target from goal_xy", _gray_image(frangi.cleaned)),
+              ("Relative contrast | Darker than local surroundings", contrast_view(contrast)),
+              ("Local-contrast response | Brighter means stronger", _gray_image(contrast.vessel_response))]
+    for name, geometry in (("Frangi", frangi), ("Local contrast", contrast)):
+        angle = geometry.angle_degrees
+        angle_text = "angle unavailable" if angle is None else f"angle {angle:.1f}°"
+        images += [(f"{name} vessel map | White: connected vessels", vessel_map(geometry.vessel_response)),
+                   (f"{name} route | {angle_text}", _geometry_overlay(_gray_image(geometry.cleaned), geometry))]
+    for _, image in images[1:]:
+        _marker(ImageDraw.Draw(image), frangi.goal_xy, GOAL_COLOR, 8)
+    flags = [f"{name}: {flag}" for name, geometry in (("Frangi", frangi), ("Local contrast", contrast))
+             for flag in geometry.flags] or ["No automatic flags. Check the overlays visually."]
+    width, height = f6.size
+    title_height = 32
+    font = ImageFont.load_default(size=16)
+    panel = Image.new("RGB", (4 * width, 2 * (height + title_height) + 25 * len(flags)), "#181818")
+    draw = ImageDraw.Draw(panel)
+    for index, (caption, image) in enumerate(images):
+        left = index % 4 * width
+        top = index // 4 * (height + title_height)
+        panel.paste(image.convert("RGB"), (left, top + title_height))
+        draw.text((left + 8, top + 7), caption, fill="white", font=font)
+    for index, flag in enumerate(flags):
+        draw.text((8, 2 * (height + title_height) + 25 * index + 3), flag, fill=CONNECTOR_COLOR, font=font)
+    return panel
+
+
 def _sample_positions(dataset, count):
     """Choose distinct episodes in split order before inspecting any image."""
     seen, positions = set(), []
@@ -390,11 +430,15 @@ def _render_case(dataset, args, mask_dir, output, position):
         cleaned = None if args.wire_mode == "nnunet" else [s["clean"] for s in stages]
         panel = _temporal_panel(frames, goal, detectors, cleaned)
     elif masks is not None:
-        geometry = analyze_frame(frame, goal, device=args.device) if args.wire_mode == "compare" else None
+        vessels = "contrast" if args.vessels == "contrast" else "frangi"
+        geometry = (analyze_frame(frame, goal, device=args.device, vessels=vessels)
+                    if args.wire_mode == "compare" else None)
         panel = _mask_panel(frame, goal, masks[0], geometry)
+    elif args.vessels == "compare":
+        panel = comparison_panel(frame, *(analyze_frame(frame, goal, device=args.device, vessels=name)
+                                          for name in ("frangi", "contrast")))
     else:
-        geometry = analyze_frame(frame, goal, device=args.device)
-        panel = review_panel(frame, geometry)
+        panel = review_panel(frame, analyze_frame(frame, goal, device=args.device, vessels=args.vessels))
     panel.save(output / f"train-{position + 1:03d}.png", compress_level=1)
     return elapsed if args.frames > 1 else None
 
@@ -420,6 +464,8 @@ def main():
     selection.add_argument("--all-training", action="store_true",
                            help="One panel per training case in split order")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Frangi filter device")
+    parser.add_argument("--vessels", choices=("frangi", "contrast", "compare"), default="compare",
+                        help="Single-frame vessel filter: global-c Frangi, local contrast, or both side by side")
     parser.add_argument("--wire-mode", choices=("heuristic", "nnunet", "compare"), default="heuristic")
     parser.add_argument("--frames", type=int, choices=(1, 2, 3), default=1,
                         help="Use the latest one, two or three history frames")

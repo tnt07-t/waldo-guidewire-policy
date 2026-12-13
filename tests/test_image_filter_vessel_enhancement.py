@@ -8,7 +8,7 @@ from scipy import ndimage
 import torch
 
 from guidewire.data.image_filters.vessel_enhancement import (
-    BETA, C_QUANTILE, VESSEL_SIGMAS, apply, apply_batch,
+    BETA, C_QUANTILE, VESSEL_SIGMAS, apply, apply_batch, cleaned_vesselness, contrast_vesselness,
 )
 from guidewire.data.wire_localization import (
     CURSOR, EDGE_MARGIN, _effective_margin, clean_frame, gray_array, ignore_mask,
@@ -138,6 +138,41 @@ class VesselEnhancementTests(unittest.TestCase):
         for image, out in zip(images, apply_batch(images, None, device="cuda")):
             self.assertMatchesReference(gray_of(out), reference_apply(image, None))
         self.assertTrue(torch.backends.cudnn.allow_tf32)
+
+
+class ContrastVesselnessTests(unittest.TestCase):
+    """Invented frames for the local-contrast variant; there is no notebook reference."""
+
+    @staticmethod
+    def respond(gray):
+        clean = torch.from_numpy(gray.astype(np.float32))[None, None]
+        ignore = torch.zeros_like(clean, dtype=torch.bool)
+        with torch.inference_mode():
+            return (cleaned_vesselness(clean, ignore)[0, 0].numpy(),
+                    contrast_vesselness(clean, ignore)[0, 0].numpy())
+
+    def test_faint_vessel_in_bright_region_survives_a_dark_catheter(self):
+        rng = np.random.default_rng(0)
+        gray = np.tile(np.linspace(0.3, 0.9, 240, dtype=np.float32), (240, 1))
+        gray[:, 36:44] = 0.08
+        gray[136:144, 140:230] *= 0.95
+        gray *= 1 + rng.normal(0, 0.01, gray.shape).astype(np.float32)
+        frangi, contrast = self.respond(gray)
+        faint = np.s_[138:142, 160:210]
+        self.assertGreater(contrast[faint].mean(), 0.20)
+        self.assertGreater(contrast[faint].mean(), 2 * frangi[faint].mean())
+        self.assertGreater(contrast[100:180, 38:42].mean(), 0.5)
+
+    def test_step_edge_is_damped_relative_to_an_equal_line(self):
+        rng = np.random.default_rng(1)
+        gray = np.full((200, 260), 0.6, dtype=np.float32)
+        gray[:, 180:] = 0.5
+        gray[:, 60:68] = 0.5
+        gray *= 1 + rng.normal(0, 0.01, gray.shape).astype(np.float32)
+        _, contrast = self.respond(gray)
+        rows = np.s_[40:160]
+        self.assertLess(contrast[rows, 168:192].max(axis=1).mean(),
+                        0.5 * contrast[rows, 56:72].max(axis=1).mean())
 
 
 if __name__ == "__main__":

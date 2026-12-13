@@ -6,7 +6,7 @@ import numpy as np
 from PIL import Image, ImageDraw
 
 from guidewire.diagnostics.review_single_frame import (
-    connected_vessels, review_panel, vessel_map,
+    comparison_panel, connected_vessels, review_panel, vessel_map,
 )
 from guidewire.diagnostics.single_frame_geometry import _find_route, analyze_frame
 from guidewire.diagnostics.temporal_wire import track_wire
@@ -56,6 +56,8 @@ class SingleFrameGeometryTests(unittest.TestCase):
         self.assertTrue(((result.route_xy[:, 0] > 238) & (result.route_xy[:, 1] < 115)).any())
         self.assertFalse(result.flags)
         self.assertEqual(review_panel(frame, result).width, 2 * frame.width)
+        contrast = analyze_frame(frame, goal, vessels="contrast")
+        self.assertEqual(comparison_panel(frame, result, contrast).width, 4 * frame.width)
 
     def test_vessel_map_bridges_short_gaps_to_seeded_vessels(self):
         for gap, bridged in ((12, True), (40, False)):

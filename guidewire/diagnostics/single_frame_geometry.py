@@ -10,7 +10,7 @@ import torch
 
 from guidewire.data import wire_localization as wire
 from guidewire.data.image_filters import torch_ops
-from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness
+from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness, contrast_vesselness
 
 
 GRID_STEP = 3
@@ -244,8 +244,14 @@ def wire_candidates(frame):
     return stage["thin"], stage["response"]
 
 
-def analyze_frame(f6, goal_xy, *, device="cpu"):
-    """Return a reviewable geometry estimate with all points in native (x, y) pixels."""
+VESSEL_FILTERS = {"frangi": cleaned_vesselness, "contrast": contrast_vesselness}
+
+
+def analyze_frame(f6, goal_xy, *, device="cpu", vessels="frangi"):
+    """Return a reviewable geometry estimate with all points in native (x, y) pixels.
+
+    ``vessels`` picks the global-``c`` Frangi port or the local-contrast variant.
+    """
     clean, ignore, margin = _prepare_frame(f6)
     height, width = clean.shape
     x, y = map(float, goal_xy)
@@ -255,7 +261,7 @@ def analyze_frame(f6, goal_xy, *, device="cpu"):
     with torch.inference_mode(), torch_ops.exact_float32():
         clean_tensor = torch.as_tensor(clean, device=device)[None, None]
         ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]
-        response = cleaned_vesselness(clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
+        response = VESSEL_FILTERS[vessels](clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
 
     flags = []
     if ignore[round(y), round(x)]:
