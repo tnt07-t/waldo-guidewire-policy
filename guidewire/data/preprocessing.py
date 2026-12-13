@@ -63,23 +63,31 @@ def assemble_case(case, goal, history, preparation):
     return prepared
 
 
-def fit_square(image, size, fill):
-    """Proportional bicubic resize into a ``size`` square on ``fill`` padding.
+def square_layout(size_wh, size):
+    """Where a proportionally resized image sits in a ``size`` square.
 
-    Returns the square image and its geometry in Pillow's (width, height)
-    convention; padding is L,T,R,B.
+    Returns the resized (width, height) and the (left, top) of its centered
+    position.
     """
-    width, height = image.size
+    width, height = size_wh
     if width <= 0 or height <= 0:
         raise ValueError("image dimensions must be positive")
     # Fit the longer side to the square; one shared scale preserves shape.
     scale = size / max(width, height)
     resized_size = (max(1, round(width * scale)),
                     max(1, round(height * scale)))
-    resized = image.resize(resized_size, resample=Image.Resampling.BICUBIC)
     # Center without cropping. An odd leftover pixel goes right or below.
-    left = (size - resized_size[0]) // 2
-    top = (size - resized_size[1]) // 2
+    return resized_size, ((size - resized_size[0]) // 2, (size - resized_size[1]) // 2)
+
+
+def fit_square(image, size, fill):
+    """Proportional bicubic resize into a ``size`` square on ``fill`` padding.
+
+    Returns the square image and its geometry in Pillow's (width, height)
+    convention; padding is L,T,R,B.
+    """
+    resized_size, (left, top) = square_layout(image.size, size)
+    resized = image.resize(resized_size, resample=Image.Resampling.BICUBIC)
     square = Image.new(image.mode, (size, size), fill)
     square.paste(resized, (left, top))
     return square, {
@@ -160,6 +168,25 @@ class DINOv2Preprocessor:
             crop_size=self.crop_size,
             device=self.filter_device,
         )
+
+    def scan(self, image, *, goal=False):
+        """CPU half of ``prepare_batch`` for one frame, safe to run on loader threads.
+
+        Computes what the device stages read: the frame's grayscale and ignore
+        mask, when a filter or (for history frames) the wire crop needs them.
+        """
+        from guidewire.data.batch_preparation import scan
+        return scan(image, self.static_mask,
+                    masks=bool(self.image_filters) or (self.wire_localization and not goal))
+
+    def prepare_batch(self, goals, histories, *, model_history="all"):
+        """Batched ``prepare_case`` on ``filter_device``; see ``batch_preparation.prepare_batch``.
+
+        Returns ``goal`` [B,3,H,W], ``history`` [B,T,3,H,W] and ``crop_boxes``
+        with the same values as ``prepare_case``, without previews or geometry.
+        """
+        from guidewire.data.batch_preparation import prepare_batch
+        return prepare_batch(self, goals, histories, model_history=model_history)
 
     def preview_image(self, image):
         """Return the model's RGB preview and geometry before normalization."""

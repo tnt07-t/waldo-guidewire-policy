@@ -1,5 +1,7 @@
 """Invented-history checks for the batched notebook 08 wire localization."""
 
+import heapq
+import math
 import unittest
 
 import numpy as np
@@ -8,9 +10,9 @@ from scipy import ndimage
 import torch
 
 from guidewire.data.wire_localization import (
-    CROP_SIZE, CURSOR, EDGE_MARGIN, _effective_margin, batched_stages, clamped_crop_box,
-    clean_frame, gray_array, ignore_mask, keep_recurring, localize_wire_crop, piece_midpoint,
-    recurring_pieces, relative_stages, select_wire,
+    CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, _effective_margin, batched_stages, clamped_crop_box,
+    clean_frame, cursor_mask, geodesic_distance, gray_array, ignore_mask, keep_recurring,
+    localize_wire_crop, newest_recurring, piece_midpoint, recurring_pieces, relative_stages, select_wire,
 )
 
 
@@ -53,6 +55,55 @@ def reference_localize_wire_crop(history, depth_relative_mm, *, static_mask=None
     midpoint = piece_midpoint(piece) if piece.any() else None
     center = midpoint if midpoint is not None else (width // 2, height // 2)
     return clamped_crop_box(center, width, height, size=crop_size)
+
+
+def heap_geodesic_distance(region, sources):
+    """The original pure-Python Dijkstra, kept as the oracle for ``geodesic_distance``."""
+    distance = np.full(region.shape, np.inf)
+    start = sources & region
+    if not start.any():
+        return distance
+    ys, xs = np.nonzero(region)
+    top, left = int(ys.min()), int(xs.min())
+    bottom, right = int(ys.max()) + 1, int(xs.max()) + 1
+    inside = region[top:bottom, left:right].tolist()
+    height, width = bottom - top, right - left
+    best = [[math.inf] * width for _ in range(height)]
+    heap = []
+    for y, x in zip(*np.nonzero(start[top:bottom, left:right])):
+        best[int(y)][int(x)] = 0.0
+        heap.append((0.0, int(y), int(x)))
+    heapq.heapify(heap)
+    while heap:
+        length, y, x = heapq.heappop(heap)
+        if length > best[y][x]:
+            continue
+        for dy, dx, step in NEIGHBOURS:
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < height and 0 <= nx < width and inside[ny][nx]:
+                candidate = length + step
+                if candidate < best[ny][nx]:
+                    best[ny][nx] = candidate
+                    heapq.heappush(heap, (candidate, ny, nx))
+    distance[top:bottom, left:right] = np.array(best)
+    return distance
+
+
+def whole_frame_cursor_mask(gray, *, level, min_pixels, max_pixels, max_extent, grow, exclude=None):
+    """The original ``cursor_mask``, labelling the whole frame."""
+    candidates = np.asarray(gray) >= level
+    if exclude is not None:
+        candidates &= ~exclude
+    labels, count = ndimage.label(candidates, structure=np.ones((3, 3), dtype=bool))
+    if count == 0:
+        return np.zeros(candidates.shape, dtype=bool)
+    sizes = np.bincount(labels.ravel(), minlength=count + 1)
+    keep = np.zeros(count + 1, dtype=bool)
+    for index, box in enumerate(ndimage.find_objects(labels), start=1):
+        extent = max(box[0].stop - box[0].start, box[1].stop - box[1].start)
+        keep[index] = min_pixels <= sizes[index] <= max_pixels and extent <= max_extent
+    kept = keep[labels]
+    return ndimage.maximum_filter(kept.astype(np.uint8), size=2 * grow + 1) > 0 if grow > 0 else kept
 
 
 def dark_line(shape, start, end):
@@ -180,6 +231,56 @@ class WireLocalizationTests(unittest.TestCase):
 
     def test_recurring_pieces_match_keep_recurring(self):
         self.assertRecurringMatchesReference("cpu")
+
+    def test_newest_recurring_matches_keep_recurring(self):
+        rng = np.random.default_rng(1)
+        for shape in ((60, 80), (5, 40), (33, 7)):
+            for radius, min_support in ((8, 1), (3, 2), (0, 1), (8, 0)):
+                for frames in (1, 2, 6):
+                    masks = [ndimage.maximum_filter(rng.random(shape) < 0.01, size=(2, 5)) for _ in range(frames)]
+                    with self.subTest(shape=shape, radius=radius, min_support=min_support, frames=frames):
+                        expected = keep_recurring(masks, radius=radius, min_support=min_support)[-1]
+                        actual = newest_recurring(masks, radius=radius, min_support=min_support)
+                        self.assertEqual(actual.dtype, bool)
+                        self.assertTrue(np.array_equal(actual, expected))
+        empty = [np.zeros((9, 9), dtype=bool)] * 3
+        self.assertFalse(newest_recurring(empty, radius=8, min_support=1).any())
+
+    def test_geodesic_distance_matches_the_python_heap(self):
+        rng = np.random.default_rng(2)
+        for trial in range(30):
+            shape = (int(rng.integers(1, 40)), int(rng.integers(1, 40)))
+            region = ndimage.binary_dilation(rng.random(shape) < 0.12, iterations=int(rng.integers(0, 3)))
+            sources = rng.random(shape) < 0.03
+            with self.subTest(trial=trial):
+                expected = heap_geodesic_distance(region, sources)
+                actual = geodesic_distance(region, sources)
+                self.assertEqual(actual.dtype, np.float64)
+                # Equal bit for bit, including inf on unreachable pixels.
+                self.assertTrue(np.array_equal(actual, expected))
+        with self.assertRaises(ValueError):
+            geodesic_distance(np.ones((3, 3), dtype=bool), np.ones((3, 4), dtype=bool))
+
+    def test_geodesic_distance_on_a_long_wire(self):
+        # A wire-sized piece: diagonal steps, straight steps and a bend.
+        region = dark_line((300, 260), (20, 15), (200, 150)) | dark_line((300, 260), (200, 150), (60, 280))
+        seed = np.zeros_like(region)
+        seed[np.nonzero(region)[0][0], np.nonzero(region)[1][0]] = True
+        self.assertTrue(np.array_equal(geodesic_distance(region, seed), heap_geodesic_distance(region, seed)))
+
+    def test_cursor_mask_matches_whole_frame_labelling(self):
+        rng = np.random.default_rng(3)
+        for trial in range(20):
+            gray = (rng.random((70, 90)) * 0.9).astype(np.float32)
+            for _ in range(int(rng.integers(0, 5))):
+                y, x = int(rng.integers(0, 60)), int(rng.integers(0, 80))
+                gray[y:y + int(rng.integers(1, 30)), x:x + int(rng.integers(1, 30))] = 0.97
+            exclude = rng.random(gray.shape) < 0.02 if trial % 2 else None
+            for grow in (0, 3):
+                options = dict(CURSOR, grow=grow)
+                with self.subTest(trial=trial, grow=grow):
+                    self.assertTrue(np.array_equal(cursor_mask(gray, exclude=exclude, **options),
+                                                   whole_frame_cursor_mask(gray, exclude=exclude, **options)))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_matches_scipy_reference(self):

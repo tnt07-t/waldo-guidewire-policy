@@ -170,9 +170,9 @@ def contrast_vesselness(clean, ignore, *, options=CONTRAST):
     return torch.where(ignore, torch.zeros_like(out), out)
 
 
-def _respond(gray, ignore):
-    """[N,1,H,W] float32 gray and bool ignore -> [N,H,W] uint8 vessel response."""
-    response = cleaned_vesselness(smooth_fill(gray, ignore), ignore)
+def respond(clean, ignore):
+    """[N,1,H,W] refilled float32 gray and bool ignore -> [N,H,W] uint8 vessel response."""
+    response = cleaned_vesselness(clean, ignore)
     return torch.round(response * 255.0).clamp(0, 255).to(torch.uint8)[:, 0]
 
 
@@ -187,7 +187,7 @@ def apply_batch(images, static_mask, *, device="cpu", chunk_size=CHUNK_SIZE):
     with torch.inference_mode(), exact_float32():
         for group, gray, ignore in frame_batches(images, static_mask, device=device,
                                                  chunk_size=chunk_size):
-            for index, frame in zip(group, _respond(gray, ignore).cpu().numpy()):
+            for index, frame in zip(group, respond(smooth_fill(gray, ignore), ignore).cpu().numpy()):
                 outputs[index] = Image.fromarray(frame).convert("RGB")
     return outputs
 

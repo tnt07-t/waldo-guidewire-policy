@@ -35,14 +35,13 @@ TOP_QUANTILE = 0.999
 CHUNK_SIZE = 16
 
 
-def _respond(gray, ignore):
-    """[N,1,H,W] float32 gray and bool ignore -> [N,H,W] uint8 scaled wire top-hat."""
-    clean = smooth_fill(gray, ignore)
+def respond(clean, ignore):
+    """[N,1,H,W] refilled float32 gray and bool ignore -> [N,H,W] uint8 scaled wire top-hat."""
     response = black_tophat(gaussian(clean, BLUR), WINDOW)
     response = torch.where(ignore, torch.zeros_like(response), response)
     top = [max(value, 1e-6) for value in masked_quantile(response, ~ignore, TOP_QUANTILE)]
     # Built as float32 on the CPU: the reference divides float32 by a float32-cast scalar.
-    top = torch.tensor(top, dtype=torch.float32).to(gray.device).view(-1, 1, 1, 1)
+    top = torch.tensor(top, dtype=torch.float32).to(clean.device).view(-1, 1, 1, 1)
     scaled = (response / top).clamp(0.0, 1.0)
     return torch.round(scaled * 255.0).clamp(0, 255).to(torch.uint8)[:, 0]
 
@@ -58,7 +57,7 @@ def apply_batch(images, static_mask, *, device="cpu", chunk_size=CHUNK_SIZE):
     with torch.inference_mode(), exact_float32():
         for group, gray, ignore in frame_batches(images, static_mask, device=device,
                                                  chunk_size=chunk_size):
-            for index, frame in zip(group, _respond(gray, ignore).cpu().numpy()):
+            for index, frame in zip(group, respond(smooth_fill(gray, ignore), ignore).cpu().numpy()):
                 outputs[index] = Image.fromarray(frame).convert("RGB")
     return outputs
 

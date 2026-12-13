@@ -26,9 +26,8 @@ SIGMA = 60.0
 CHUNK_SIZE = 16
 
 
-def _flatten(gray, ignore):
-    """[N,1,H,W] float32 gray and bool ignore -> [N,H,W] uint8 flattened frames."""
-    clean = smooth_fill(gray, ignore)
+def respond(clean, ignore):
+    """[N,1,H,W] refilled float32 gray and bool ignore -> [N,H,W] uint8 flattened frames."""
     flat = (0.5 * clean / gaussian(clean, SIGMA).clamp_min(1e-3)).clamp(0.0, 1.0)
     flat = torch.where(ignore, torch.full_like(flat, 0.5), flat)
     return torch.round(flat * 255.0).clamp(0, 255).to(torch.uint8)[:, 0]
@@ -45,7 +44,7 @@ def apply_batch(images, static_mask, *, device="cpu", chunk_size=CHUNK_SIZE):
     with torch.inference_mode(), exact_float32():
         for group, gray, ignore in frame_batches(images, static_mask, device=device,
                                                  chunk_size=chunk_size):
-            for index, frame in zip(group, _flatten(gray, ignore).cpu().numpy()):
+            for index, frame in zip(group, respond(smooth_fill(gray, ignore), ignore).cpu().numpy()):
                 outputs[index] = Image.fromarray(frame).convert("RGB")
     return outputs
 
