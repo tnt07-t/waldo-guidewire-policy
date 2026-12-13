@@ -21,6 +21,7 @@ from guidewire.data.dataset import GuidewireDataset
 from guidewire.data.image_filters import torch_ops
 from guidewire.data.image_filters.vessel_enhancement import relative_contrast
 from guidewire.diagnostics.anchored_wire import anchored_wire
+from guidewire.diagnostics.device_trace import follow_device
 from guidewire.diagnostics.single_frame_geometry import (
     VESSEL_MIN, VESSEL_STRONG, _prepare_frame, _wire_geometry, analyze_frame, wire_stage,
 )
@@ -358,6 +359,55 @@ def anchored_panel(f6, goal):
     return panel, elapsed
 
 
+def traced_panel(f6, goal):
+    """Native f6, relative top-hat with both device traces, current heuristic and device-traced tip.
+
+    Returns (panel, seconds spent following the device).
+    """
+    clean, ignore, margin = _prepare_frame(f6)
+    flags = []
+    mask, tip, direction = _wire_geometry(clean, ignore, margin, flags)
+    result, elapsed = None, 0.0
+    traced, status = (mask, None, None), "No thin wire candidate to follow"
+    response = _gray_image(np.zeros(clean.shape))
+    if tip is not None:
+        start = perf_counter()
+        result = follow_device(clean, ignore, margin, mask, tip)
+        elapsed = perf_counter() - start
+        traced = result.wire_mask, result.tip_xy, (result.tangent if result.moved else direction)
+        status = result.status
+        top = np.quantile(result.response[~ignore], 0.999) if (~ignore).any() else 1.0
+        response = _gray_image(np.clip(result.response / max(top, 1e-6), 0, 1))
+    traced_image = _wire_overlay(clean, goal, *traced)
+    if result is not None:
+        for image in (response, traced_image):
+            draw = ImageDraw.Draw(image)
+            for path, reached in zip(result.paths, result.reached):
+                if len(path) > 1:
+                    draw.line([tuple(map(float, point)) for point in path], fill=CONNECTOR_COLOR, width=2)
+                if reached:
+                    _marker(draw, path[-1], CATHETER_COLOR, 6)
+    _marker(ImageDraw.Draw(response), goal, GOAL_COLOR, 8)
+    images = [
+        ("Native f6", f6.convert("RGB")),
+        ("Relative top-hat 1 - I/closing | Gold: device traces, orange: border end", response),
+        ("Current heuristic | Cyan wire and tip", _wire_overlay(clean, goal, mask, tip, direction)),
+        ("Device-traced | Cyan wire and tip | Gold traces", traced_image),
+    ]
+    lines = ["Current: " + ("; ".join(flags) or "no flags"), "Traced: " + status]
+    width, height = f6.size
+    title_height = 32
+    font = ImageFont.load_default(size=16)
+    panel = Image.new("RGB", (4 * width, height + title_height + 25 * len(lines)), "#181818")
+    draw = ImageDraw.Draw(panel)
+    for index, (caption, image) in enumerate(images):
+        panel.paste(image, (index * width, title_height))
+        draw.text((index * width + 8, 7), caption, fill="white", font=font)
+    for index, line in enumerate(lines):
+        draw.text((8, height + title_height + 25 * index + 3), line, fill=CONNECTOR_COLOR, font=font)
+    return panel, elapsed
+
+
 def _sample_positions(dataset, count):
     """Choose distinct episodes in split order before inspecting any image."""
     seen, positions = set(), []
@@ -503,6 +553,8 @@ def _render_case(dataset, args, mask_dir, output, position):
     elapsed = None
     if args.wire_detector == "anchored":
         panel, elapsed = anchored_panel(frame, goal)
+    elif args.wire_detector == "traced":
+        panel, elapsed = traced_panel(frame, goal)
     elif args.frames > 1:
         detectors = []
         if args.wire_mode != "nnunet":
@@ -556,14 +608,16 @@ def main():
                            help="One case per distinct training episode (default: 6)")
     selection.add_argument("--all-training", action="store_true",
                            help="One panel per training case in split order")
+    selection.add_argument("--positions", type=int, nargs="+",
+                           help="One-based training positions, as numbered in train-NNN.png")
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu", help="Frangi filter device")
     parser.add_argument("--vessels", choices=("frangi", "contrast", "compare"), default="compare",
                         help="Single-frame vessel filter: global-c Frangi, local contrast, or both side by side")
     parser.add_argument("--wire-mode", choices=("heuristic", "nnunet", "compare"), default="heuristic")
     parser.add_argument("--frames", type=int, choices=(1, 2, 3), default=1,
                         help="Use the latest one, two or three history frames")
-    parser.add_argument("--wire-detector", choices=("heuristic", "anchored"), default="heuristic",
-                        help="anchored: compare the current f6 wire with the catheter-anchored detector")
+    parser.add_argument("--wire-detector", choices=("heuristic", "anchored", "traced"), default="heuristic",
+                        help="anchored or traced: compare the current f6 wire with that detector")
     parser.add_argument("--workers", type=int, default=1)
     parser.add_argument("--layers", choices=("baseline", "appearance", "combined", "compare"),
                         default="baseline", help="Temporal heuristic variants")
@@ -573,10 +627,10 @@ def main():
     args = parser.parse_args()
     if args.layers != "baseline" and (args.frames == 1 or args.wire_mode == "nnunet"):
         parser.error("--layers requires temporal heuristic frames")
-    if args.wire_detector == "anchored" and (args.frames > 1 or args.wire_mode != "heuristic"):
-        parser.error("--wire-detector anchored is a single-frame review without nnU-Net masks")
+    if args.wire_detector != "heuristic" and (args.frames > 1 or args.wire_mode != "heuristic"):
+        parser.error(f"--wire-detector {args.wire_detector} is a single-frame review without nnU-Net masks")
     if args.workers < 1 or (args.workers > 1 and args.frames == 1 and args.wire_detector == "heuristic"):
-        parser.error("Use positive workers, and temporal frames or the anchored detector for parallel rendering")
+        parser.error("Use positive workers, and temporal frames or the anchored or traced detector for parallel rendering")
     if args.count < 1:
         parser.error("--count must be positive")
     uses_masks = args.wire_mode != "heuristic"
@@ -592,7 +646,15 @@ def main():
     scratch = Path(scratch_path)
     data_root = args.data_dir or scratch / "CS5470_FinalProject" / "shorthorizon2"
     dataset = GuidewireDataset(data_root, split_position=0, partition="train")
-    positions = range(len(dataset)) if args.all_training else _sample_positions(dataset, args.count)
+    if args.positions:
+        invalid = [number for number in args.positions if not 1 <= number <= len(dataset)]
+        if invalid:
+            parser.error(f"--positions must lie in 1-{len(dataset)}: {invalid}")
+        positions = sorted({number - 1 for number in args.positions})
+    elif args.all_training:
+        positions = range(len(dataset))
+    else:
+        positions = _sample_positions(dataset, args.count)
     output = Path(tempfile.mkdtemp(prefix="waldo-single-frame-", dir=scratch))
     print(f"Review panels on Perlmutter: {output}", flush=True)
     mask_dir = args.nnunet_masks

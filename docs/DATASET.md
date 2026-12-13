@@ -187,6 +187,30 @@ The two status lines below report the current flags and how the anchored wire wa
 Record per case whether each detector follows the physical wire and where each tip lands, and note cases where the catheter is missed or covers a vessel.
 These parameters are first guesses tuned only on invented frames.
 
+### Follow the device to its distal end
+
+While the guidewire is still inside the catheter, the strongest thin piece can be a stretch of the catheter, cut out where it crosses bone or vessels.
+The current heuristic then calls the piece end farther from the border the tip, which can point back down the catheter, hundreds of pixels from the real tip.
+The device trace (`guidewire/diagnostics/device_trace.py`) keeps the current piece and follows the curve from both of its ends on the relative top-hat `1 - I / closing(I)`, which scores a dark line over dye and over lung alike.
+Each 3 px step takes the strongest ridge in a ±20° fan ahead, and over gaps of up to 24 px the fan reaches further from the last accepted point.
+A step is accepted at 40% of the chosen piece's median relative top-hat, so a trace stops before faint vessels.
+If exactly one trace ends within 20 px of the border, or of a masked region joined to it, the device enters there and the other trace's end becomes the tip.
+If the border trace starts from the heuristic's proximal end, the tip moves only when the other trace adds at least 30 px.
+Otherwise the current tip stands.
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --positions 5 --wire-detector traced
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --wire-detector traced --workers 8
+```
+
+`--positions` renders the listed one-based training positions, as numbered in `train-NNN.png`.
+Each panel shows native `f6`, the relative top-hat with both gold traces and an orange ring at a border end, the current wire, and the device-traced wire.
+The status lines report the current flags and what the trace decided.
+Check that every moved tip lands on the physical tip, and that cases the current heuristic already gets right keep their tip.
+`analyze_frame(..., trace=True)` applies the same step before the vessel route.
+These parameters are first guesses tuned only on invented frames.
+
 ### Compare the heuristic with Suhani’s nnU-Net
 
 From the updated checkout on a Perlmutter GPU allocation, activate the existing nnU-Net environment and set `NNUNET_MODEL` to the accessible Dataset 503 model directory containing `fold_0/checkpoint_best.pth`, `dataset.json`, and `plans.json`. Run:
