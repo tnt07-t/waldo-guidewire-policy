@@ -5,7 +5,7 @@ import unittest
 import numpy as np
 from PIL import Image, ImageDraw
 
-from guidewire.diagnostics.review_single_frame import review_panel
+from guidewire.diagnostics.review_single_frame import review_panel, vessel_map, vessel_pieces
 from guidewire.diagnostics.single_frame_geometry import _find_route, analyze_frame
 from guidewire.diagnostics.temporal_wire import track_wire
 
@@ -54,6 +54,23 @@ class SingleFrameGeometryTests(unittest.TestCase):
         self.assertTrue(((result.route_xy[:, 0] > 238) & (result.route_xy[:, 1] < 115)).any())
         self.assertFalse(result.flags)
         self.assertEqual(review_panel(frame, result).width, 2 * frame.width)
+
+    def test_vessel_map_highlights_only_seeded_connected_pieces(self):
+        response = np.zeros((80, 120), dtype=np.float32)
+        response[10:16, 5:115] = 0.15
+        response[10:16, 50:60] = 0.9
+        response[40:46, 5:115] = 0.3
+        response[70:72, 5:15] = 0.9
+        kept = vessel_pieces(response)
+        self.assertTrue(kept[10:16, 5:115].all())
+        self.assertFalse(kept[40:46].any())
+        self.assertFalse(kept[70:72].any())
+
+        image = np.asarray(vessel_map(response))
+        self.assertEqual(image.shape, (80, 120, 3))
+        self.assertTrue((image[12, 5] != image[12, 5, 0]).any())
+        np.testing.assert_array_equal(image[42, 50], [19, 19, 19])
+        self.assertGreater(image[12, 55].min(), image[12, 5].min())
 
     def test_disconnected_response_and_mask_do_not_create_routes(self):
         response = np.zeros((60, 90), dtype=np.float32)

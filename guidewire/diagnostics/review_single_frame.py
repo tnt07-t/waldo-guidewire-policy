@@ -12,9 +12,12 @@ import tempfile
 
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont
+from scipy import ndimage
 
 from guidewire.data.dataset import GuidewireDataset
-from guidewire.diagnostics.single_frame_geometry import analyze_frame, wire_stage
+from guidewire.diagnostics.single_frame_geometry import (
+    VESSEL_MIN, VESSEL_STRONG, analyze_frame, wire_stage,
+)
 from guidewire.diagnostics.temporal_wire import track_wire, layered_wire, recover_tip
 from guidewire.nnunet.export import fit_static_mask, write_image_channels
 
@@ -23,10 +26,42 @@ WIRE_COLOR = "#39d8ff"
 ROUTE_COLOR = "#7af052"
 GOAL_COLOR = "#ff507e"
 CONNECTOR_COLOR = "#f4be68"
+# Display only: connected pieces grown from strong seeds through weaker response.
+VESSEL_MAP = {"low": VESSEL_MIN / 2, "high": VESSEL_STRONG, "min_pixels": 400,
+              "background": 0.25, "gamma": 0.6}
+# Warm ramp from the weakest kept response to the strongest.
+VESSEL_RAMP = ((0.0, (200, 70, 20)), (0.5, (255, 170, 40)), (1.0, (255, 250, 210)))
 
 
 def _gray_image(array):
     return Image.fromarray(np.rint(255 * array).astype(np.uint8)).convert("RGB")
+
+
+def vessel_pieces(response, *, low=VESSEL_MAP["low"], high=VESSEL_MAP["high"],
+                  min_pixels=VESSEL_MAP["min_pixels"]):
+    """Connected pieces at or above ``low`` holding a ``high`` seed and ``min_pixels`` pixels."""
+    labels, count = ndimage.label(response >= low, structure=np.ones((3, 3), dtype=bool))
+    if count == 0:
+        return np.zeros(response.shape, dtype=bool)
+    seeded = np.zeros(count + 1, dtype=bool)
+    seeded[labels[response >= high]] = True
+    keep = seeded & (np.bincount(labels.ravel(), minlength=count + 1) >= min_pixels)
+    keep[0] = False
+    return keep[labels]
+
+
+def vessel_map(response):
+    """Kept vessel pieces on a warm ramp over the dimmed remaining response."""
+    kept = vessel_pieces(response)
+    background = np.rint(255 * VESSEL_MAP["background"] * response).astype(np.uint8)
+    image = np.repeat(background[..., None], 3, axis=2)
+    low = VESSEL_MAP["low"]
+    level = np.clip((response[kept] - low) / (1 - low), 0, 1) ** VESSEL_MAP["gamma"]
+    stops = [stop for stop, _ in VESSEL_RAMP]
+    for channel in range(3):
+        image[..., channel][kept] = np.rint(
+            np.interp(level, stops, [color[channel] for _, color in VESSEL_RAMP]))
+    return Image.fromarray(image)
 
 
 def _marker(draw, point, color, radius):
@@ -79,9 +114,9 @@ def _geometry_overlay(background, geometry):
 
 
 def review_panel(f6, geometry):
-    """Show raw f6, cleanup, continuous vessel response, and the combined overlay."""
+    """Show raw f6, cleanup, the highlighted vessel map, and the combined overlay."""
     cleaned = _gray_image(geometry.cleaned)
-    response = _gray_image(geometry.vessel_response)
+    response = vessel_map(geometry.vessel_response)
     overlay = _geometry_overlay(cleaned, geometry)
     for image in (cleaned, response):
         _marker(ImageDraw.Draw(image), geometry.goal_xy, GOAL_COLOR, 8)
@@ -90,7 +125,7 @@ def review_panel(f6, geometry):
     angle_text = "Angle unavailable" if angle is None else f"Angle {angle:.1f}°"
     side = f"{angle_text} | Cyan wire and tip | Green route | Pink goal | Gold snap gaps"
     captions = ("Native f6", "Cleaned f6 | Pink target from goal_xy",
-                "Frangi response | Brighter means stronger vessel response", side)
+                "Vessel map | Warm: connected Frangi vessels | Dim gray: weak or isolated response", side)
     flags = geometry.flags or ("No automatic flags. Check the overlay visually.",)
     width, height = f6.size
     title_height = 32
