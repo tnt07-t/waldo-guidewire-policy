@@ -26,7 +26,7 @@ DIFFERENCE_MODES = ("median", "previous")
 # Optional full-frame filters (notebooks 05/06/07/09), applied in this order
 # before any wire crop. Each lives in guidewire/data/image_filters/<name>.py.
 IMAGE_FILTERS = ("masked_pixel_filling", "background_flattening",
-                 "wire_enhancement", "vessel_enhancement")
+                 "wire_enhancement", "vessel_enhancement", "contrast_vessel_enhancement")
 # Context padding: the 8-bit gray nearest the average ImageNet channel mean.
 CONTEXT_FILL = round(sum(MEAN) / 3 * 255)
 
@@ -112,6 +112,8 @@ class DINOv2Preprocessor:
         unknown = set(image_filters) - set(IMAGE_FILTERS)
         if unknown:
             raise ValueError(f"Unknown image filters: {sorted(unknown)}")
+        if {"vessel_enhancement", "contrast_vessel_enhancement"} <= set(image_filters):
+            raise ValueError("vessel_enhancement and contrast_vessel_enhancement are alternatives")
         self.image_filters = tuple(name for name in IMAGE_FILTERS if name in image_filters)
         self.filter_device = filter_device
         self.padding_rgb = tuple(round(value * 255) for value in MEAN)
