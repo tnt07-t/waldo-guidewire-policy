@@ -18,16 +18,13 @@ import torch
 from torch import nn
 
 from guidewire.data.dataset import GuidewireDataset
-from guidewire.encoders.cnn import FrameEncoder
 from guidewire.evaluation.probes import check_partitions, episode_interval, metrics
 from guidewire.nnunet.export import read_wire_marks
-from guidewire.geometry.descriptors import TOKENS, case_geometry
 from guidewire.geometry.extract import summarize
 from guidewire.geometry.model import build_model, model_config
 from guidewire.geometry.train import run_arm
 from guidewire.pipeline.detect import (
     TIP_RULE,
-    case_wire_masks,
     heuristic_detection,
     heuristic_history_masks,
     localization_against_marks,
@@ -40,6 +37,7 @@ from guidewire.pipeline.features import (
     case_geometry_features,
     encode_crop_case,
     metadata_vector,
+    transformer_inputs,
 )
 from guidewire.pipeline.nnunet_infer import (
     available_folds,
@@ -426,21 +424,12 @@ def _transformer_cache(cases, history_masks, prepare, encoder, static_mask, devi
     identity = {"label": [], "episode": [], "case_id": [], "row_index": []}
     for case, masks in zip(cases, history_masks):
         images = [case["goal_raw"], *case["history"]]
-        geometry = case_geometry(
-            images, case["goal_xy"], case["depth_relative_mm"], case["history_offsets_s"],
-            static_mask=static_mask, tokens=TOKENS, device=device,
-            wire_masks=case_wire_masks(masks, (case["goal_raw"].height, case["goal_raw"].width)),
-        )
+        entry = transformer_inputs(case, masks, static_mask, device)
         pixels = torch.stack([prepare.prepare_image(image)["tensor"] for image in images])
         patches = encoder.encode_patches(pixels)
-        positions = torch.from_numpy(geometry["positions"]).to(patches.device)
-        entries.append({
-            "visual": patches[:, positions].half().cpu(),
-            "geometry": torch.from_numpy(geometry["patch"]),
-            "pair": torch.from_numpy(geometry["pair"]).half(),
-            "positions": torch.from_numpy(geometry["positions"]).long(),
-            "series": torch.from_numpy(geometry["series"]),
-        })
+        positions = entry["positions"].to(patches.device)
+        entry["visual"] = patches[:, positions].half().cpu()
+        entries.append(entry)
         for key in identity:
             identity[key].append(case[key])
     cache = {key: torch.stack([entry[key] for entry in entries]) for key in entries[0]}
@@ -572,6 +561,8 @@ def main(argv=None):
             raise SystemExit("Both action classes are required after leakage filtering")
 
     prepare = build_crop_preprocessor(datasets["train"], device=args.device)
+    from guidewire.encoders.cnn import FrameEncoder
+
     encoder = FrameEncoder().to(args.device).eval()
     cache_dir.mkdir(parents=True, exist_ok=True)
 

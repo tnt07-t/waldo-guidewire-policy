@@ -121,3 +121,22 @@ def encode_crop_case(case, prepare, encoder, device):
         goal = encoder(prepared["goal"].unsqueeze(0).to(device))[0]
         latest = encoder(prepared["history"][-1].unsqueeze(0).to(device))[0]
     return goal.cpu().numpy(), latest.cpu().numpy()
+
+def transformer_inputs(case, history_masks, static_mask, device, *, preserve_wire_response=False):
+    """Pack the selected detector's geometry tensors before visual encoding."""
+    import torch
+
+    goal = case["goal_raw"]
+    masks = None if history_masks is None else case_wire_masks(history_masks, (goal.height, goal.width))
+    geometry = case_geometry(
+        [goal, *case["history"]],
+        case["goal_xy"], case["depth_relative_mm"], case["history_offsets_s"],
+        static_mask=static_mask, device=device,
+        wire_masks=masks, preserve_wire_response=preserve_wire_response,
+    )
+    return {
+        "geometry": torch.from_numpy(geometry["patch"]),
+        "pair": torch.from_numpy(geometry["pair"]).half(),
+        "positions": torch.from_numpy(geometry["positions"]).long(),
+        "series": torch.from_numpy(geometry["series"]),
+    }

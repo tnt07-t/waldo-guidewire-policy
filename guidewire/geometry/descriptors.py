@@ -36,13 +36,14 @@ GOAL_FACTOR = 4
 PAIR_FACTOR = 8
 
 
-def frame_maps(images, static_mask, device, wire_masks=None):
+def frame_maps(images, static_mask, device, wire_masks=None, *, preserve_wire_response=False):
     """Wire and vessel responses (0-1), ignore masks and recurring wire pieces for each frame.
 
     ``images[0]`` is the goal frame and gets no recurring pieces, since
     recurrence is defined across the history frames only. ``wire_masks``
     replaces the heuristic wire response with one binary mask per frame,
-    so a learned detector can supply the same geometry inputs.
+    so a learned detector can supply the same geometry inputs. With
+    preserve_wire_response, the supplied masks only replace recurring pieces.
     """
     groups = list(frame_batches(images, static_mask, device=device, chunk_size=len(images)))
     if len(groups) != 1:
@@ -61,7 +62,8 @@ def frame_maps(images, static_mask, device, wire_masks=None):
         stacked = np.stack([np.asarray(mask, dtype=bool) for mask in wire_masks])
         if stacked.shape != tuple(grays.shape):
             raise ValueError("wire_masks must match the seven case frames")
-        wire = torch.from_numpy(stacked.astype(np.float32)).to(device=wire.device)
+        if not preserve_wire_response:
+            wire = torch.from_numpy(stacked.astype(np.float32)).to(device=wire.device)
         recurring[1:] = stacked[1:]
     return wire, vessel, ignore[:, 0], recurring
 
@@ -126,7 +128,7 @@ def pairwise(roadmap, points):
 
 
 def case_geometry(images, goal_xy, depth, time, *, static_mask=None, tokens=TOKENS, device="cpu",
-                  wire_masks=None):
+                  wire_masks=None, preserve_wire_response=False):
     """Geometry of one case for ``WireVesselTransformer``.
 
     ``images`` is [goal_raw, f1, ..., f6] as Pillow images. Returns numpy
@@ -139,7 +141,9 @@ def case_geometry(images, goal_xy, depth, time, *, static_mask=None, tokens=TOKE
         raise ValueError("tokens must be between 1 and the patch count")
     size = images[0].size
     goal = np.asarray(goal_xy, dtype=np.float64)
-    wire, vessel, ignore, recurring = frame_maps(images, static_mask, device, wire_masks=wire_masks)
+    wire, vessel, ignore, recurring = frame_maps(
+        images, static_mask, device, wire_masks=wire_masks, preserve_wire_response=preserve_wire_response,
+    )
     roadmap = vessel.amax(0)
     cells = GRID * GRID
     index = patch_index(size).to(wire.device)

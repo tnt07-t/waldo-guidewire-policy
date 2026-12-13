@@ -91,3 +91,19 @@ python -m guidewire.pipeline \
 ```
 
 The second command is the pending matched comparison. Validation cases with a segmenter-training episode are dropped. Steering-training masks use the fold that held that episode out. A single fold-0 checkpoint cannot supply out-of-fold training masks. If the marks CSV is elsewhere, pass that Perlmutter path.
+
+## Simpler geometry vote
+
+Use the heuristic history masks and the geometry-transformer feature path from this branch. Train the three depth/time-summary models on those features. Each decision uses one geometry extraction and a majority vote from the three fitted classifiers.
+
+```sh
+python -m guidewire.pipeline.geometry_vote \
+  --data-dir "$DATA_DIR" --split-position 1 --device cuda --wire-input strongest-soft \
+  --output-dir "$PSCRATCH/waldo-pipeline/geometry-vote-split1"
+```
+
+The command evaluates every validation case and writes aggregate accuracy, balanced accuracy, both recalls, and private checkpoints. It then replays up to 16 evenly spaced validation cases from decoded frames, with a fresh heuristic detection and geometry extraction for each case. The decoded-frame timer includes the vote and starts after loading. The file-to-decision timer also includes reading and decoding the saved images. Both report median and p95 after two warm-up cases. File timings may reflect a warm filesystem cache. The test partition remains reserved.
+
+The strongest-soft mode keeps the selected history masks for recurrence and retains the continuous wire-filter response. On split 1 it reached 71.23% overall and 70.63% balanced accuracy, versus 57.53% and 56.49% for strongest-binary. Use strongest-binary to reproduce the earlier mask-only benchmark. Use original-soft to restore all recurring segments and the continuous response.
+
+The graded-wire vote averaged 66.76% balanced accuracy across splits 1–4. The 70.63% split‑1 result did not repeat on splits 2–4. See the [full benchmark](https://github.com/tnt07-t/waldo-guidewire-policy/blob/1184f50/docs/BENCHMARK_PROGRESS.md#full-graded-wire-pipeline-on-splits-24) for class recalls and both timing boundaries.
