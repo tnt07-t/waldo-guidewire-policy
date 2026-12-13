@@ -107,3 +107,19 @@ The command evaluates every validation case and writes aggregate accuracy, balan
 The strongest-soft mode keeps the selected history masks for recurrence and retains the continuous wire-filter response. On split 1 it reached 71.23% overall and 70.63% balanced accuracy, versus 57.53% and 56.49% for strongest-binary. Use strongest-binary to reproduce the earlier mask-only benchmark. Use original-soft to restore all recurring segments and the continuous response.
 
 The graded-wire vote averaged 66.76% balanced accuracy across splits 1–4. The 70.63% split‑1 result did not repeat on splits 2–4. See the [full benchmark](https://github.com/tnt07-t/waldo-guidewire-policy/blob/1184f50/docs/BENCHMARK_PROGRESS.md#full-graded-wire-pipeline-on-splits-24) for class recalls and both timing boundaries.
+
+## Episode-grouped cross-validation
+
+Compare the original-soft and strongest-soft three-seed votes on five identical outer folds. The pool is the supplied split-0 train and validation episodes. Its test episodes are excluded from this experiment. Each development episode is scored once. Every outer training pool is split again by episode for checkpoint selection. Static overlay masks and model normalization are fitted on that fold's fit episodes. Outer scores never select checkpoints.
+
+The heads, input modes, seeds, 0.5 threshold, epoch budget, early stopping, class recalls, and timing scopes match the corresponding [development runs](../BENCHMARK_PROGRESS.md#full-graded-wire-pipeline-on-splits-24). Fold memberships and inner fit sizes differ from those runs, so the most direct comparison is the two arms on the same outer cases. The summary includes pooled held-out metrics, fold-level scores and differences, and a paired episode-bootstrap interval conditional on the fitted models. Case scores and checkpoints remain private on Perlmutter.
+
+```sh
+OUT="$PSCRATCH/waldo-pipeline/geometry-cv-v1"
+python -m guidewire.pipeline.geometry_cv --data-dir "$DATA_DIR" --output-dir "$OUT" --plan
+sbatch -A YOUR_GPU_ACCOUNT scripts/geometry_cv.sbatch "$DATA_DIR" "$OUT"
+# After all five tasks finish
+python -m guidewire.pipeline.geometry_cv --data-dir "$DATA_DIR" --output-dir "$OUT" --summarize
+```
+
+The plan reads metadata only. The batch script requests one shared GPU at a time and lowers scheduler priority. It writes to a separate directory and measures both decoded-frame and file-to-decision latency for each arm. Set `WALDO_PYTHON` for a project environment outside the loaded PyTorch module.
