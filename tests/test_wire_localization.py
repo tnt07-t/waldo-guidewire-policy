@@ -183,10 +183,13 @@ class WireLocalizationTests(unittest.TestCase):
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_matches_scipy_reference(self):
+        # Localization disables TF32 only inside its own convolutions and must
+        # restore the caller's setting. Earlier suite tests can leave it False.
+        previous = torch.backends.cudnn.allow_tf32
         self.assertBoxesMatchReference("cuda")
         self.assertStagesMatchReference("cuda")
         self.assertRecurringMatchesReference("cuda")
-        self.assertTrue(torch.backends.cudnn.allow_tf32)
+        self.assertEqual(torch.backends.cudnn.allow_tf32, previous)
 
     @unittest.skipUnless(torch.backends.mps.is_available(), "MPS unavailable")
     def test_mps_matches_scipy_reference(self):

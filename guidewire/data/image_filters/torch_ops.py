@@ -8,6 +8,7 @@ use it too.
 """
 
 from contextlib import contextmanager
+import threading
 
 import numpy as np
 import torch
@@ -40,15 +41,34 @@ def gaussian_kernel(sigma, order):
     return phi[::-1].copy()
 
 
+# exact_float32 changes only cudnn.allow_tf32. Overlapping calls share this state.
+_TF32_LOCK = threading.Lock()
+_TF32_DEPTH = 0
+_TF32_PREVIOUS = None
+
+
 @contextmanager
 def exact_float32():
-    """Keep cuDNN from using reduced-precision TF32 for float32 convolutions."""
-    previous = torch.backends.cudnn.allow_tf32
-    torch.backends.cudnn.allow_tf32 = False
+    """Keep cuDNN from using reduced-precision TF32 for float32 convolutions.
+
+    The first active call saves the caller's cudnn TF32 setting and disables
+    it. Overlapping calls leave TF32 disabled. The last active call restores
+    the saved setting.
+    """
+    global _TF32_DEPTH, _TF32_PREVIOUS
+    with _TF32_LOCK:
+        if _TF32_DEPTH == 0:
+            _TF32_PREVIOUS = torch.backends.cudnn.allow_tf32
+            torch.backends.cudnn.allow_tf32 = False
+        _TF32_DEPTH += 1
     try:
         yield
     finally:
-        torch.backends.cudnn.allow_tf32 = previous
+        with _TF32_LOCK:
+            _TF32_DEPTH -= 1
+            if _TF32_DEPTH == 0:
+                torch.backends.cudnn.allow_tf32 = _TF32_PREVIOUS
+                _TF32_PREVIOUS = None
 
 
 def correlate(x, kernels, axis, pad=None):
