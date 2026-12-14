@@ -107,3 +107,30 @@ The command evaluates every validation case and writes aggregate accuracy, balan
 The strongest-soft mode keeps the selected history masks for recurrence and retains the continuous wire-filter response. On split 1 it reached 71.23% overall and 70.63% balanced accuracy, versus 57.53% and 56.49% for strongest-binary. Use strongest-binary to reproduce the earlier mask-only benchmark. Use original-soft to restore all recurring segments and the continuous response.
 
 The graded-wire vote averaged 66.76% balanced accuracy across splits 1–4. The 70.63% split‑1 result did not repeat on splits 2–4. See the [full benchmark](https://github.com/tnt07-t/waldo-guidewire-policy/blob/1184f50/docs/BENCHMARK_PROGRESS.md#full-graded-wire-pipeline-on-splits-24) for class recalls and both timing boundaries.
+
+## Episode-grouped cross-validation
+
+Compare the original-soft and strongest-soft three-seed votes on five identical outer folds. The pool is the supplied split-0 train and validation episodes. Its test episodes are excluded from this experiment. Each development episode is scored once. Every outer training pool is split again by episode for checkpoint selection. Static overlay masks and model normalization are fitted on that fold's fit episodes. Outer scores never select checkpoints.
+
+The heads, input modes, seeds, 0.5 threshold, epoch budget, early stopping, class recalls, and timing scopes match the corresponding [development runs](../BENCHMARK_PROGRESS.md#full-graded-wire-pipeline-on-splits-24). Fold memberships and inner fit sizes differ from those runs, so the most direct comparison is the two arms on the same outer cases. The summary includes pooled held-out metrics, fold-level scores and differences, and a paired episode-bootstrap interval conditional on the fitted models. Case scores and checkpoints remain private on Perlmutter.
+
+```sh
+OUT="$PSCRATCH/waldo-pipeline/geometry-cv-v1"
+python -m guidewire.pipeline.geometry_cv --data-dir "$DATA_DIR" --output-dir "$OUT" --plan
+sbatch -A YOUR_GPU_ACCOUNT scripts/geometry_cv.sbatch "$DATA_DIR" "$OUT"
+# After all five tasks finish
+python -m guidewire.pipeline.geometry_cv --data-dir "$DATA_DIR" --output-dir "$OUT" --summarize
+```
+
+The plan reads metadata only. The batch script requests one shared GPU at a time and lowers scheduler priority. It writes to a separate directory and measures both decoded-frame and file-to-decision latency for each arm. Set `WALDO_PYTHON` for a project environment outside the loaded PyTorch module.
+
+### Completed five-fold geometry comparison
+
+Perlmutter array `63100449` completed all five folds using commit `b01e141`. Both variants scored the same 347 cases from 95 development episodes. The 69 cases in the supplied split-0 test partition were reserved. Each arm voted across three seeds.
+
+| Wire inputs | Earlier mean BA, splits 1–4 | Five-fold mean BA ± SD | Pooled BA | Pooled accuracy | RETRACT recall | ADVANCE recall | Decoded-frame median range | File-to-decision median range |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Original soft | 66.66% | 57.25 ± 4.59 pp | 57.14% | 58.79% | 50.38% | 63.89% | 1.34–1.45 s | 2.28–2.57 s |
+| Strongest soft | 66.76% | 57.17 ± 3.20 pp | 57.03% | 57.35% | 55.73% | 58.33% | 1.47–1.58 s | 2.56–2.86 s |
+
+Outer fold BA values were 56.90%, 57.74%, 58.33%, 63.82%, and 49.47% for original soft and 59.89%, 51.45%, 57.35%, 56.68%, and 60.45% for strongest soft. The paired difference in pooled BA was −0.11 percentage points (strongest minus original), with a 95% episode-bootstrap interval of −5.04 to +4.86 points conditional on these fits. The variants traded class recall with a similar pooled BA. The earlier split means use overlapping validation cases and different checkpoint selection. Suhani’s ResNet crop + geometry pipeline was evaluated in separate runs.
