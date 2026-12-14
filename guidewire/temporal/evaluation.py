@@ -43,7 +43,7 @@ def tensors(features, device):
             meta.to(device), torch.tensor(features["y"], dtype=torch.long, device=device))
 
 
-def collect_static_images(dataset, prepare, encoder, name, include_latest, *, batch_size=32):
+def collect_static_images(dataset, prepare, encoder, name, include_latest, *, batch_size=32, crop_features=None):
     """Decode/encode only goal and optionally latest; skip earlier image IO.
 
     Rows go in batches of ``batch_size``: images decode and resize on a thread
@@ -55,6 +55,10 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
     goals, latest = [], []
     shared = {k: [] for k in ('metadata','y','episode','case_id','row_index')}
     use_localization = getattr(prepare, 'wire_localization', False)
+    if crop_features is not None:
+        if not use_localization:
+            raise ValueError("Crop features require wire localization")
+        shared["wire_geometry"] = []
 
     def load(row):
         record = dataset.records[row]
@@ -63,9 +67,14 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
         goal = dataset._read_image(record['paths'][0], row)
         if use_localization:
             history_images = [dataset._read_image(path, row) for path in record['paths'][1:]]
-            crop_box = prepare.localize_crop_box(history_images, record['depth_relative_mm'])
-            return record, goal, history_images[-1] if include_latest else None, crop_box
-        return (record, goal, dataset._read_image(record['paths'][-1], row) if include_latest else None, None)
+            if crop_features is None:
+                crop_box = prepare.localize_crop_box(history_images, record['depth_relative_mm'])
+                geometry = None
+            else:
+                crop_box, geometry = crop_features(history_images, record)
+            return record, goal, history_images[-1] if include_latest else None, crop_box, geometry
+        latest = dataset._read_image(record['paths'][-1], row) if include_latest else None
+        return record, goal, latest, None, None
 
     def encode(images):
         values = torch.stack(list(pool.map(lambda image: prepare.prepare_image(image)['tensor'], images)))
@@ -80,17 +89,19 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
         for start in range(0, len(dataset.indices), batch_size):
             rows = dataset.indices[start:start + batch_size]
             loaded = list(pool.map(load, rows))
-            images = [goal for _, goal, _, _ in loaded]
+            images = [goal for _, goal, _, _, _ in loaded]
             if include_latest:
-                images += [frame for _, _, frame, _ in loaded]
+                images += [frame for _, _, frame, _, _ in loaded]
             images = prepare.filter_images(images)
-            boxes = [crop_box for *_, crop_box in loaded]
+            boxes = [crop_box for *_, crop_box, _ in loaded]
             if include_latest:
                 boxes += boxes
             encoded = encode([image if box is None else image.crop(box) for image, box in zip(images, boxes)])
             goals.extend(encoded[:len(rows)])
             latest.extend(encoded[len(rows):])
-            for row, (record, *_) in zip(rows, loaded):
+            for row, (record, *_, geometry) in zip(rows, loaded):
+                if crop_features is not None:
+                    shared["wire_geometry"].append(geometry)
                 shared['metadata'].append(record['depth_relative_mm'] + record['history_offsets_s'])
                 for key, source in (('y','label'),('episode','episode'),('case_id','case_id')):
                     shared[key].append(record[source])
@@ -106,17 +117,17 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
 def probabilities(head, data):
     head.eval()
     with torch.no_grad():
-        return head(*data[:3]).softmax(-1)[:, 1].cpu().numpy()
+        return head(*data[:-1]).softmax(-1)[:, 1].cpu().numpy()
 
 
 def assess(head, data):
     """Full-partition eval-mode metrics; no updates or dropout sampling."""
     head.eval()
     with torch.no_grad():
-        logits = head(*data[:3])
+        logits = head(*data[:-1])
         probability = logits.softmax(-1)[:, 1].cpu().numpy()
-        result = metrics(data[3].cpu().numpy(), probability)
-        result["loss"] = nn.functional.cross_entropy(logits, data[3]).item()
+        result = metrics(data[-1].cpu().numpy(), probability)
+        result["loss"] = nn.functional.cross_entropy(logits, data[-1]).item()
         predicted = probability >= .5
         result["prediction_counts"] = {"retract": int((~predicted).sum()),
                                        "advance": int(predicted.sum())}
@@ -127,13 +138,16 @@ def assess(head, data):
 def fit(head, train, validation, *, epochs=100, patience=15, batch_size=32,
         lr=0.001, weight_decay=0.001, seed=0, epoch_callback=None,
         final_checkpoint_callback=None):
-    """Train-only weighted loss; select checkpoint by validation BA, ties earliest."""
+    """Train-only weighted loss; select checkpoint by validation BA, ties earliest.
+
+    ``train`` and ``validation`` are tuples of model inputs followed by labels.
+    """
     if min(epochs, patience, batch_size) < 1 or lr <= 0 or weight_decay < 0:
         raise ValueError("Invalid training budget")
-    counts = torch.bincount(train[3], minlength=2)
+    counts = torch.bincount(train[-1], minlength=2)
     if (counts == 0).any():
         raise ValueError("Both training labels required")
-    weights = len(train[3]) / (2 * counts.float())
+    weights = len(train[-1]) / (2 * counts.float())
     loss_fn = nn.CrossEntropyLoss(weight=weights)
     optimizer = torch.optim.AdamW(head.parameters(), lr=lr, weight_decay=weight_decay)
     generator = torch.Generator().manual_seed(seed)
@@ -143,13 +157,13 @@ def fit(head, train, validation, *, epochs=100, patience=15, batch_size=32,
     start = time.perf_counter()
     for epoch in range(1, epochs + 1):
         head.train()
-        order = torch.randperm(len(train[3]), generator=generator)
+        order = torch.randperm(len(train[-1]), generator=generator)
         total = 0.
         for indices in order.split(batch_size):
-            indices = indices.to(train[3].device)
+            indices = indices.to(train[-1].device)
             optimizer.zero_grad(set_to_none=True)
-            logits = head(*(x[indices] for x in train[:3]))
-            loss = loss_fn(logits, train[3][indices])
+            logits = head(*(x[indices] for x in train[:-1]))
+            loss = loss_fn(logits, train[-1][indices])
             if not torch.isfinite(loss):
                 raise RuntimeError("Non-finite loss")
             loss.backward()
@@ -162,7 +176,7 @@ def fit(head, train, validation, *, epochs=100, patience=15, batch_size=32,
             total += loss.item() * len(indices)
         train_metrics, val_metrics = assess(head, train), assess(head, validation)
         score = val_metrics["balanced_accuracy"]
-        history.append({"epoch": epoch, "batch_weighted_loss_mean": total / len(train[3]),
+        history.append({"epoch": epoch, "batch_weighted_loss_mean": total / len(train[-1]),
                         "validation_balanced_accuracy": score, "train": train_metrics,
                         "validation": val_metrics})
         if score > best_score:

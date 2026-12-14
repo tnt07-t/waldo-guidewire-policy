@@ -1,5 +1,7 @@
 """Review wire candidates and endpoint motion over the last two or three frames."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass, replace
 
 import numpy as np

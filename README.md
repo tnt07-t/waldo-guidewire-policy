@@ -35,6 +35,7 @@ guidewire/
   cnn_gru/      CNN-GRU policy: model, history_encoder, goal_classifier, train, infer
   temporal/     temporal heads (models) and their training run (evaluation)
   vit_policy/   experimental ViT GRU/static/grid policies and bounded runners
+  geometry/     wire-vessel geometry descriptors, extraction cache and transformer arms
   evaluation/   static probes, preprocessing selection, run comparison
   diagnostics/  cnn, cnn_attention and temporal diagnostics
 tests/          unittest suite, run with python -m unittest discover -s tests
