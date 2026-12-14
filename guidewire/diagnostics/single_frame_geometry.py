@@ -105,8 +105,7 @@ def _snap(point, nodes, centers):
     return int(eligible[nearest]) if distance[nearest] <= SNAP_LIMIT else None
 
 
-def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
-    """Shortest supported route, with inverse Frangi response as cost per pixel."""
+def _route_edges(strength, nodes, blocked, centers):
     height, width = nodes.shape
     ids = np.arange(nodes.size).reshape(nodes.shape)
     starts, stops, costs = [], [], []
@@ -124,20 +123,31 @@ def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
         step = np.linalg.norm(centers[first][usable] - centers[second][usable], axis=1)
         mean_strength = (strength[first][usable] + strength[second][usable]) / 2
         costs.append(step / mean_strength)
-    if bend and source != target:
-        return _turn_path(centers.reshape(-1, 2), source, target, bend,
-                          np.concatenate(starts), np.concatenate(stops), np.concatenate(costs))
-    graph = csr_matrix(
-        (np.concatenate(costs), (np.concatenate(starts), np.concatenate(stops))),
-        shape=(nodes.size, nodes.size),
-    )
-    distances, previous = dijkstra(graph, directed=False, indices=source, return_predecessors=True)
-    if not np.isfinite(distances[target]):
-        return None
+    return np.concatenate(starts), np.concatenate(stops), np.concatenate(costs)
+
+
+def _route_graph(size, starts, stops, costs):
+    return csr_matrix((costs, (starts, stops)), shape=(size, size))
+
+
+def _path_ids(previous, source, target):
     path = [target]
     while path[-1] != source:
         path.append(int(previous[path[-1]]))
-    return centers.reshape(-1, 2)[path[::-1]]
+    return path[::-1]
+
+
+def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
+    """Shortest supported route, with inverse Frangi response as cost per pixel."""
+    edges = _route_edges(strength, nodes, blocked, centers)
+    points = centers.reshape(-1, 2)
+    if bend and source != target:
+        return _turn_path(points, source, target, bend, *edges)
+    graph = _route_graph(nodes.size, *edges)
+    distances, previous = dijkstra(graph, directed=False, indices=source, return_predecessors=True)
+    if not np.isfinite(distances[target]):
+        return None
+    return points[_path_ids(previous, source, target)]
 
 
 def _turn_path(points, source, target, bend, starts, stops, costs):
@@ -204,6 +214,13 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
         flags.append("Route too short for an entrance direction")
         return route, None
 
+    _threshold_warnings(strength, blocked, centers, tip, goal, route, direction, flags,
+                        bend=bend)
+    return route, direction
+
+
+def _threshold_warnings(strength, blocked, centers, tip, goal, route, direction, flags,
+                        *, bend=0):
     strong = ~blocked & (strength >= VESSEL_STRONG)
     strong_source = _snap(tip, strong, centers)
     strong_target = _snap(goal, strong, centers)
@@ -221,7 +238,6 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
             separation, _ = cKDTree(alternative).query(route)
             if (separation > SNAP_LIMIT).mean() > 0.20:
                 flags.append("Route changes at a stronger vessel threshold")
-    return route, direction
 
 
 def _prepare_frame(frame):

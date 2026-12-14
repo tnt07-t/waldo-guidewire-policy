@@ -213,6 +213,23 @@ def localization_against_marks(detection, points):
     return result
 
 
+def detection_heading(detection, shape):
+    """Estimate the existing 24 px shaft-to-tip direction."""
+    tip = detection.tip_xy
+    if detection.missing_tip or detection.mask.shape != shape or not detection.mask.any():
+        return None
+    try:
+        ends, first, second = wire.end_distances(largest_component(detection.mask))
+    except ValueError:
+        return None
+    distance = first if ends[0] == tip else second
+    near_tip = detection.mask & (distance > 0) & (distance <= geo.DIRECTION_WINDOW)
+    if (distance[near_tip] >= 8).any():
+        rows, cols = np.nonzero(near_tip)
+        return geo._unit(np.asarray(tip) - np.array([cols.mean(), rows.mean()]))
+    return None
+
+
 def geometry_from_detection(frame, goal_xy, detection, *, device="cpu"):
     """Single-frame vessel route from the detector tip, native coordinates."""
     clean, ignore, _margin = geo._prepare_frame(frame)
@@ -233,18 +250,7 @@ def geometry_from_detection(frame, goal_xy, detection, *, device="cpu"):
             clean_tensor = torch.as_tensor(clean, device=device)[None, None]
             ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]
             response = cleaned_vesselness(clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
-        ends, *distances = (None, None, None)
-        if detection.mask.any() and detection.mask.shape == clean.shape:
-            try:
-                ends, first, second = wire.end_distances(largest_component(detection.mask))
-                distal = 0 if ends[0] == tip else 1
-                distance = (first, second)[distal]
-                near_tip = detection.mask & (distance > 0) & (distance <= geo.DIRECTION_WINDOW)
-                if (distance[near_tip] >= 8).any():
-                    rows, cols = np.nonzero(near_tip)
-                    wire_direction = geo._unit(np.asarray(tip) - np.array([cols.mean(), rows.mean()]))
-            except ValueError:
-                wire_direction = None
+        wire_direction = detection_heading(detection, clean.shape)
         route, route_direction = geo._find_route(response, ignore, tip, goal, flags)
         if wire_direction is not None and route_direction is not None:
             angle = geo._angle(wire_direction, route_direction)

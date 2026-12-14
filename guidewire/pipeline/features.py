@@ -11,6 +11,7 @@ from guidewire.geometry.model import route_features
 from guidewire.pipeline.detect import case_wire_masks, geometry_from_detection
 
 
+ROUTE_FEATURE_NAMES = ("route_found", "route_length", "angle_degrees", "angle_missing")
 BASE_GEOMETRY_NAMES = (
     "missing_tip",
     "tip_x",
@@ -23,10 +24,7 @@ BASE_GEOMETRY_NAMES = (
     "tip_goal_dy",
     "centroid_goal_dx",
     "centroid_goal_dy",
-    "route_found",
-    "route_length",
-    "angle_degrees",
-    "angle_missing",
+    *ROUTE_FEATURE_NAMES,
 )
 SERIES_GEOMETRY_NAMES = tuple(f"series_{name}" for name in (
     "route_latest", "wire_goal_latest", "route_gained", "route_last_gained",
@@ -50,6 +48,16 @@ def metadata_vector(case):
     return np.asarray(case["depth_relative_mm"] + case["history_offsets_s"], dtype=np.float64)
 
 
+def route_feature_values(route_found, route_length, angle_degrees, frame_size):
+    """Encode the four latest-frame route inputs in classifier order."""
+    return (
+        float(route_found),
+        float(route_length) / float(np.hypot(*frame_size)),
+        0.0 if angle_degrees is None else float(angle_degrees) / 180.0,
+        float(angle_degrees is None),
+    )
+
+
 def geometry_vector(geometry):
     width, height = geometry["frame_size"]
     scale = np.array([max(width - 1, 1), max(height - 1, 1)], dtype=np.float64)
@@ -61,7 +69,6 @@ def geometry_vector(geometry):
     else:
         centroid = np.asarray(geometry["centroid_xy"], dtype=np.float64)
         centroid_found = 1.0
-    angle = geometry["angle_degrees"]
     values = np.array([
         float(geometry["missing_tip"]),
         *(tip / scale),
@@ -70,10 +77,8 @@ def geometry_vector(geometry):
         float(geometry["mask_area"]),
         *((tip - goal) / scale),
         *((centroid - goal) / scale),
-        float(geometry["route_found"]),
-        float(geometry["route_length"]) / float(np.hypot(width, height)),
-        0.0 if angle is None else float(angle) / 180.0,
-        float(angle is None),
+        *route_feature_values(geometry["route_found"], geometry["route_length"],
+                              geometry["angle_degrees"], (width, height)),
     ], dtype=np.float64)
     if values.shape != (len(BASE_GEOMETRY_NAMES),) or not np.isfinite(values).all():
         raise ValueError("Geometry feature vector is incomplete")
