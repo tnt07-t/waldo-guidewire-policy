@@ -1,6 +1,6 @@
 # Dual-detector ADVANCE/RETRACT pipeline
 
-Status: the Split 0 heuristic steering benchmark is complete on Perlmutter. The matched nnU-Net steering arm is still pending. The held-out test partition remains reserved.
+Status: the Split 0 matched heuristic-versus-nnU-Net steering comparison is complete on Perlmutter. The held-out test partition remains reserved.
 
 This note records the runnable crop + geometry path with `--wire-detector heuristic|nnunet`. Heuristic preprocessing still uses the notebook 08 recurring-piece crop. The nnU-Net arm places the same 512 crop from the newest-frame mask midpoint, with the frame-center fallback when the mask is empty. The frozen ResNet-18 latest+goal head, Dataset 503 channel order, and the geometry-transformer series are unchanged. Crop localization uses the main-branch upper-quantile and midpoint shortcuts. Only aggregate results are included. Real images, marks, masks, predictions, and checkpoints stay on Perlmutter.
 
@@ -16,7 +16,7 @@ The teammate report of 65.1% to 69.0% balanced accuracy is a separate, unrecover
 
 Heuristic history masks are the strongest recurring piece on each history frame, or the strongest thin piece when no recurring piece is present. Those masks replace the soft wire-enhancement maps inside `case_geometry`.
 
-Preprocessing can select the same detectors. `python -m guidewire.temporal.evaluation --wire-localization` still crops with the heuristic detector. Adding `--wire-detector nnunet --nnunet-model` predicts the newest history mask and centers the 512 crop on that mask. The nnU-Net steering arm uses that crop. The completed 70.16% run used the heuristic crop only.
+Preprocessing can select the same detectors. `python -m guidewire.temporal.evaluation --wire-localization` still crops with the heuristic detector. Adding `--wire-detector nnunet --nnunet-model` predicts the newest history mask and centers the 512 crop on that mask. The nnU-Net steering arm uses that crop. The December 12 heuristic run used the heuristic crop only. The later matched comparison used the nnU-Net crop for the nnU-Net arm.
 
 Balanced accuracy is the mean of RETRACT recall and ADVANCE recall at threshold 0.5. Checkpoints are selected by validation balanced accuracy, with the earliest epoch on a tie. Standard deviations below are NumPy population standard deviations across the three seeds.
 
@@ -55,16 +55,47 @@ The 5,582.87 ms median and 5,602.98 ms p95 are timings for the in-memory heurist
 
 Missing-tip rate, localization error, wrong-end counts, and test-set performance remain open.
 
+## Split 0 matched steering comparison
+
+This record is separate from the December 12 heuristic-only run. The Perlmutter checkout was commit `c779d88` on `suhani/nnunet-crop`. Batch job `63131357` completed with exit code `0:0`. Its batch wall time was 1 hour 30 minutes 12 seconds. The earlier interactive attempt, job `63126543`, ended with signal 9 and produced no final scores.
+
+The completed command used Split 0, seeds 0, 1, and 2, and `--compare --geometry-transformer --benchmark`. Scores below are mean development validation balanced accuracy. The held-out test partition stayed reserved. Validation cases whose episode trained the segmenter were dropped by the pipeline filter. The retained validation count was not part of the supplied aggregates.
+
+The nnU-Net arm used the saved Dataset 503 fold checkpoints and out-of-fold masks where required. Its crop was centered on the newest-frame mask midpoint, with a frame-center fallback for an empty mask. The transformer arms used detector masks from all six history frames. The crop-based comparison therefore changes both crop placement and detector-derived geometry.
+
+| Arm | Mean validation BA |
+|---|---:|
+| Crop only | 64.92% |
+| Heuristic crop + geometry | 70.16% |
+| nnU-Net crop + geometry | 59.93% |
+
+Heuristic crop + geometry reproduced the earlier Split 0 result exactly (`0.701619778346121`). It improved on crop only by 5.24 percentage points. The nnU-Net arm scored 10.23 points below heuristic crop + geometry and 4.99 points below crop only.
+
+| Transformer | Heuristic masks | nnU-Net masks | nnU-Net minus heuristic |
+|---|---:|---:|---:|
+| `geometry` | 64.66% | 66.13% | +1.47 pp |
+| `geometry_metadata_series` | 68.61% | 66.82% | −1.79 pp |
+
+`geometry` is the plain geometry transformer. Its seed standard deviations were 3.60 points with heuristic masks and 1.07 points with nnU-Net masks. `geometry_metadata_series` is spatial geometry with a depth-and-time series branch. Its seed standard deviations were 0.37 and 1.04 points. The effect of nnU-Net varied by transformer configuration. Heuristic crop + geometry remained the strongest Split 0 arm at 70.16%, 1.55 points ahead of the best transformer in this comparison. The transformer scores are also recorded in [GEOMETRY_TRANSFORMER.md](../grp2/GEOMETRY_TRANSFORMER.md).
+
+Class recalls are not quoted here. The run `summary.md` can mix a three-seed mean balanced accuracy with recalls from one selected seed. Any reported RETRACT or ADVANCE recall should be the average of the per-seed validation recalls in `metrics.json`.
+
+The 1 hour 30 minutes 12 seconds figure is batch wall time. The command included `--benchmark`, but no new inference-latency figures were supplied with these aggregates. Trained-model decision latency and geometry-transformer latency remain unmeasured. The December 12 timings stay attached to that earlier heuristic run.
+
+Aggregate reports are `$PSCRATCH/waldo-pipeline/compare-geometry-split0-63131357/summary.md` and `metrics.json`. The batch log is `$PSCRATCH/waldo-pipeline/logs/compare-63131357.log`.
+
 ## Separate records
 
 - The earlier 69.0% teammate result stays separate. Its configuration was not recovered.
-- The nnU-Net segmentation pilot stays separate. Dataset 503 fold-0 validation scored 0.810 mean Dice and 0.972 mean clDice on six frames. That result supports the segmentation pilot only.
+- The nnU-Net segmentation pilot stays separate. Dataset 503 fold-0 validation scored 0.810 mean Dice, 0.684 mean IoU, and 0.972 mean clDice on six images. Centerline precision was 0.950 and recall was 0.995. Those six images showed good mask agreement. The matched steering comparison showed lower downstream balanced accuracy for the tested nnU-Net crop + geometry pipeline.
 
 ## Next steps
 
 1. Repeat the heuristic setup on Split 1.
-2. Run a matched heuristic-versus-nnU-Net steering comparison on the same eligible cases, with the same features and fitting protocol, using out-of-fold nnU-Net predictions where required. Report balanced accuracy and both class recalls.
-3. Benchmark the trained pipeline with the classifier head loaded once and reused.
+2. Benchmark the trained pipeline with the classifier head loaded once and reused.
+3. If class recalls are reported for the matched comparison, average the per-seed validation recalls in `metrics.json` before quoting `summary.md`.
+
+## Perlmutter commands
 
 ## Perlmutter commands
 
@@ -92,7 +123,7 @@ python -m guidewire.pipeline \
   --output-dir "$PSCRATCH/waldo-pipeline/compare-geometry-split0"
 ```
 
-The second command is the pending matched comparison. Validation cases with a segmenter-training episode are dropped. Steering-training masks use the fold that held that episode out. A single fold-0 checkpoint cannot supply out-of-fold training masks. If the marks CSV is elsewhere, pass that Perlmutter path.
+The completed matched comparison used that second command pattern, with output under `compare-geometry-split0-63131357`. Validation cases with a segmenter-training episode are dropped. Steering-training masks use the fold that held that episode out. A single fold-0 checkpoint cannot supply out-of-fold training masks. If the marks CSV is elsewhere, pass that Perlmutter path. A later rerun needs a new output directory.
 
 The same detector can place the preprocessing crop:
 
