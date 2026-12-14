@@ -1,6 +1,6 @@
 # Waldo benchmark progress
 
-Updated December 12, 2026. **Balanced accuracy (BA)** averages RETRACT and ADVANCE recall. **Overall accuracy** is the fraction of correct decisions. The supplied always-ADVANCE reference is about 62% overall accuracy and 50% BA. The figures below are development validation unless stated otherwise. The test partitions remain reserved. [Evaluation protocol](EVALUATION.md)
+Updated December 14, 2026. **Balanced accuracy (BA)** averages RETRACT and ADVANCE recall. **Overall accuracy** is the fraction of correct decisions. The supplied always-ADVANCE reference is about 62% overall accuracy and 50% BA. The figures below are development validation unless stated otherwise. The test partitions remain reserved. [Evaluation protocol](EVALUATION.md) · [Model architectures and data flow](MODEL_ARCHITECTURES.md)
 
 ## Steering experiments
 
@@ -12,6 +12,7 @@ Updated December 12, 2026. **Balanced accuracy (BA)** averages RETRACT and ADVAN
 | DINOv2 crops and filters | Marked full frame and raw 512 px crop both about 61.1% BA. Screened logo-free crop 60.1% BA, 62.5% overall, 44.1% RETRACT recall, 76.1% ADVANCE recall | Crops preserve local detail but can clip the wire. Raw crops also changed marker visibility. The screened run used 229 of 267 training cases and all 80 validation cases. [Crop runs and preprocessing variants](grp2/PROGRESS.md#current-poster-comparison--december-6) |
 | Wire crop + tip-independent features | Split 0 mean BA over three seeds rose from 65.13% to 69.01% (job `63069678`). Seed pairs: 62.34→70.72%, 67.46→66.30%, 65.60→70.01% | Added latest wire-to-goal distance, distance reduction, and two missingness flags on 267 training and 80 validation cases. Improvement varied by seed. |
 | Suhani’s heuristic ResNet crop + geometry | Split 0 **70.16% mean BA**, 82.35% RETRACT recall and 57.97% ADVANCE recall over three seeds. Mean overall accuracy was **68.33%**, calculated from the class counts and recalls. | Cropped ResNet goal/latest features plus geometry and depth/time. This is the 70% result. The detector-mask full and simpler transformers in that run scored 64.56% and 68.61% mean BA. [Split‑0 pipeline and seed metrics](grp1/DETECTOR_PIPELINE.md#split-0-heuristic-steering-benchmark--december-12) |
+| Four versus six frames, with and without ResNet | Six frames without ResNet led across splits 0 and 1 with **68.71% mean BA** versus 64.88% with ResNet. | Removing ResNet improved ADVANCE recall in both windows on both splits. Four frames without ResNet was fastest. [Matched comparison](MODEL_ARCHITECTURES.md#four-frame-and-encoder-comparison) |
 
 Andrew’s seed‑0 snapshot reported 56.8%, 66.1%, 65.2%, and 59.1% for full view, wire crop, crop + filling, and crop + wire enhancement. The progress log flags the metric headers and exact settings as pending verification. [Preprocessing log](grp2/PROGRESS.md#current-poster-comparison--december-6)
 
@@ -62,3 +63,9 @@ Perlmutter array `63096007` completed at about 9:35 p.m. ET. Each split trained 
 | 4 | 52 | 69.23% | 69.35% | 70.83% | 67.86% | 1.543 / 1.731 s | 2.373 / 2.537 s |
 
 The split-1 result above 70% did not repeat. Mean BA across splits 1–4 was **66.76%** for strongest-soft and **66.66%** for the original-feature simpler vote. Strongest-soft tied the original-feature vote on split 2, trailed by 2.56 points on split 3, and led by 1.48 points on split 4. These are descriptive split means and validation episodes can overlap. Median load and decode time was **0.85–1.31 s** on splits 2–4, measured after model fitting and validation extraction, so filesystem caches may have been warm.
+
+## Andrew’s split-0 heuristic crop + geometry rerun
+
+The December 13 Perlmutter rerun reused cached split-0 features from the heuristic crop + ResNet-18 + geometry pipeline. Seeds 0–2 scored **73.08%, 70.91%, and 73.08% BA**, for **72.36% mean BA** and **70.42% mean overall accuracy**. Mean RETRACT and ADVANCE recall were **85.29% and 59.42%**. Mean BA rose 2.20 points over the December 12 run, with gains in seeds 1 and 2 and a decline in seed 0. The cache-backed rerun leaves the effect of the branch’s vessel-enhancement changes unmeasured. [Rerun record at `07928dc`](https://github.com/tnt07-t/waldo-guidewire-policy/blob/07928dc/docs/grp1/DETECTOR_PIPELINE.md#split-0-heuristic-crop--geometry-rerun---december-13)
+
+The benchmark timed the older pipeline at **4.692 s median / 4.737 s p95** over five repeats of one decoded case with a newly initialized head. The single-pass implementation shares filtering and wire detection across stages and skips geometry calculations the crop head does not consume. One synthetic laptop CPU case fell from **6.6 s to 2.1 s**. Perlmutter latency for the single-pass path remains open. [Timing and single-pass implementation](https://github.com/tnt07-t/waldo-guidewire-policy/blob/07928dc/docs/grp1/DETECTOR_PIPELINE.md#decision-latency---december-13)

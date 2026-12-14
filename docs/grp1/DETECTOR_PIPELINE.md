@@ -6,7 +6,28 @@ This note records the runnable crop + geometry path with `--wire-detector heuris
 
 The teammate report of 65.1% to 69.0% balanced accuracy is a separate, unrecovered configuration. The scores below are not a matched comparison with that report.
 
-## Implementation checked in the local code
+## Paired architecture experiments on Tran's branch
+
+Run from the updated repository root in a configured Perlmutter compute shell with two visible GPUs. Choose one command. The first starts a fresh comparison. The second requires the completed paired run's directory in `PAIRED_RUN` and writes new reports in a separate scratch directory.
+
+```sh
+python -m guidewire.pipeline.parallel --split-position 0
+python -m guidewire.pipeline.parallel --split-position 0 --reuse-run "$PAIRED_RUN"
+```
+
+GPU 0 uses six frames and GPU 1 uses the latest four. Each trains the ResNet-18 and numeric classifiers with seeds 0–2 on the same geometry and metadata. See [model inputs](../MODEL_ARCHITECTURES.md#four-frame-and-encoder-comparison) and [progress](../grp2/PROGRESS.md#crop-history-and-encoder-comparison--december-14-2026).
+
+**Read results.** In the printed run directory, compare `frames6/summary.md` with `frames4/summary.md`. Each reports seed means for balanced accuracy and both recalls. The corresponding `metrics.json` includes per-seed overall accuracy, confusion matrices (rows true, columns predicted, RETRACT first), epochs and timing. The `validation` field on each arm is for the best seed. Use the rows in `runs` for a three-seed mean. Keep private outputs on Perlmutter.
+
+**Decision time.** Updated heuristic MLP runs automatically replay each arm's best validation seed and epoch. Each uses two warmups, then one decision per case on up to 16 evenly spaced validation cases. The synchronized timer starts with decoded images and ends with the action. Fresh detection, geometry, optional crop preparation and encoding, and classification are included. File reads, decoding, initialization and training are excluded. Each stage and the complete decision have their own median and p95 in milliseconds. Stage percentiles need not sum to the total. The numeric classifier skips crop preparation and encoding. Check for zero prediction mismatches before using timings. A 16-case p95 is descriptive. The standalone heuristic runner accepts `--no-benchmark` to skip timing.
+
+**Older paired runs.** The first launcher saved features and metrics without classifier weights or latency. Replay checks both window reports, settings, cache presence and case order. It refits classifiers from saved features and times fresh validation decisions. Check `replay_selected_seed_and_confusion_match` for each arm. Matching confusion matrices do not establish identical weights. Retain the original accuracy reports. Reuse only a matching feature recipe, since older cache files do not identify every preprocessing revision.
+
+**ADVANCE errors.** The updated summaries count missed ADVANCE cases, misses scoring in [0.40, 0.50), and cases missed by every seed. Compare recall by last depth change, tip detection, route availability and target visibility in the crop where applicable. Groups overlap and small counts are uncertain. The loss weights each class inversely to its training frequency. These checks leave the 0.5 decision threshold and model selection unchanged.
+
+Andrew's [cached split-0 result](../BENCHMARK_PROGRESS.md#andrews-split-0-heuristic-crop--geometry-rerun) had a 25.87 percentage point recall gap (85.29% RETRACT, 59.42% ADVANCE). The [split-0 screening counts](../grp2/PROGRESS.md#current-poster-comparison--december-6) sum to 97 RETRACT and 170 ADVANCE training examples before screening. In the full split, this gives each RETRACT example about 1.75 times the loss weight of an ADVANCE example. This could affect the action balance. The comparison does not isolate weighting as a cause.
+
+## Original detector comparison
 
 `python -m guidewire.pipeline` defaults to `--wire-detector heuristic`. The completed run used `--geometry-transformer` and fitted three arms:
 
@@ -18,7 +39,7 @@ Heuristic history masks are the strongest recurring piece on each history frame,
 
 Balanced accuracy is the mean of RETRACT recall and ADVANCE recall at threshold 0.5. Checkpoints are selected by validation balanced accuracy, with the earliest epoch on a tie. Standard deviations below are NumPy population standard deviations across the three seeds.
 
-The `--benchmark` timer uses one in-memory validation case, two warmup passes, and five timed repeats, with CUDA synchronization. Disk IO is excluded. On the heuristic path it times detection, history masks, geometry features, the wire crop, frozen ResNet-18 encoding of the cropped goal and latest frame, and a newly constructed crop+geometry head. That head is not the selected training checkpoint, and the geometry-transformer models are outside the timer. The milliseconds below are batch-one timing for that crop+geometry path.
+The historical December 12 benchmark used one in-memory validation case, two warmups and five timed repeats with CUDA synchronization. It included detection, history masks, geometry, cropping, frozen ResNet-18 encoding and a newly initialized classifier. It excluded disk I/O and geometry-transformer inference. Keep these measurements separate from the trained-classifier protocol above.
 
 ## Split 0 heuristic steering benchmark — December 12
 

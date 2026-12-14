@@ -2,6 +2,10 @@
 
 For teammates. Start here to understand the pipeline, responsibilities, and open decisions. The [documentation guide](README.md) identifies what people and AI assistants should read.
 
+## Current comparison — December 14, 2026
+
+The [four-model comparison on splits 0 and 1](MODEL_ARCHITECTURES.md#four-frame-and-encoder-comparison) is complete. Six-frame geometry with depth and time led on mean balanced accuracy and ADVANCE recall. Its four-frame counterpart was fastest on both splits. Removing ResNet improved ADVANCE recall in every matched comparison, while balanced accuracy fell on split 0 and rose on split 1. Compare [ADVANCE error groups](grp1/DETECTOR_PIPELINE.md#paired-architecture-experiments-on-trans-branch) across splits before changing the loss or encoder.
+
 ## Supplied project objectives and deliverables — 2026-11-03
 
 **Source:** project objective/deliverables text pasted by Tran on November 3, including the code/tools reference [Project Waldo](https://projectwaldo.ai/). The requirements below come from that supplied text; the website was not independently inspected for additional requirements. A complete grading rubric has not been supplied.
