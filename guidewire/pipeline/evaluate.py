@@ -1,6 +1,6 @@
-"""Matched crop / crop+geometry ADVANCE/RETRACT evaluation.
+"""Matched crop, crop+geometry and geometry-only ADVANCE/RETRACT evaluation.
 
-Crop-only uses the shared wire-localized crop and frozen ResNet-18
+Crop-only uses the shared wire-localized crop and frozen ResNet-18 or DINOv2
 latest+goal embeddings. Geometry arms keep that crop, the feature
 definitions, and metadata fixed; only the wire detector changes.
 Validation balanced accuracy is the selection metric. Latency is recorded
@@ -33,12 +33,14 @@ from guidewire.pipeline.detect import (
 from guidewire.pipeline.features import (
     GEOMETRY_NAMES,
     METADATA_NAMES,
+    build_crop_encoder,
     build_crop_preprocessor,
     case_geometry_features,
     encode_crop_case,
     metadata_vector,
     transformer_inputs,
 )
+from guidewire.pipeline.latency import benchmark_decisions
 from guidewire.pipeline.nnunet_infer import (
     available_folds,
     cached_or_predict,
@@ -53,32 +55,19 @@ from guidewire.temporal.evaluation import fit
 from guidewire.temporal.models import FeatureHead
 
 
-ARMS = ("crop_only", "heuristic_crop_geometry", "nnunet_crop_geometry")
-
-
-class GeometryHead(nn.Module):
-    """latest_goal_mlp fusion, optionally concatenated with geometry and metadata."""
-
-    def __init__(self, feature_dim=512, extra_dim=0, width=64, dropout=0.1):
-        super().__init__()
-        self.feature_dim = feature_dim
-        self.extra_dim = extra_dim
-        self.base = FeatureHead("latest_goal_mlp", feature_dim=feature_dim, width=width, dropout=dropout)
-        if extra_dim:
-            fused = 2 * feature_dim + extra_dim
-            self.base.classifier = nn.Sequential(
-                nn.Linear(fused, width),
-                nn.ReLU(),
-                nn.Dropout(dropout),
-                nn.Linear(width, 2),
-            )
-
-    def forward(self, history, goal, metadata, extra=None):
-        if extra is None or self.extra_dim == 0:
-            return self.base(history, goal, metadata)
-        latest = history[:, -1]
-        fused = torch.cat((latest, goal, extra), -1)
-        return self.base.classifier(fused)
+def make_head(feature_dim, extra_dim, width=64, dropout=0.1):
+    """Use the same two-layer classifier with or without image embeddings."""
+    if feature_dim:
+        # Preserve the original crop head's seeded initialization order.
+        base = FeatureHead("latest_goal_mlp", feature_dim=feature_dim, width=width, dropout=dropout)
+        if not extra_dim:
+            return base.classifier
+    return nn.Sequential(
+        nn.Linear(2 * feature_dim + extra_dim, width),
+        nn.ReLU(),
+        nn.Dropout(dropout),
+        nn.Linear(width, 2),
+    )
 
 
 def _scratch_root():
@@ -95,13 +84,10 @@ def _require_scratch(path, root, label):
     return resolved
 
 
-def _load_partition(data_dir, split_position, partition, limit=None):
-    dataset = GuidewireDataset(data_dir, split_position=split_position, partition=partition)
-    indices = list(range(len(dataset)))
-    if limit is not None:
-        indices = indices[:limit]
-    cases = [dataset[i] for i in indices]
-    return dataset, cases
+def _load_partition(dataset, args):
+    indices = range(len(dataset))[:args.limit]
+    return [dataset.read_window(i, args.history_frames, marked_goal=args.crop_encoder != "none")
+            for i in indices]
 
 
 def _marks_by_case(marks_csv, dataset):
@@ -112,8 +98,8 @@ def _marks_by_case(marks_csv, dataset):
     for position, row in marks.items():
         if position < 0 or position >= len(dataset) or not row["points"]:
             continue
-        case = dataset[position]
-        mapped[str(case["case_id"])] = row["points"]
+        record = dataset.records[dataset.indices[position]]
+        mapped[str(record["case_id"])] = row["points"]
     return mapped
 
 
@@ -122,7 +108,7 @@ def _cache_path(cache_dir, name):
     return cache_dir / name
 
 
-def extract_crop_features(cases, prepare, encoder, device, cache_file):
+def extract_crop_features(cases, prepare, encoder, device, cache_file, *, crop_history=6):
     expected = np.asarray([str(case["case_id"]) for case in cases])
     if cache_file.is_file():
         payload = np.load(cache_file, allow_pickle=False)
@@ -131,9 +117,14 @@ def extract_crop_features(cases, prepare, encoder, device, cache_file):
             raise ValueError(f"Cache {cache_file} does not match the current case list")
         return cached
     goals, latests, labels, episodes, case_ids, metadata = [], [], [], [], [], []
+    fallbacks, goals_inside = [], []
     start = time.perf_counter()
     for case in cases:
-        goal, latest = encode_crop_case(case, prepare, encoder, device)
+        goal, latest, fallback, inside = encode_crop_case(
+            case, prepare, encoder, device, crop_history=crop_history, diagnostics=True
+        )
+        fallbacks.append(fallback)
+        goals_inside.append(inside)
         goals.append(goal)
         latests.append(latest)
         labels.append(case["label"])
@@ -143,6 +134,8 @@ def extract_crop_features(cases, prepare, encoder, device, cache_file):
     payload = {
         "goal": np.asarray(goals, dtype=np.float32),
         "latest": np.asarray(latests, dtype=np.float32),
+        "crop_fallback": np.asarray(fallbacks, dtype=bool),
+        "goal_inside": np.asarray(goals_inside, dtype=bool),
         "y": np.asarray(labels, dtype=np.int64),
         "episode": np.asarray(episodes),
         "case_id": np.asarray(case_ids),
@@ -264,23 +257,13 @@ def extract_nnunet_geometry(cases, model_folder, splits, case_episodes, cache_di
 
 
 def _tensors(crop, geometry, device, use_geometry):
-    history = np.repeat(crop["latest"][:, None, :], 6, axis=1)
-    extra = None
+    inputs = [crop["latest"], crop["goal"]] if "goal" in crop else []
     if use_geometry:
-        extra = np.concatenate([geometry["geometry"], crop["metadata"]], axis=1)
-    data = (
-        torch.tensor(history, dtype=torch.float32, device=device),
-        torch.tensor(crop["goal"], dtype=torch.float32, device=device),
-        torch.tensor(
-            np.stack((crop["metadata"][:, :6], crop["metadata"][:, 6:]), -1),
-            dtype=torch.float32,
-            device=device,
-        ),
+        inputs.extend([geometry["geometry"], crop["metadata"]])
+    return (
+        torch.tensor(np.concatenate(inputs, axis=1), dtype=torch.float32, device=device),
         torch.tensor(crop["y"], dtype=torch.long, device=device),
     )
-    if extra is not None:
-        data = data[:3] + (torch.tensor(extra, dtype=torch.float32, device=device), data[3])
-    return data
 
 
 def _probabilities(head, data):
@@ -289,10 +272,10 @@ def _probabilities(head, data):
         return head(*data[:-1]).softmax(-1)[:, 1].cpu().numpy()
 
 
-def fit_arm(train, validation, *, extra_dim, seed, epochs, patience, device):
+def fit_arm(train, validation, *, feature_dim, seed, epochs, patience, device):
     torch.manual_seed(seed)
     np.random.seed(seed)
-    head = GeometryHead(extra_dim=extra_dim).to(device)
+    head = make_head(feature_dim, train[0].shape[1] - 2 * feature_dim).to(device)
     # temporal.fit indexes labels as data[-1] and inputs as data[:-1].
     result = fit(head, train, validation, epochs=epochs, patience=patience, seed=seed)
     probability = _probabilities(head, validation)
@@ -306,6 +289,7 @@ def fit_arm(train, validation, *, extra_dim, seed, epochs, patience, device):
         "train": metrics(y_train, train_probability),
         "validation": metrics(y_val, probability),
         "validation_probability": probability,
+        "head": head,
     }
 
 
@@ -347,26 +331,67 @@ def _filter_validation(crop, geometry, keep):
     return crop_f, geo_f
 
 
+def advance_diagnostics(train_crop, val_crop, val_geo, runs):
+    """Descriptive validation checks only. Keep all cutoffs and predictions fixed."""
+    scores = np.stack([run["validation_probability"] for run in runs])
+    advance = val_crop["y"] == 1
+    misses = scores < 0.5
+    counts = np.bincount(train_crop["y"], minlength=2)
+    n = val_crop["metadata"].shape[1] // 2
+    depth_change = val_crop["metadata"][:, n - 1] - val_crop["metadata"][:, n - 2]
+    groups = {
+        "Last depth increased": depth_change > 0,
+        "Last depth unchanged": depth_change == 0,
+        "Last depth decreased": depth_change < 0,
+    }
+    if val_geo is not None:
+        for field in ("missing_tip", "route_found"):
+            flag = val_geo["geometry"][:, GEOMETRY_NAMES.index(field)].astype(bool)
+            groups[field + " yes"] = flag
+            groups[field + " no"] = ~flag
+    if "goal_inside" in val_crop:
+        groups["Target inside crop"] = val_crop["goal_inside"]
+        groups["Target outside crop"] = ~val_crop["goal_inside"]
+    breakdown = {}
+    for name, group in groups.items():
+        selected = advance & group
+        if selected.any():
+            breakdown[name] = {"cases": int(selected.sum()),
+                               "mean_recall": float((~misses[:, selected]).mean())}
+    return {
+        "retract_to_advance_loss_weight": float(counts[1] / counts[0]),
+        "advance_cases": int(advance.sum()),
+        "mean_missed": float(misses[:, advance].sum(1).mean()),
+        "mean_missed_score_040_to_050": float(((scores[:, advance] >= 0.4)
+                                               & misses[:, advance]).sum(1).mean()),
+        "missed_by_all_seeds": int(misses[:, advance].all(0).sum()),
+        "groups": breakdown,
+    }
+
+
 def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epochs, patience, device):
     use_geometry = name != "crop_only"
-    extra_dim = 0 if not use_geometry else train_geo["geometry"].shape[1] + train_crop["metadata"].shape[1]
+    feature_dim = train_crop["goal"].shape[1] if "goal" in train_crop else 0
     train = _tensors(train_crop, train_geo, device, use_geometry)
     validation = _tensors(val_crop, val_geo, device, use_geometry)
     runs = []
     for seed in seeds:
-        runs.append(fit_arm(train, validation, extra_dim=extra_dim, seed=seed,
+        runs.append(fit_arm(train, validation, feature_dim=feature_dim, seed=seed,
                             epochs=epochs, patience=patience, device=device))
     scores = [run["validation"]["balanced_accuracy"] for run in runs]
     best = max(runs, key=lambda run: run["validation"]["balanced_accuracy"])
     return {
         "arm": name,
+        "linear_inputs": train[0].shape[1],
+        "advance_diagnostics": advance_diagnostics(train_crop, val_crop, val_geo, runs),
         "seeds": list(seeds),
         "validation_balanced_accuracy_mean": float(np.mean(scores)),
         "validation_balanced_accuracy_std": float(np.std(scores)),
         "runs": [
-            {key: value for key, value in run.items() if key != "validation_probability"}
+            {key: value for key, value in run.items() if key not in ("validation_probability", "head")}
             for run in runs
         ],
+        "_fitted": (best["head"], best["validation_probability"]),
         "selected_seed": best["seed"],
         "validation": best["validation"],
         "episode_interval": episode_interval(
@@ -375,7 +400,7 @@ def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epoch
     }
 
 
-def time_inference(case, prepare, encoder, detection_fn, head, device, repeats=5):
+def time_inference(case, prepare, encoder, detection_fn, head, device, repeats=5, *, crop_history=6):
     """Batch-one latency; disk IO excluded after the case is in memory."""
     def sync():
         if device == "cuda":
@@ -388,19 +413,13 @@ def time_inference(case, prepare, encoder, detection_fn, head, device, repeats=5
         geometry, vector = case_geometry_features(
             case, detection, history_masks=history_masks, static_mask=prepare.static_mask, device=device
         )
-        goal, latest = encode_crop_case(case, prepare, encoder, device)
-        history = torch.tensor(latest, dtype=torch.float32, device=device).view(1, 1, -1).expand(1, 6, -1)
-        goal_t = torch.tensor(goal, dtype=torch.float32, device=device).view(1, -1)
-        meta = torch.tensor(metadata_vector(case), dtype=torch.float32, device=device)
-        metadata = torch.stack((meta[:6], meta[6:]), -1).view(1, 6, 2)
-        extra = None
-        if head.extra_dim:
-            extra = torch.tensor(
-                np.concatenate([vector, metadata_vector(case)]),
-                dtype=torch.float32, device=device,
-            ).view(1, -1)
+        inputs = [vector, metadata_vector(case)]
+        if encoder is not None:
+            goal, latest = encode_crop_case(case, prepare, encoder, device, crop_history=crop_history)
+            inputs = [latest, goal, *inputs]
         with torch.inference_mode():
-            logits = head(history, goal_t, metadata, extra)
+            features = torch.tensor(np.concatenate(inputs), dtype=torch.float32, device=device)
+            logits = head(features[None])
             action = int(logits.argmax(-1).item())
         sync()
         return (time.perf_counter() - start) * 1000.0, action, geometry
@@ -490,6 +509,15 @@ def parse_args(argv=None):
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
     parser.add_argument("--split-position", type=int, default=0)
     parser.add_argument("--wire-detector", choices=("heuristic", "nnunet"), default="heuristic")
+    parser.add_argument("--history-frames", type=int, choices=(3, 4, 6), default=6,
+                        help="Newest frames for localization, geometry, depth and time")
+    parser.add_argument("--crop-history", type=int, choices=(3, 4, 6),
+                        help="Optionally shorten localization alone within the history window")
+    parser.add_argument("--crop-encoder", choices=("resnet18", "dinov2", "none"), default="resnet18",
+                        help="Use none to skip crops and train on geometry, depth and time alone")
+    parser.add_argument("--also-no-encoder", action="store_true",
+                        help="Fit a second head on the same geometry and metadata without image features")
+
     parser.add_argument("--compare", action="store_true",
                         help="Fit crop-only, heuristic crop+geometry, and nnU-Net crop+geometry")
     parser.add_argument("--nnunet-model", type=Path, default=None,
@@ -504,13 +532,27 @@ def parse_args(argv=None):
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--limit", type=int, default=None, help="Debug only; not a reported comparison")
-    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=None,
+                        help="Time decoded-frame decisions (default on for heuristic MLP runs)")
     parser.add_argument("--geometry-transformer", action="store_true",
                         help="Also train the geometry-transformer arms on detector wire masks")
-    return parser.parse_args(argv)
+    args = parser.parse_args(argv)
+    if args.crop_encoder == "none" and args.crop_history is not None:
+        parser.error("--crop-history has no effect without a crop encoder")
+    args.crop_history = args.crop_history or args.history_frames
+    if args.crop_history > args.history_frames:
+        parser.error("--crop-history cannot exceed --history-frames")
+    if args.also_no_encoder and args.crop_encoder == "none":
+        parser.error("--also-no-encoder requires an image encoder for comparison")
+    if (args.history_frames != 6 or args.crop_encoder == "none" or args.also_no_encoder) and (
+            args.compare or args.geometry_transformer or args.wire_detector != "heuristic"):
+        parser.error("Short histories and encoder removal apply to the heuristic MLP only")
+    if args.benchmark is None:
+        args.benchmark = args.wire_detector == "heuristic" and not args.compare
+    return args
 
 
-def main(argv=None):
+def main(argv=None, *, replay=None):
     args = parse_args(argv)
     root = _scratch_root()
     if not args.data_dir:
@@ -531,8 +573,12 @@ def main(argv=None):
         for name in ("train", "validation", "test")
     }
     check_partitions(datasets)
-    _train_ds, train_cases = _load_partition(data_dir, args.split_position, "train", args.limit)
-    _val_ds, val_cases = _load_partition(data_dir, args.split_position, "validation", args.limit)
+    if replay:
+        # The paired launcher checked all caches. Only validation needs fresh pixels.
+        train_cases = [datasets["train"].records[i] for i in datasets["train"].indices]
+    else:
+        train_cases = _load_partition(datasets["train"], args)
+    val_cases = _load_partition(datasets["validation"], args)
 
     need_nnunet = args.compare or args.wire_detector == "nnunet"
     model_folder = None
@@ -561,17 +607,26 @@ def main(argv=None):
             raise SystemExit("Both action classes are required after leakage filtering")
 
     prepare = build_crop_preprocessor(datasets["train"], device=args.device)
-    from guidewire.encoders.cnn import FrameEncoder
-
-    encoder = FrameEncoder().to(args.device).eval()
+    encoder = None if args.crop_encoder == "none" else build_crop_encoder(args.crop_encoder, args.device)
+    if args.history_frames != 6:
+        cache_dir = cache_dir / f"history{args.history_frames}"
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    train_crop = extract_crop_features(
-        train_cases, prepare, encoder, args.device, _cache_path(cache_dir, "crop_train.npz")
-    )
-    val_crop = extract_crop_features(
-        val_cases, prepare, encoder, args.device, _cache_path(cache_dir, "crop_validation.npz")
-    )
+    def crop_features(cases, partition):
+        if encoder is None:
+            return {
+                "metadata": np.asarray([metadata_vector(case) for case in cases], dtype=np.float32),
+                "y": np.asarray([case["label"] for case in cases], dtype=np.int64),
+                "episode": np.asarray([str(case["episode"]) for case in cases]),
+            }
+        filename = f"crop_{args.crop_encoder}_last{args.crop_history}_{partition}.npz"
+        return extract_crop_features(
+            cases, prepare, encoder, args.device, _cache_path(cache_dir, filename),
+            crop_history=args.crop_history,
+        )
+
+    train_crop = crop_features(train_cases, "train")
+    val_crop = crop_features(val_cases, "validation")
 
     train_heur = extract_heuristic_geometry(
         train_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_train_v2.npz")
@@ -611,18 +666,47 @@ def main(argv=None):
     else:
         geometry_train = train_heur if args.wire_detector == "heuristic" else train_nn
         geometry_val = val_heur if args.wire_detector == "heuristic" else val_nn
-        arm_name = f"{args.wire_detector}_crop_geometry"
+        arm_name = (f"{args.wire_detector}_crop_geometry" if encoder is not None
+                    else "heuristic_geometry_metadata")
         arms[arm_name] = evaluate_arm(
             arm_name, train_crop, val_crop, geometry_train, geometry_val,
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
         )
+        if args.also_no_encoder:
+            def numeric_only(crop):
+                return {key: crop[key] for key in ("metadata", "y", "episode")}
 
+            arms["heuristic_geometry_metadata"] = evaluate_arm(
+                "heuristic_geometry_metadata", numeric_only(train_crop), numeric_only(val_crop),
+                geometry_train, geometry_val, seeds=args.seeds, epochs=args.epochs,
+                patience=args.patience, device=args.device,
+            )
+
+    fitted = {name: arm.pop("_fitted") for name, arm in arms.items()}
+    replay_check = None
+    if replay:
+        original = json.loads((replay / f"frames{args.history_frames}" / "metrics.json").read_text())
+        replay_check = {
+            name: (arm["selected_seed"] == original["arms"][name]["selected_seed"]
+                   and arm["validation"]["confusion_matrix"] ==
+                   original["arms"][name]["validation"]["confusion_matrix"])
+            for name, arm in arms.items()
+        }
     timing = None
     if args.benchmark and val_cases:
-        head = GeometryHead(extra_dim=len(GEOMETRY_NAMES) + len(METADATA_NAMES)).to(args.device).eval()
-        if args.wire_detector == "nnunet" or args.compare:
-            folds = available_folds(model_folder)
-            fold = folds[0]
+        timing = {}
+        for name, (head, expected) in fitted.items():
+            if not name.startswith("heuristic_"):
+                continue
+            print(f"Timing {name}, {args.history_frames} frames", flush=True)
+            result = benchmark_decisions(
+                val_cases, prepare, encoder if name == "heuristic_crop_geometry" else None,
+                head, expected, args.device, crop_history=args.crop_history,
+            )
+            timing[name] = dict(result, selected_seed=arms[name]["selected_seed"])
+        if need_nnunet:
+            fold = available_folds(model_folder)[0]
+
             def detect_nn(case):
                 masks = cached_or_predict(
                     [case], model_folder, fold, cache_dir / "benchmark", prepare.static_mask,
@@ -630,20 +714,9 @@ def main(argv=None):
                 )
                 history_masks = masks[case_stem(case["case_id"])]
                 return nnunet_detection(history_masks[-1]), history_masks
-            timing = {"nnunet": time_inference(val_cases[0], prepare, encoder, detect_nn, head, args.device)}
-        if args.wire_detector == "heuristic" or args.compare:
-            def detect_h(case):
-                detection = heuristic_detection(
-                    case["history"], case["depth_relative_mm"],
-                    static_mask=prepare.static_mask, device=args.device,
-                )
-                history_masks = heuristic_history_masks(
-                    case["history"], static_mask=prepare.static_mask, device=args.device
-                )
-                return detection, history_masks
-            timing = timing or {}
-            timing["heuristic"] = time_inference(
-                val_cases[0], prepare, encoder, detect_h, head, args.device
+            timing["nnunet"] = time_inference(
+                val_cases[0], prepare, encoder, detect_nn, fitted["nnunet_crop_geometry"][0],
+                args.device, crop_history=args.crop_history,
             )
 
     transformer = None
@@ -690,16 +763,25 @@ def main(argv=None):
     report = {
         "purpose": "development validation; no test predictions; no measured gain until a Perlmutter run",
         "split_position": args.split_position,
+        "replay_selected_seed_and_confusion_match": replay_check,
         "wire_detector_default": "heuristic",
         "requested_wire_detector": args.wire_detector,
         "compare": bool(args.compare),
         "tip_rule": TIP_RULE,
-        "crop": "localize_wire_crop midpoint, 512, frame-center fallback, then 518 RGB",
-        "classifier": "latest_goal_mlp-style head; geometry arms add geometry + metadata",
+        "crop": "wire midpoint, 512, frame-center fallback, then 518 RGB" if encoder else None,
+        "crop_encoder": args.crop_encoder,
+        "also_no_encoder": args.also_no_encoder,
+        "crop_history": args.crop_history if encoder else None,
+        "geometry_history": args.history_frames,
+        "validation_crop_fallback_rate": float(val_crop["crop_fallback"].mean()) if encoder else None,
+        "validation_goal_in_crop_rate": float(val_crop["goal_inside"].mean()) if encoder else None,
+        "classifier": ("geometry + metadata MLP" if encoder is None
+                       else "latest + goal MLP with optional geometry and metadata"),
         "seeds": args.seeds,
         "selection": "validation balanced accuracy; earliest epoch on ties via temporal fit",
         "geometry_features": list(GEOMETRY_NAMES),
-        "metadata_features": list(METADATA_NAMES),
+        "metadata_features": [name for i, name in enumerate(METADATA_NAMES)
+                              if i % 6 >= 6 - args.history_frames],
         "train_cases": len(train_cases),
         "validation_cases": len(val_cases),
         "segmenter_episodes_excluded_from_validation": sorted(segmenter_eps),
@@ -712,7 +794,7 @@ def main(argv=None):
                 val_heur.get("_detections") or [
                     heuristic_detection(case["history"], case["depth_relative_mm"],
                                         static_mask=prepare.static_mask, device=args.device)
-                    for case in val_cases
+                    for case in val_cases if marks_val or marks_train
                 ],
                 val_cases, marks_val or marks_train,
             )
@@ -756,9 +838,43 @@ def main(argv=None):
                 name,
                 arm["validation_balanced_accuracy_mean"],
                 arm["validation_balanced_accuracy_std"],
-                arm["validation"]["retract_recall"],
-                arm["validation"]["advance_recall"],
+                np.mean([run["validation"]["retract_recall"] for run in arm["runs"]]),
+                np.mean([run["validation"]["advance_recall"] for run in arm["runs"]]),
             )
         )
+    if replay_check is not None:
+        lines.extend(["", "Classifiers were refitted from saved features."])
+        for name, match in replay_check.items():
+            lines.append(f"- {name} selected seed and confusion matrix match original run **{match}**")
+    for name, arm in arms.items():
+        diag = arm["advance_diagnostics"]
+        lines.extend([
+            "", f"## ADVANCE errors for {name}", "",
+            f"Mean misses per seed **{diag['mean_missed']:.1f} of {diag['advance_cases']}**. "
+            f"Of those, {diag['mean_missed_score_040_to_050']:.1f} scored from 0.40 up to but below 0.50. "
+            f"All seeds missed {diag['missed_by_all_seeds']} of the same cases. "
+            f"RETRACT loss weight relative to ADVANCE was {diag['retract_to_advance_loss_weight']:.2f}×.",
+            "", "| Validation group | ADVANCE cases | Mean ADVANCE recall |", "|---|---:|---:|",
+        ])
+        for group, row in diag["groups"].items():
+            lines.append(f"| {group} | {row['cases']} | {row['mean_recall']:.1%} |")
+    if timing:
+        for name, result in timing.items():
+            if "stages" not in result:
+                continue
+            lines.extend([
+                "", f"## Decision latency for {name}", "",
+                f"History of {args.history_frames} frames, selected seed {result['selected_seed']}, "
+                f"{result['cases']} validation cases, {result['warmup_cases']} warmups. "
+                f"{result['scope']}. Device {result['device']}.",
+                "", "| Stage | Median (ms) | p95 (ms) |", "|---|---:|---:|",
+            ])
+            for stage, row in {**result["stages"], "Total": result}.items():
+                lines.append(f"| {stage} | {row['milliseconds_median']:.2f} | {row['milliseconds_p95']:.2f} |")
+            lines.extend(["", f"Decisions differing from cached validation predictions "
+                          f"**{result['cached_prediction_mismatches']}**"])
+            print(f"{args.history_frames} frames {name} | median {result['milliseconds_median']:.1f} ms "
+                  f"| p95 {result['milliseconds_p95']:.1f} ms "
+                  f"| mismatches {result['cached_prediction_mismatches']}", flush=True)
     (output_dir / "summary.md").write_text("\n".join(lines) + "\n")
     print(json.dumps({name: arm["validation_balanced_accuracy_mean"] for name, arm in arms.items()}))

@@ -91,6 +91,12 @@ class GuidewireDataset:
         return goal, latest, tuple(record["goal_xy"])
 
     def __getitem__(self, index):
+        return self.read_window(index, 6)
+
+    def read_window(self, index, frames, *, marked_goal=True):
+        """Decode only the newest aligned history and the required goal views."""
+        if not 1 <= frames <= 6:
+            raise ValueError("Expected one to six history frames")
         row_index, record = self._image_record(index)
         depth = record["depth_relative_mm"]
         time = record["history_offsets_s"]
@@ -100,15 +106,15 @@ class GuidewireDataset:
         if len(clean_paths) != 7:
             raise ValueError("Expected goal plus six history clean paths")
         # paths[0] is the marked goal; paths[1:] are oldest-to-newest history.
-        images = [self._read_image(path, row_index) for path in record["paths"]]
+        paths = record["paths"]
         return {
-            "goal": images[0],
+            "goal": self._read_image(paths[0], row_index) if marked_goal else None,
             # clean_paths[0] is the same goal frame without the target marking.
             "goal_raw": self._read_image(clean_paths[0], row_index),
             "goal_xy": list(record["goal_xy"]),
-            "history": images[1:],
-            "depth_relative_mm": list(depth),
-            "history_offsets_s": list(time),
+            "history": [self._read_image(path, row_index) for path in paths[-frames:]],
+            "depth_relative_mm": list(depth[-frames:]),
+            "history_offsets_s": list(time[-frames:]),
             "label": record["label"],
             "case_id": record["case_id"],
             "episode": record["episode"],

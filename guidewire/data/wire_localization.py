@@ -643,10 +643,10 @@ def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
 
 
 def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
-                       crop_size=CROP_SIZE, margin=EDGE_MARGIN, device="cpu"):
+                       crop_size=CROP_SIZE, margin=EDGE_MARGIN, device="cpu", return_fallback=False):
     """Locate the strongest recurring wire piece across history and return a clamped crop box.
 
-    The dense pixel math of all frames runs as one batch on ``device``.
+    Optionally report whether the frame center was used because no piece recurred.
     """
     grays, ignores = [], []
     for image in history:
@@ -667,4 +667,5 @@ def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
         x, y = piece_midpoint(piece[piece_box])
         center = (x + piece_box[1].start + box[1].start,
                   y + piece_box[0].start + box[0].start)
-    return clamped_crop_box(center, width, height, size=crop_size)
+    crop = clamped_crop_box(center, width, height, size=crop_size)
+    return (crop, box is None) if return_fallback else crop

@@ -3,8 +3,11 @@
 import numpy as np
 
 from guidewire.data.preprocessing import DINOv2Preprocessor
-from guidewire.geometry.descriptors import SERIES, case_geometry
-from guidewire.geometry.model import series_features
+from guidewire.data.wire_localization import localize_wire_crop
+from guidewire.encoders.vit import DINOv2Encoder
+from guidewire.geometry.descriptors import GOAL_FACTOR, case_geometry, frame_maps, frame_series
+from guidewire.geometry.fields import along_vessel
+from guidewire.geometry.model import route_features
 from guidewire.pipeline.detect import case_wire_masks, geometry_from_detection
 
 
@@ -77,33 +80,32 @@ def geometry_vector(geometry):
     return values
 
 
-def transformer_series(case, history_masks, *, static_mask=None, device="cpu"):
-    """Geometry-transformer series from the selected detector's history masks."""
+def window_series(case, history_masks, *, static_mask=None, device="cpu"):
+    """Compute the route summaries without constructing unused transformer patches."""
     import torch
 
     goal = case["goal_raw"]
-    masks = case_wire_masks(history_masks, (goal.height, goal.width))
-    geometry = case_geometry(
-        [goal, *case["history"]],
-        case["goal_xy"],
-        case["depth_relative_mm"],
-        case["history_offsets_s"],
-        static_mask=static_mask,
-        device=device,
-        wire_masks=masks,
-    )
-    series = torch.from_numpy(geometry["series"]).unsqueeze(0)
-    derived = series_features(series, "full")[0, 12:].numpy()
+    masks = case_wire_masks(history_masks, (goal.height, goal.width), frames=len(case["history"]))
+    goal_xy = np.asarray(case["goal_xy"], dtype=np.float64)
+    with torch.inference_mode():
+        wire, vessel, _, recurring = frame_maps(
+            [goal, *case["history"]], static_mask, device, wire_masks=masks
+        )
+        roadmap = vessel.amax(0)
+        field = along_vessel(roadmap, goal_xy[None], GOAL_FACTOR)[0]
+        series = frame_series(wire, roadmap, recurring, field, goal_xy,
+                              case["depth_relative_mm"], case["history_offsets_s"])
+        derived = route_features(torch.from_numpy(series).unsqueeze(0))[0].numpy()
     if derived.shape != (11,) or not np.isfinite(derived).all():
         raise ValueError("Geometry-transformer series features are incomplete")
-    return geometry, derived.astype(np.float64)
+    return derived.astype(np.float64)
 
 
 def case_geometry_features(case, detection, *, history_masks, static_mask=None, device="cpu"):
     geometry = geometry_from_detection(
         case["history"][-1], case["goal_xy"], detection, device=device
     )
-    _transformer, series = transformer_series(
+    series = window_series(
         case, history_masks, static_mask=static_mask, device=device
     )
     vector = np.concatenate([geometry_vector(geometry), series])
@@ -112,15 +114,52 @@ def case_geometry_features(case, detection, *, history_masks, static_mask=None, 
     return geometry, vector
 
 
-def encode_crop_case(case, prepare, encoder, device):
-    """Frozen latest-frame and goal embeddings after the shared wire crop."""
+def build_crop_encoder(name, device):
+    if name == "dinov2":
+        return DINOv2Encoder(device=device)
+    if name == "resnet18":
+        from guidewire.encoders.cnn import FrameEncoder
+
+        return FrameEncoder().to(device).eval()
+    raise ValueError(f"Unknown crop encoder: {name}")
+
+
+def prepare_crops(case, prepare, crop_history):
+    """Locate the wire and prepare the marked goal and latest image together."""
+    if crop_history not in (3, 4, 6) or crop_history > len(case["history"]):
+        raise ValueError("Crop localization requires 3, 4 or 6 available frames")
+    box, fallback = localize_wire_crop(
+        case["history"][-crop_history:], case["depth_relative_mm"][-crop_history:],
+        static_mask=prepare.static_mask, crop_size=prepare.crop_size,
+        device=prepare.filter_device, return_fallback=True,
+    )
+    images = prepare.filter_images([case["goal"], case["history"][-1]])
+    goal, latest = [prepare.prepare_image(image.crop(box))["tensor"] for image in images]
+    return goal, latest, box, fallback
+
+
+def encode_crops(goal, latest, encoder, device):
     import torch
 
-    prepared = prepare.prepare_case(case)
     with torch.inference_mode():
-        goal = encoder(prepared["goal"].unsqueeze(0).to(device))[0]
-        latest = encoder(prepared["history"][-1].unsqueeze(0).to(device))[0]
+        if isinstance(encoder, DINOv2Encoder):
+            features = encoder.encode_latest(goal, latest)
+            goal, latest = features["goal_features"], features["history_features"][0]
+        else:
+            goal = encoder(goal.unsqueeze(0).to(device))[0]
+            latest = encoder(latest.unsqueeze(0).to(device))[0]
     return goal.cpu().numpy(), latest.cpu().numpy()
+
+
+def encode_crop_case(case, prepare, encoder, device, *, crop_history=6, diagnostics=False):
+    goal, latest, box, fallback = prepare_crops(case, prepare, crop_history)
+    pair = encode_crops(goal, latest, encoder, device)
+    if diagnostics:
+        x, y = case["goal_xy"]
+        inside = box[0] <= x < box[2] and box[1] <= y < box[3]
+        return (*pair, fallback, inside)
+    return pair
+
 
 def transformer_inputs(case, history_masks, static_mask, device, *, preserve_wire_response=False):
     """Pack the selected detector's geometry tensors before visual encoding."""

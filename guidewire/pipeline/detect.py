@@ -165,10 +165,10 @@ def heuristic_history_masks(history, *, static_mask=None, device="cpu"):
     return masks
 
 
-def case_wire_masks(history_masks, goal_shape):
-    """Seven geometry-transformer masks: empty goal frame, then the six history masks."""
-    if len(history_masks) != 6:
-        raise ValueError("Expected six history wire masks")
+def case_wire_masks(history_masks, goal_shape, *, frames=6):
+    """Empty goal mask followed by one mask per selected history frame."""
+    if len(history_masks) != frames:
+        raise ValueError(f"Expected {frames} history wire masks")
     goal = np.zeros(goal_shape, dtype=bool)
     return [goal, *[np.asarray(mask, dtype=bool) for mask in history_masks]]
 
