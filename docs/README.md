@@ -2,6 +2,8 @@
 
 [Benchmark progress](BENCHMARK_PROGRESS.md) covers completed team runs, current comparisons, and what each timing includes.
 [Model architectures and data flow](MODEL_ARCHITECTURES.md) shows what each evaluated model sees, how it processes a case, and the corresponding validation results and timings.
+[Model components](MODEL_COMPONENTS.md) explains wire-tip estimates, vessel paths, missing routes and the saved ADVANCE diagnostics.
+[Vessel routing plan](VESSEL_ROUTING_PLAN.md) compares vessel visibility, short gap repair and branch or entry evidence in a proposed training-only gallery.
 
 ## For people
 

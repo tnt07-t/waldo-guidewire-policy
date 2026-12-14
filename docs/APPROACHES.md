@@ -4,7 +4,11 @@ For teammates. Start here to understand the pipeline, responsibilities, and open
 
 ## Current comparison — December 14, 2026
 
-The [four-model comparison on splits 0 and 1](MODEL_ARCHITECTURES.md#four-frame-and-encoder-comparison) is complete. Six-frame geometry with depth and time led on mean balanced accuracy and ADVANCE recall. Its four-frame counterpart was fastest on both splits. Removing ResNet improved ADVANCE recall in every matched comparison, while balanced accuracy fell on split 0 and rose on split 1. Compare [ADVANCE error groups](grp1/DETECTOR_PIPELINE.md#paired-architecture-experiments-on-trans-branch) across splits before changing the loss or encoder.
+The [four-model comparison on splits 0 and 1](MODEL_ARCHITECTURES.md#four-frame-and-encoder-comparison) is complete. Six-frame geometry with depth and time led on mean balanced accuracy and ADVANCE recall. Its four-frame counterpart was fastest on both splits. Removing ResNet improved ADVANCE recall in every matched comparison, while balanced accuracy fell on split 0 and rose on split 1. A remains the default. C remains a candidate. The [component review](MODEL_COMPONENTS.md) found that the latest detected tip often lacked a connected route even when temporal route gain was positive.
+
+**[Vessel routing plan](VESSEL_ROUTING_PLAN.md).** Tran approved one cached four-column gallery (C / P1 / P2 / P3) with matched full frames and tip zooms for the first 12 split 0 training cases. Process cases in parallel, computing the classifier tip and heading from `71af31e` and both maps once per case. C traces strictly on f6 Frangi and P1 traces strictly on the layered map from `3fcf156`. P2 allows one bounded gap repair only when disconnected. P3 preserves P2’s result. If the tip appears supported by a vessel, suppress entry suggestions and check whether the route to the goal runs back toward a junction. Show a possible nearby entry separately from confirmed paths only when the tip appears unsupported. Mark ambiguous cases uncertain. An optional P1 visual control retains thin lines.
+
+Keep model inputs and the temporal field fixed. The gallery is implemented and checked with synthetic cases. Real training-case review is pending. Check failure counts and existing training hand marks where available. Training already weights classes inversely to their training counts. Keep the 0.5 cutoff. No rerun, loss change or new DINOv2 experiment.
 
 ## Supplied project objectives and deliverables — 2026-11-03
 

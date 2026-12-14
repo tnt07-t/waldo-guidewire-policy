@@ -1,5 +1,7 @@
 # Waldo model architectures and results
 
+See [model components](MODEL_COMPONENTS.md) for tip detection, vessel routes, missing measurements and ADVANCE error checks.
+
 ## What vessel geometry means
 
 A **vessel map** is a 2D image of where the X-ray filter sees tube-like structures. A bright value means the filter sees stronger evidence for a vessel. **Wire detection** separately estimates where the guidewire and its tip are. The goal is a marked point in the reference image.
