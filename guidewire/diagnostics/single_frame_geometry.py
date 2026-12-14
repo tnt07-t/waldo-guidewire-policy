@@ -206,7 +206,12 @@ def _route_direction(route):
     return _unit(route[stop] - route[0])
 
 
-def _find_route(response, ignore, tip, goal, flags, *, bend=0):
+def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None):
+    """(route, entrance direction) from ``tip`` to ``goal`` along the vessel response; notes go to ``flags``.
+
+    With an executor ``pool`` the route at the stronger threshold, which only
+    checks the first one, is traced beside it on a pool thread.
+    """
     strength, blocked, centers = _route_grid(response, ignore)
     nodes = ~blocked & (strength >= VESSEL_MIN)
     source = _snap(tip, nodes, centers)
@@ -217,6 +222,14 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
         flags.append("No vessel response close to the goal")
     if source is None or target is None:
         return np.empty((0, 2)), None
+    strong = ~blocked & (strength >= VESSEL_STRONG)
+    strong_source = _snap(tip, strong, centers)
+    strong_target = _snap(goal, strong, centers)
+    alternative = None
+    if strong_source is not None and strong_target is not None:
+        def trace_strong():
+            return _trace(strength, strong, blocked, centers, strong_source, strong_target, bend=bend)
+        alternative = trace_strong if pool is None else pool.submit(trace_strong).result
     route = _trace(strength, nodes, blocked, centers, source, target, bend=bend)
     if route is None:
         flags.append("No connected vessel response between tip and goal")
@@ -227,12 +240,8 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
         flags.append("Route too short for an entrance direction")
         return route, None
 
-    strong = ~blocked & (strength >= VESSEL_STRONG)
-    strong_source = _snap(tip, strong, centers)
-    strong_target = _snap(goal, strong, centers)
-    alternative = None
-    if strong_source is not None and strong_target is not None:
-        alternative = _trace(strength, strong, blocked, centers, strong_source, strong_target, bend=bend)
+    if alternative is not None:
+        alternative = alternative()
     if alternative is None:
         flags.append("Route depends on weaker vessel response")
     else:

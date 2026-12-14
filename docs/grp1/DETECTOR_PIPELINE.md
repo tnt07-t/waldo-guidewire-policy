@@ -29,10 +29,64 @@ The timings recorded below predate this protocol: they are five repeats of one c
 
 ## Decision latency - December 14
 
-Status: not timed on Perlmutter.
-The 4,692 ms recorded below is still the newest A100 number, and it timed the path from before December 13.
-Every number in this section is from a laptop CPU, where the dense filtering that an A100 runs takes most of the time.
-They show which host work was removed, not what a decision costs on an A100.
+Status: commit `bbf3473` took 123.72 ms median, 138.91 ms p95 and 142.78 ms maximum per decision on Perlmutter.
+That run decided the 16 split 0 validation cases three times each after two warm-ups, on an A100, for the action ADVANCE with a tip found.
+`overlap_matches_sequential` was true.
+The 4,692 ms recorded below timed the path from before December 13, so the two changes together cut a decision to about one thirty-eighth.
+How much of that each change gave is unknown, because the December 13 path was never timed on its own.
+
+The slowest case, decided once more with its stages in turn, split as follows.
+The stage times add up to 196.24 ms, more than a timed decision, because a timed decision overlaps them.
+
+| Stage | ms |
+|---|---:|
+| scan | 10.86 |
+| refill | 24.20 |
+| wire_stages | 52.66 |
+| detection | 20.88 |
+| crop_resize | 17.52 |
+| vessels | 25.44 |
+| route | 18.27 |
+| series | 22.77 |
+| encoder | 3.06 |
+| head | 0.58 |
+
+In that run `wire_stages` held the wire filters, their download, the piece extraction and the recurrence, and `detection` held the history masks.
+The host work that follows the wire filters was the longest chain: the pieces, the detection, then the series.
+
+### Second round, not timed on Perlmutter yet
+
+These changes follow from that split.
+Their features equal commit `bbf3473` bit for bit on five synthetic native-size cases on the CPU.
+
+- Each host stage starts as soon as what it reads exists, where before it waited for a whole earlier stage.
+  The pieces are extracted while the wire response is still coming off the device.
+  The crop, the route and the history masks start once the wire piece is chosen.
+  The along-vessel search from the goal reads the vessels alone, so it starts when they are filtered and no longer waits for the wire.
+- The strongest piece of a frame is picked from the pixel lists the piece extraction already holds (`strongest_piece` with `pixels`).
+  Before, each mask was labelled again, seven times per decision.
+- The route at the stronger vessel threshold, which only checks the first route, is traced beside it on a pool thread.
+  The tip direction is searched inside the wire mask's bounding box.
+- The along-vessel search stores every grid edge from both ends in a layout kept per grid size.
+  scipy then builds no transposed graph, and the distances are the same sums.
+- The two crops are resized side by side.
+- The frame scan compares the 8-bit levels with the cursor level and makes no float copy of the frame.
+
+The clocked stages are now `scan`, `refill`, `wire_filters`, `wire_stages`, `detection`, `crop_resize`, `history_masks`, `vessels`, `goal_route`, `route`, `encoder`, `series` and `head`.
+`wire_filters` is the device work and its download, `wire_stages` the pieces and their recurrence, `detection` the chosen piece, and `series` what remains after `goal_route`.
+
+Laptop CPU, one synthetic case, host stages before and after this round: scan 5.2 to 3.4 ms, detection with history masks 8.1 to 2.5 ms, the search from the goal 15.5 to 12.3 ms, crop 8.2 to 4.6 ms.
+The route, timed on its own, went from 9.5 to 6.0 ms.
+
+Device work that could still be cut, none of it tried, because it only runs on CUDA and cannot be checked on the laptop:
+
+- The device idles while the wire codes, crests and response are copied to the host, about 40 MB.
+  Copies into pinned memory would let the vessel filters start at once.
+- The refill issues several hundred small device calls over about 37 windows.
+
+### First round, commit `bbf3473`
+
+The laptop numbers below show which host work was removed, not what a decision costs on an A100.
 
 To time the current code on a GPU node, with nothing fitted:
 
@@ -48,7 +102,7 @@ Both print `overlap_matches_sequential`, which is true when every timed case gav
 
 What changed in `decision_features`:
 
-- The host stages overlap the device ones on four `stage_pool` threads.
+- The host stages overlap the device ones on `stage_pool` threads.
   The wire pieces, the detection, the history masks and the crop are worked out while the device filters the vessels.
   The route and the frame series are worked out side by side while the device encodes the two crops.
   The mask the route reads is built beside the frame scans.
@@ -71,11 +125,6 @@ Laptop CPU, the same four cases: 1,930 ms median before, 1,693 ms after.
 The clocked wire stage fell from about 240 ms to about 135 ms and Frangi's `c` from 152 ms to 34 ms for eight frames.
 A case whose frames hold many near-white specks scanned in about 16 ms, down from 34 ms.
 
-What a decision still waits for, in order: the frame scans, the refill, the wire filters and their download, the vessel filters, then the slower of the route and the series, then the head.
-On the laptop the route takes about 14 ms and the series about 17 ms, most of it one shortest-path search each.
-The rest is device work that this laptop cannot time.
-The stage split of a Perlmutter run is needed to choose the next step.
-
 Not done, because each changes what a decision computes or what the timer measures:
 
 - Reusing per-frame work across decisions of one episode.
@@ -88,7 +137,8 @@ Not done, because each changes what a decision computes or what the timer measur
 
 The December 12 timer ran detection, geometry and the crop as separate calls, at 4,345 ms per decision on Perlmutter before this change.
 `decision_features` in `guidewire/pipeline/features.py` now computes one decision in a single pass.
-The new path has not been timed on Perlmutter yet; the numbers in this section are from a laptop CPU and only show where the time went.
+The numbers in this section are from a laptop CPU and only show where the time went.
+The December 14 section above holds the first Perlmutter timing of the new path, together with the changes that followed it.
 The rerun recorded below still timed the old path, at 4,692 ms.
 
 What was removed:
@@ -142,7 +192,7 @@ The missing-tip rate was 0% on both the training and the validation cases.
 
 The benchmark reported 4,692.45 ms median and 4,737.39 ms p95 per decision, for the action ADVANCE with a tip found.
 That report has the old shape, five repeats of one case with no stage split, so this run timed the path from before the December 13 single-pass change.
-The single-pass path is still unmeasured on Perlmutter.
+The December 14 section above holds the first Perlmutter timing of the single-pass path.
 A run on commit `77d381b` or later prints a `timing` line with `cases`, `milliseconds_max` and `slowest_case_stage_milliseconds`.
 
 ## Split 0 heuristic steering benchmark — December 12

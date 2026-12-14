@@ -169,8 +169,9 @@ def heuristic_history_masks(history, *, static_mask=None, device="cpu", stages=N
         stages = history_stages(history, static_mask=static_mask, device=device)
 
     def strongest(stage):
-        source = stage["recurring"] if stage["recurring"].any() else stage["thin"]
-        piece = wire.strongest_piece(source, stage["response"])
+        name = "recurring" if stage["recurring"].any() else "thin"
+        source = stage[name]
+        piece = wire.strongest_piece(source, stage["response"], stage.get(name + "_pixels"))
         return np.zeros(source.shape, dtype=bool) if piece is None else piece
 
     return list(map(strongest, stages) if pool is None else pool.map(strongest, stages))
@@ -241,13 +242,15 @@ def route_vesselness(frame, *, device="cpu"):
     return ignore, response
 
 
-def geometry_from_detection(frame, goal_xy, detection, *, device="cpu", vessel=None, end_distances=None):
+def geometry_from_detection(frame, goal_xy, detection, *, device="cpu", vessel=None, end_distances=None,
+                            pool=None):
     """Single-frame vessel route from the detector tip, native coordinates.
 
     ``vessel`` is the ``route_vesselness`` of ``frame`` when a caller computed
     it already, for instance in one batch with the other frames of the case.
     ``end_distances`` is ``wire.end_distances`` of the detection's one-piece
-    mask when the caller holds it (``select_wire`` returns it).
+    mask when the caller holds it (``select_wire`` returns it). ``pool`` is an
+    executor on whose thread the checking route is traced beside the first one.
     """
     width, height = frame.size
     goal = tuple(map(float, goal_xy))
@@ -260,19 +263,22 @@ def geometry_from_detection(frame, goal_xy, detection, *, device="cpu", vessel=N
     if tip is not None:
         ignore, response = vessel if vessel is not None else route_vesselness(frame, device=device)
         ends, *distances = (None, None, None)
-        if detection.mask.any() and detection.mask.shape == (height, width):
+        # Whatever lies near the tip is a mask pixel, so only the mask's bounding box is searched.
+        box = wire._bounds(detection.mask) if detection.mask.shape == (height, width) else None
+        if box is not None:
             try:
                 ends, first, second = (end_distances
                                        or wire.end_distances(largest_component(detection.mask)))
                 distal = 0 if ends[0] == tip else 1
-                distance = (first, second)[distal]
-                near_tip = detection.mask & (distance > 0) & (distance <= geo.DIRECTION_WINDOW)
+                distance = (first, second)[distal][box]
+                near_tip = detection.mask[box] & (distance > 0) & (distance <= geo.DIRECTION_WINDOW)
                 if (distance[near_tip] >= 8).any():
                     rows, cols = np.nonzero(near_tip)
-                    wire_direction = geo._unit(np.asarray(tip) - np.array([cols.mean(), rows.mean()]))
+                    middle = np.array([(cols + box[1].start).mean(), (rows + box[0].start).mean()])
+                    wire_direction = geo._unit(np.asarray(tip) - middle)
             except ValueError:
                 wire_direction = None
-        route, route_direction = geo._find_route(response, ignore, tip, goal, flags)
+        route, route_direction = geo._find_route(response, ignore, tip, goal, flags, pool=pool)
         if wire_direction is not None and route_direction is not None:
             angle = geo._angle(wire_direction, route_direction)
     else:
@@ -287,7 +293,7 @@ def geometry_from_detection(frame, goal_xy, detection, *, device="cpu", vessel=N
         "centroid_xy": detection.centroid_xy,
         "missing_tip": detection.missing_tip,
         "fallback": detection.fallback,
-        "mask_area": float(detection.mask.mean()) if detection.mask.size else 0.0,
+        "mask_area": np.count_nonzero(detection.mask) / detection.mask.size if detection.mask.size else 0.0,
         "route_found": bool(len(route) > 1),
         "route_length": route_length,
         "angle_degrees": angle,

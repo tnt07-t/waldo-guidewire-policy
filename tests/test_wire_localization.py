@@ -11,7 +11,7 @@ import torch
 
 from guidewire.data.wire_localization import (
     CREST_UNKNOWN, CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, RELATIVE_WIRE, _coded_pieces, _effective_margin,
-    _near_pixels, dilate,
+    _near_pixels, _piece_pixels, dilate, strongest_piece,
     batched_stages, chosen_crop_box, clamped_crop_box, code_crests, end_distances, wire_crop_box,
     clean_frame, cursor_mask, geodesic_distance, gray_array, ignore_mask, keep_recurring,
     localize_wire_crop, newest_recurring, piece_midpoint, recurring_pieces, relative_stages, select_wire,
@@ -233,6 +233,26 @@ class WireLocalizationTests(unittest.TestCase):
 
     def test_recurring_pieces_match_keep_recurring(self):
         self.assertRecurringMatchesReference("cpu")
+
+    def test_strongest_piece_from_pixels_matches_the_labelled_one(self):
+        rng = np.random.default_rng(11)
+        for name, history, static, _ in cases():
+            stages = batched_stages(*frame_inputs(history, static), faint=False)
+            for index, stage in enumerate(stages):
+                for kind in ("thin", "recurring"):
+                    with self.subTest(case=name, frame=index, kind=kind):
+                        expected = strongest_piece(stage[kind], stage["response"])
+                        actual = strongest_piece(stage[kind], stage["response"], stage[kind + "_pixels"])
+                        self.assertEqual(expected is None, actual is None)
+                        if expected is not None:
+                            self.assertTrue(np.array_equal(actual, expected))
+        # Many pieces with equal totals: the first in raster order wins either way.
+        for trial in range(20):
+            mask = ndimage.maximum_filter(rng.random((40, 50)) < 0.03, size=(1, 3))
+            response = np.where(trial % 2, 1.0, rng.random(mask.shape)).astype(np.float32) * np.ones(mask.shape, np.float32)
+            with self.subTest(trial=trial):
+                self.assertTrue(np.array_equal(strongest_piece(mask, response, _piece_pixels(mask)),
+                                               strongest_piece(mask, response)))
 
     def test_near_pixels_match_the_dilation(self):
         rng = np.random.default_rng(5)

@@ -7,6 +7,7 @@ Along-vessel distances come from Dijkstra on a downsampled grid whose step
 cost falls where vesselness is high; no binary vessel mask or graph is needed.
 """
 
+from functools import lru_cache
 import math
 
 import numpy as np
@@ -100,23 +101,53 @@ def coarse_cost(roadmap, factor, floor=COST_FLOOR):
     return ((1 + floor) / (pooled.clamp(0, 1) + floor)).cpu().numpy().astype(np.float64)
 
 
+GRID_STEPS = ((0, 1), (1, 0), (1, 1), (1, -1))
+
+
+def _grid_ends(height, width, dy, dx):
+    """Index pairs (a, b) of the [height, width] cells joined by one ``GRID_STEPS`` step."""
+    rows = slice(0, height - dy)
+    return (rows, slice(max(0, -dx), width - max(0, dx))), (slice(dy, None), slice(max(0, dx), width + min(0, dx)))
+
+
+def grid_weights(cost, step):
+    """Cost of every grid edge, step by step in ``GRID_STEPS`` order: its length times the mean of its end costs."""
+    height, width = cost.shape
+    weights = []
+    for dy, dx in GRID_STEPS:
+        a, b = _grid_ends(height, width, dy, dx)
+        weights.append((math.hypot(dy, dx) * step * (cost[a] + cost[b]) / 2).ravel())
+    return np.concatenate(weights)
+
+
+def _grid_pairs(height, width):
+    """(sources, targets): the end cells of every grid edge, in ``grid_weights`` order."""
+    ids = np.arange(height * width).reshape(height, width)
+    ends = [_grid_ends(height, width, dy, dx) for dy, dx in GRID_STEPS]
+    return (np.concatenate([ids[a].ravel() for a, _ in ends]),
+            np.concatenate([ids[b].ravel() for _, b in ends]))
+
+
 def grid_graph(cost, step):
     """Undirected 8-connected grid; an edge costs its length times the mean of its end costs."""
-    height, width = cost.shape
-    ids = np.arange(height * width).reshape(height, width)
-    sources, targets, weights = [], [], []
-    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-        rows = slice(0, height - dy)
-        a_cols = slice(max(0, -dx), width - max(0, dx))
-        b_cols = slice(max(0, dx), width + min(0, dx))
-        a, b = ids[rows, a_cols], ids[dy:, b_cols]
-        length = math.hypot(dy, dx) * step
-        sources.append(a.ravel())
-        targets.append(b.ravel())
-        weights.append((length * (cost[rows, a_cols] + cost[dy:, b_cols]) / 2).ravel())
-    count = height * width
-    return csr_matrix((np.concatenate(weights), (np.concatenate(sources), np.concatenate(targets))),
-                      shape=(count, count))
+    return csr_matrix((grid_weights(cost, step), _grid_pairs(*cost.shape)), shape=(cost.size, cost.size))
+
+
+@lru_cache(maxsize=8)
+def _grid_links(height, width):
+    """(indptr, indices, edge): the CSR layout of ``grid_graph`` with every edge stored from both of its ends.
+
+    ``edge`` tells which ``grid_weights`` entry each stored link takes. The
+    layout depends on the grid size alone, so it is built once per size.
+    """
+    sources, targets = _grid_pairs(height, width)
+    rows, cols = np.concatenate((sources, targets)), np.concatenate((targets, sources))
+    order = np.lexsort((cols, rows))
+    indptr = np.concatenate(([0], np.cumsum(np.bincount(rows, minlength=height * width))))
+    links = indptr, cols[order], np.tile(np.arange(len(sources)), 2)[order]
+    for array in links:
+        array.setflags(write=False)
+    return links
 
 
 def coarse_node(points_xy, factor, shape):
@@ -131,7 +162,12 @@ def along_vessel(roadmap, sources_xy, factor):
     """[S, h, w] along-vessel distance, in native pixels, from each source on the 1/``factor`` grid."""
     cost = coarse_cost(roadmap, factor)
     nodes = coarse_node(sources_xy, factor, cost.shape)
-    distances = dijkstra(grid_graph(cost, factor), directed=False, indices=nodes)
+    # Both directions of every edge are stored, so the search need not build the transposed
+    # graph. Shortest distances do not depend on that: they are the same sums either way.
+    indptr, indices, edge = _grid_links(*cost.shape)
+    count = cost.size
+    graph = csr_matrix((grid_weights(cost, factor)[edge], indices, indptr), shape=(count, count))
+    distances = dijkstra(graph, directed=True, indices=nodes)
     return distances.reshape(len(nodes), *cost.shape)
 
 

@@ -21,6 +21,7 @@ Real images must stay on Perlmutter. This module writes no files.
 """
 
 from concurrent.futures import ThreadPoolExecutor
+from functools import lru_cache
 from importlib import import_module
 import os
 import threading
@@ -42,7 +43,7 @@ MODEL_HISTORY = ("all", "latest", "none")
 CHUNK_SIZE = 16
 MAX_WORKERS = 32
 # Host stages of one decision that can be under way at once.
-STAGE_WORKERS = 4
+STAGE_WORKERS = 6
 _POOL = None
 _STAGE_POOL = None
 _POOL_LOCK = threading.Lock()
@@ -96,12 +97,24 @@ class Frame:
         self.ignore = ignore
 
 
-def _masks(levels, static_mask):
-    """Ignore mask of uint8 [H,W] grayscale ``levels``, as the per-image filters build it."""
+@lru_cache(maxsize=None)
+def _cursor_level():
+    """The lowest 8-bit level whose ``gray_array`` value reaches the cursor level; None if none does."""
     # The float32 division matches wire_localization.gray_array.
-    gray = levels.astype(np.float32) / 255.0
-    margin = _effective_margin(gray.shape, EDGE_MARGIN)
-    return ignore_mask(gray, static=static_mask, margin=margin, cursor=CURSOR)
+    reaching = np.flatnonzero(np.arange(256, dtype=np.uint8).astype(np.float32) / 255.0 >= CURSOR["level"])
+    return int(reaching[0]) if len(reaching) else None
+
+
+def _masks(levels, static_mask):
+    """Ignore mask of uint8 [H,W] grayscale ``levels``, as the per-image filters build it.
+
+    Gray rises with the level, so the cursor's near-white pixels are found by
+    comparing the levels themselves; the frame is not turned into floats.
+    """
+    margin = _effective_margin(levels.shape, EDGE_MARGIN)
+    level = _cursor_level()
+    return ignore_mask(levels, static=static_mask, margin=margin,
+                       cursor=None if level is None else {**CURSOR, "level": level})
 
 
 def scan(image, static_mask=None, *, masks=True):

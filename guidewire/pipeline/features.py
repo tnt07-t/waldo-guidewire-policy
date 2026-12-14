@@ -159,6 +159,15 @@ def _run_now(function, *arguments):
     return future
 
 
+def _settle(future, function):
+    """Give ``future`` the result of ``function()``, or its error, so nothing waits on it for ever."""
+    try:
+        future.set_result(function())
+    except BaseException as error:
+        future.set_exception(error)
+        raise
+
+
 def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=None, clock=None):
     """Everything one decision reads from a raw case, with each shared stage computed once.
 
@@ -174,20 +183,24 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
     ``wire_detector(case)`` returns ``(detection, history_masks)`` from another
     detector (nnU-Net); the wire stages then only place the crop.
 
-    The host stages overlap the device ones on ``stage_pool`` threads: the
-    wire pieces, the detection and the crop are worked out while the device
-    filters the vessels, and the route and the series while it encodes the
-    crops. Every stage computes what it does on its own, so the features do
-    not depend on the overlap. ``clock`` is a started ``StageClock``; a
-    clocked decision runs its stages one after another, so each stage's time
-    is its own and their sum exceeds an unclocked decision.
+    The host stages overlap the device ones on ``stage_pool`` threads, each
+    starting as soon as what it reads exists. The wire pieces are extracted
+    while their response comes off the device and the vessels are filtered.
+    The crop, the history masks and the single-frame route start once the
+    wire piece is chosen, and the along-vessel search from the goal once the
+    vessels are filtered, whichever comes first. Every stage computes what it
+    does on its own, so the features do not depend on the overlap. ``clock``
+    is a started ``StageClock``; a clocked decision runs its stages one after
+    another, so each stage's time is its own and their sum exceeds an
+    unclocked decision.
     """
     import torch
 
     from guidewire.data import wire_localization as wire
-    from guidewire.data.batch_preparation import scan, stage_pool, worker_pool
+    from guidewire.data.batch_preparation import _masks, scan, stage_pool, worker_pool
     from guidewire.data.image_filters import torch_ops, vessel_enhancement
-    from guidewire.diagnostics.single_frame_geometry import frame_ignore
+    from guidewire.diagnostics.single_frame_geometry import _fixed_overlays
+    from guidewire.geometry import descriptors
     from guidewire.geometry.descriptors import mask_maps, route_series
     from guidewire.pipeline.detect import heuristic_detection, heuristic_history_masks
 
@@ -204,7 +217,7 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         raise ValueError("All frames of a case must share one size")
     pool = worker_pool()
     # The single-frame route masks the newest frame by the hand-marked boxes, not the fitted overlays.
-    route_mask = pool.submit(lambda: frame_ignore(wire.gray_array(history[-1]))[0])
+    route_mask = pool.submit(lambda: _masks(np.asarray(history[-1].convert("L")), _fixed_overlays(history[-1].size)))
     scans = list(pool.map(lambda frame: scan(frame, prepare.static_mask), frames))
     route_ignore = route_mask.result()
     lap("scan")
@@ -214,24 +227,32 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         images = prepare.filter_images([case["goal"], history[-1]])
         if box is not None:
             images = [image.crop(box) for image in images]
-        pixels = torch.stack([prepare.prepare_image(image)["tensor"] for image in images])
+        pixels = torch.stack(list(pool.map(lambda image: prepare.prepare_image(image)["tensor"], images)))
         lap("crop_resize")
         return pixels
 
-    def wire_pieces(dense):
+    def history_masks(stages):
+        masks = heuristic_history_masks(history, stages=stages, pool=pool)
+        lap("history_masks")
+        return masks
+
+    def wire_pieces(codes, crests, responses):
         # Recurrence is counted on the host: a device lookup would queue behind the vessel filters.
-        stages = wire.piece_stages(dense, faint=False, pool=pool)
+        stages = wire.coded_stages(codes, crests, faint=False, pool=pool)
         lap("wire_stages")
         # The crop centers on the heuristic wire piece whichever detector steers the geometry.
-        chosen = wire.select_wire(stages, depths)
-        found = None
-        if wire_detector is None:
-            found = (heuristic_detection(history, depths, chosen=chosen),
-                     heuristic_history_masks(history, stages=stages, pool=pool), chosen["end_distances"])
-            lap("detection")
+        chosen = wire.select_wire(wire.response_stages(stages, responses.result()), depths)
+        detection = heuristic_detection(history, depths, chosen=chosen) if wire_detector is None else None
+        lap("detection")
         # Image filters and another detector set the device's float mode themselves, so they wait
         # for the vessel filters on the calling thread.
-        return chosen, found, None if prepare.image_filters else start(crop_pixels, chosen)
+        crop = None if prepare.image_filters else start(crop_pixels, chosen)
+        return chosen, crop, detection, None if detection is None else start(history_masks, stages)
+
+    def goal_route():
+        found = descriptors.goal_route(vessel, case["goal_xy"])
+        lap("goal_route")
+        return found
 
     with torch.inference_mode(), torch_ops.exact_float32():
         # The 8-bit levels become floats through a numpy table, so they equal ``gray_array``.
@@ -242,39 +263,50 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         # Frames: goal, f1 to f6, then f6 again under the route mask.
         clean = torch_ops.smooth_fill(torch.cat((gray, gray[-1:])), ignore)
         lap("refill")
-        pieces = start(wire_pieces, wire.dense_stages(clean[1:7], ignore[1:7], faint=False))
+        response, codes = wire.wire_codes(clean[1:7], ignore[1:7])
+        crests = wire.code_crests(codes).cpu().numpy()
+        codes = codes.cpu().numpy()
+        # The pieces need no response, so they are extracted while it comes off the device.
+        responses = Future()
+        if clock is None:
+            pieces = start(wire_pieces, codes, crests, responses)
+        _settle(responses, lambda: response[:, 0].cpu().numpy())
+        lap("wire_filters")
+        if clock is not None:
+            pieces = start(wire_pieces, codes, crests, responses)
         response = vessel_enhancement.cleaned_vesselness(clean, ignore)
         vessel = vessel_enhancement.levels(response[:7]).float() / 255
         route_response = response[7, 0].cpu().numpy()
         lap("vessels")
 
-    chosen, found, crop = pieces.result()
-    if found is None:
-        found = (*wire_detector(case), None)
+    # The search from the goal reads the vessels alone, so it does not wait for the wire.
+    route = start(goal_route)
+    chosen, crop, detection, masks = pieces.result()
+    end_distances = chosen["end_distances"]
+    if detection is None:
+        detection, found = wire_detector(case)
+        masks, end_distances = _run_now(lambda: found), None
         lap("detection")
-    detection, history_masks, end_distances = found
 
     def route_geometry():
         geometry = geometry_from_detection(history[-1], case["goal_xy"], detection,
-                                           vessel=(route_ignore, route_response), end_distances=end_distances)
+                                           vessel=(route_ignore, route_response), end_distances=end_distances,
+                                           pool=pool)
         lap("route")
         return geometry
 
-    def route_progress():
-        masks = case_wire_masks(history_masks, (goal_raw.height, goal_raw.width))
-        wire_maps, recurring = mask_maps(masks, tuple(vessel.shape), vessel.device)
-        derived = derived_series(route_series(wire_maps, vessel, recurring, case["goal_xy"],
-                                              depths, case["history_offsets_s"]))
-        lap("series")
-        return derived
-
-    route, series = start(route_geometry), start(route_progress)
+    geometry = start(route_geometry)
     pixels = crop_pixels(chosen) if crop is None else crop.result()
     with torch.inference_mode():
         goal, latest = encoder(pixels.to(device)).cpu().numpy()
     lap("encoder")
-    geometry = route.result()
-    vector = _combined_vector(geometry, series.result())
+    wire_maps, recurring = mask_maps(case_wire_masks(masks.result(), (goal_raw.height, goal_raw.width)),
+                                     tuple(vessel.shape), vessel.device)
+    series = derived_series(route_series(wire_maps, vessel, recurring, case["goal_xy"], depths,
+                                         case["history_offsets_s"], route=route.result()))
+    lap("series")
+    geometry = geometry.result()
+    vector = _combined_vector(geometry, series)
     return {"goal": goal, "latest": latest, "vector": vector, "geometry": geometry, "detection": detection}
 
 

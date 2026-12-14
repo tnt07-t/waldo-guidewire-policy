@@ -518,13 +518,26 @@ def piece_ends(piece):
     return _local_ends(piece)[0]
 
 
-def strongest_piece(mask, response):
+def strongest_piece(mask, response, pixels=None):
     """The piece of ``mask`` with the largest total ``response`` as a bool mask; None without pieces.
 
     It is ``labels == ranking[0]["label"]`` of ``rank_pieces``, labelled only
-    inside the pieces' bounding box.
+    inside the pieces' bounding box. ``pixels`` is the mask's ``_piece_pixels``
+    when the caller has them: the same raster order adds up the same totals,
+    and the pieces keep their order, so nothing is labelled again.
     """
     mask = np.asarray(mask)
+    if pixels is not None:
+        ys, xs, piece = pixels
+        if not len(ys):
+            return None
+        totals = np.bincount(piece, weights=np.asarray(response)[ys, xs].astype(np.float64))
+        # The first of equal totals wins, as in the ranking.
+        best = np.argmax(np.where(np.bincount(piece) > 0, totals, -np.inf))
+        chosen = piece == best
+        out = np.zeros(mask.shape, dtype=bool)
+        out[ys[chosen], xs[chosen]] = True
+        return out
     box = _bounds(mask)
     if box is None:
         return None
@@ -541,7 +554,7 @@ def select_wire(stages, depths):
     piece), for callers that go on to its tip direction or its midpoint.
     """
     newest = stages[-1]
-    seed = strongest_piece(newest["recurring"], newest["response"])
+    seed = strongest_piece(newest["recurring"], newest["response"], newest.get("recurring_pixels"))
     if seed is None:
         empty = np.zeros(newest["recurring"].shape, dtype=bool)
         return {"wire": empty, "seed": empty, "tip": None, "tip_kind": "no wire", "motion": [],
@@ -796,10 +809,11 @@ def _near_pixels(mask, radius, ys, xs):
     return table[bottom, right] - table[top, right] - table[bottom, left] + table[top, left] > 0
 
 
-def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, pool=None):
+def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, pool=None, kept=None):
     """``keep_recurring`` with the dilation and the overlap lookups batched on ``device``.
 
     ``pixels`` holds each mask's ``_piece_pixels`` when the caller has them.
+    A list given as ``kept`` receives the ``_piece_pixels`` of each returned mask.
     On the CPU no mask is dilated: the pieces are sparse, so each frame's
     overlaps are counted from a summed-area table (``_near_pixels``), on the
     threads of the executor ``pool`` if one is given.
@@ -807,6 +821,8 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, p
     if pixels is None:
         pixels = [_piece_pixels(mask) for mask in masks]
     out = [np.zeros(mask.shape, dtype=bool) for mask in masks]
+    if kept is not None:
+        kept[:] = [tuple(part[:0] for part in frame) for frame in pixels]
     if not any(len(ys) for ys, _, _ in pixels):
         return out
     device = torch.device(device)
@@ -839,7 +855,10 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, p
             keep = support >= min_support
             keep[0] = False
             chosen = keep[piece]
-            out[index][ys[chosen], xs[chosen]] = True
+            ys, xs, piece = ys[chosen], xs[chosen], piece[chosen]
+            out[index][ys, xs] = True
+            if kept is not None:
+                kept[index] = (ys, xs, piece)
         start = stop
     return out
 
@@ -976,9 +995,24 @@ def piece_stages(dense, options=None, *, faint=True, device="cpu", pool=None):
 
     The recurrence lookups run on ``device``; see ``clean_stages`` for ``pool``.
     """
+    responses, codes, crests = dense
+    return response_stages(coded_stages(codes, crests, options, faint=faint, device=device, pool=pool), responses)
+
+
+def response_stages(stages, responses):
+    """The ``coded_stages`` with each frame's top-hat ``response`` added: the stages of ``clean_stages``."""
+    for stage, frame in zip(stages, responses):
+        stage["response"] = frame
+    return stages
+
+
+def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=None):
+    """The pieces of ``piece_stages``, which need the codes and crests but no response.
+
+    A caller can extract them while the responses are still on their way from the device.
+    """
     o = merged_options(RELATIVE_WIRE, options)
     kinds = _piece_kinds(o, faint)
-    responses, codes, crests = dense
 
     def pieces(job):
         marks, crest, (_, _, _, length, elongation) = job
@@ -988,13 +1022,14 @@ def piece_stages(dense, options=None, *, faint=True, device="cpu", pool=None):
     jobs = [job for frame in zip(codes, crests) for job in zip(*frame, kinds)]
     found = iter(list(map(pieces, jobs) if pool is None else pool.map(pieces, jobs)))
     stages, thin_pixels = [], []
-    for frame in responses:
-        stage = {"response": frame}
+    for _ in codes:
+        stage = {}
         for name, *_ in kinds:
             stage[name], pixels = next(found)
             if name == "thin":
                 thin_pixels.append(pixels)
         stages.append(stage)
+    kept = []
     recurring = recurring_pieces(
         [stage["thin"] for stage in stages],
         radius=o["recur_radius"],
@@ -1002,9 +1037,11 @@ def piece_stages(dense, options=None, *, faint=True, device="cpu", pool=None):
         device=device,
         pixels=thin_pixels,
         pool=pool,
+        kept=kept,
     )
-    for stage, mask in zip(stages, recurring):
-        stage["recurring"] = mask
+    # The pixels of both masks go with them, so ``strongest_piece`` labels neither again.
+    for stage, mask, thin, pixels in zip(stages, recurring, thin_pixels, kept):
+        stage["recurring"], stage["thin_pixels"], stage["recurring_pixels"] = mask, thin, pixels
     return stages
 
 

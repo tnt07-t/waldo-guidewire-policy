@@ -142,16 +142,28 @@ def pairwise(roadmap, points):
     return np.stack((log_distance(vessel), log_distance(straight)), -1).astype(np.float32)
 
 
-def route_series(wire, vessel, recurring, goal_xy, depth, time):
+def goal_route(vessel, goal_xy):
+    """(roadmap, goal_field) of the [7, H, W] vessel maps: what ``route_series`` reads of the vessels alone.
+
+    The along-vessel search from the goal needs no wire, so a caller may run
+    it while the wire of the case is still being found.
+    """
+    roadmap = vessel.amax(0)
+    with torch.inference_mode():
+        return roadmap, along_vessel(roadmap, np.asarray(goal_xy, dtype=np.float64)[None], GOAL_FACTOR)[0]
+
+
+def route_series(wire, vessel, recurring, goal_xy, depth, time, *, route=None):
     """``case_geometry``'s ``series`` [6, 6] alone, from ``frame_maps`` results.
 
     It costs one along-vessel search from the goal; the patch descriptors and
     the pairwise patch distances, which the series never reads, are skipped.
+    ``route`` is the ``goal_route`` of ``vessel`` and ``goal_xy`` when the
+    caller has it.
     """
     goal = np.asarray(goal_xy, dtype=np.float64)
-    roadmap = vessel.amax(0)
+    roadmap, goal_field = route if route is not None else goal_route(vessel, goal_xy)
     with torch.inference_mode():
-        goal_field = along_vessel(roadmap, goal[None], GOAL_FACTOR)[0]
         return frame_series(wire, roadmap, recurring, goal_field, goal, depth, time)
 
 
