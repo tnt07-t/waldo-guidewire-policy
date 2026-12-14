@@ -590,6 +590,27 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu"):
     return out
 
 
+def wire_codes(clean, ignore, options=None, *, faint=False):
+    """Shared dense response and threshold codes for already refilled history frames."""
+    o = merged_options(RELATIVE_WIRE, options)
+    kinds = [("thin", o["low"], o["high"], o["min_length"], o["min_elongation"])]
+    if faint:
+        kinds.append(("faint", o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]))
+    if WIRE_BLUR > 0:
+        clean = torch_ops.gaussian(clean, WIRE_BLUR)
+    response = torch_ops.black_tophat(clean, WIRE_WINDOW)
+    response = torch.where(ignore, torch.zeros_like(response), response)
+    tops = torch_ops.masked_quantile(response, ~ignore, 0.999)
+    # numpy compares a float32 frame with these levels rounded to float32.
+    lows = [[max(kind[1] * top, o["min_contrast"] / 2) for kind in kinds] for top in tops]
+    highs = [[max(kind[2] * top, o["min_contrast"]) for kind in kinds] for top in tops]
+    above = [
+        response >= torch.from_numpy(np.array(levels, dtype=np.float32)).to(clean.device)[:, :, None, None]
+        for levels in (lows, highs)
+    ]
+    return response, above[0].to(torch.uint8) + above[1].to(torch.uint8), kinds, o
+
+
 def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
     """``relative_stages`` of the cleaned ``grays``, with the dense pixel math batched on ``device``.
 
@@ -597,28 +618,13 @@ def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
     masks; the frames are cleaned here. ``faint=False`` skips the ``faint``
     pieces, which do not affect ``thin`` or ``recurring``.
     """
-    o = merged_options(RELATIVE_WIRE, options)
-    kinds = [("thin", o["low"], o["high"], o["min_length"], o["min_elongation"])]
-    if faint:
-        kinds.append(("faint", o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]))
     device = torch.device(device)
     with torch.inference_mode(), torch_ops.exact_float32():
         gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
         ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
         clean = torch_ops.smooth_fill(gray, ignore)
-        if WIRE_BLUR > 0:
-            clean = torch_ops.gaussian(clean, WIRE_BLUR)
-        response = torch_ops.black_tophat(clean, WIRE_WINDOW)
-        response = torch.where(ignore, torch.zeros_like(response), response)
-        tops = torch_ops.masked_quantile(response, ~ignore, 0.999)
-        # numpy compares a float32 frame with these levels rounded to float32.
-        lows = [[max(kind[1] * top, o["min_contrast"] / 2) for kind in kinds] for top in tops]
-        highs = [[max(kind[2] * top, o["min_contrast"]) for kind in kinds] for top in tops]
-        above = [
-            response >= torch.from_numpy(np.array(levels, dtype=np.float32)).to(device)[:, :, None, None]
-            for levels in (lows, highs)
-        ]
-        codes = (above[0].to(torch.uint8) + above[1].to(torch.uint8)).cpu().numpy()
+        response, codes, kinds, o = wire_codes(clean, ignore, options, faint=faint)
+        codes = codes.cpu().numpy()
         responses = response[:, 0].cpu().numpy()
     stages = []
     for frame, code in zip(responses, codes):

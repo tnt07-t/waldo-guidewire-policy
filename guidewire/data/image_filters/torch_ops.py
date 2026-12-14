@@ -59,7 +59,9 @@ def correlate(x, kernels, axis, pad=None):
     ``pad`` is the (before, after) replication along ``axis``; the default
     keeps the size. Like scipy's per-axis passes, the result is float32.
     """
-    weights = torch.as_tensor(np.stack(kernels), dtype=torch.float32, device=x.device)
+    # Inference can pass immutable [channels, taps] weights already on the device.
+    weights = kernels if torch.is_tensor(kernels) else torch.as_tensor(
+        np.stack(kernels), dtype=torch.float32, device=x.device)
     count, size = weights.shape
     before, after = (size // 2, size // 2) if pad is None else pad
     if axis == 2:
@@ -76,17 +78,17 @@ def correlate(x, kernels, axis, pad=None):
     return F.conv2d(padded, weights, groups=x.shape[1])
 
 
-def gaussian(x, sigma, box=None):
+def gaussian(x, sigma, box=None, *, kernels=None):
     """``scipy.ndimage.gaussian_filter(x, sigma, mode="nearest")`` per [N,C,H,W] frame.
 
     ``box`` (top, bottom, left, right) returns only that window of the
     result, reading no more of ``x`` than the window needs.
     """
-    kernel = gaussian_kernel(sigma, 0)
-    kernels = [kernel] * x.shape[1]
+    if kernels is None:
+        kernels = [gaussian_kernel(sigma, 0)] * x.shape[1]
     if box is None:
         return correlate(correlate(x, kernels, 2), kernels, 3)
-    radius = len(kernel) // 2
+    radius = len(kernels[0]) // 2
     height, width = x.shape[-2:]
     top, bottom, left, right = box
     # Rows and columns the window reads; what falls outside the frame is replicated.

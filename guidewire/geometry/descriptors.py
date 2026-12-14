@@ -80,11 +80,13 @@ def fill_missing(values, found, fallback):
     return values
 
 
-def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time):
+def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time, *, pixels=None):
     """[6, len(SERIES)] per history frame; missing-wire frames are filled and flagged."""
     route, distance, found = [], [], []
-    for mask in recurring[1:]:
-        ys, xs = np.nonzero(mask)
+    # Inference can gather the same raster-order coordinates while the goal field runs.
+    if pixels is None:
+        pixels = map(np.nonzero, recurring[1:])
+    for ys, xs in pixels:
         found.append(len(ys) > 0)
         if len(ys):
             points = np.stack((xs, ys), 1)

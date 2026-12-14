@@ -223,25 +223,23 @@ def detection_heading(detection, shape):
     except ValueError:
         return None
     distance = first if ends[0] == tip else second
-    near_tip = detection.mask & (distance > 0) & (distance <= geo.DIRECTION_WINDOW)
+    return heading_from_distances(detection.mask, distance, tip)
+
+
+def heading_from_distances(mask, distance, tip, *, origin=(0, 0)):
+    """Shaft direction in full-frame or translated component coordinates."""
+    near_tip = mask & (distance > 0) & (distance <= geo.DIRECTION_WINDOW)
     if (distance[near_tip] >= 8).any():
         rows, cols = np.nonzero(near_tip)
-        return geo._unit(np.asarray(tip) - np.array([cols.mean(), rows.mean()]))
+        return geo._unit(np.asarray(tip) - np.array([(cols + origin[0]).mean(), (rows + origin[1]).mean()]))
     return None
 
 
 def geometry_from_detection(frame, goal_xy, detection, *, device="cpu"):
     """Single-frame vessel route from the detector tip, native coordinates."""
     clean, ignore, _margin = geo._prepare_frame(frame)
-    height, width = clean.shape
-    goal = tuple(map(float, goal_xy))
-    flags = list(detection.flags)
-    tip = None if detection.missing_tip else detection.tip_xy
-    route = np.empty((0, 2))
-    route_direction = None
-    angle = None
-    wire_direction = None
-    if tip is not None:
+    response = None
+    if not detection.missing_tip and detection.tip_xy is not None:
         import torch
         from guidewire.data.image_filters import torch_ops
         from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness
@@ -250,7 +248,20 @@ def geometry_from_detection(frame, goal_xy, detection, *, device="cpu"):
             clean_tensor = torch.as_tensor(clean, device=device)[None, None]
             ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]
             response = cleaned_vesselness(clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
-        wire_direction = detection_heading(detection, clean.shape)
+    heading = detection_heading(detection, clean.shape) if response is not None else None
+    return geometry_from_response(goal_xy, detection, ignore, response, heading)
+
+
+def geometry_from_response(goal_xy, detection, ignore, response, wire_direction):
+    """Trace the existing strict route once the independent f6 filter has finished."""
+    height, width = ignore.shape
+    goal = tuple(map(float, goal_xy))
+    flags = list(detection.flags)
+    tip = None if detection.missing_tip else detection.tip_xy
+    route = np.empty((0, 2))
+    route_direction = None
+    angle = None
+    if tip is not None:
         route, route_direction = geo._find_route(response, ignore, tip, goal, flags)
         if wire_direction is not None and route_direction is not None:
             angle = geo._angle(wire_direction, route_direction)

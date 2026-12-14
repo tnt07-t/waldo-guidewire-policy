@@ -36,13 +36,18 @@ C_QUANTILE = 0.995
 CHUNK_SIZE = 16
 
 
-def hessian_eigenvalues(gray, sigma):
-    """Scale-normalized Hessian eigenvalues (l1, l2) with |l1| <= |l2|, [N,1,H,W] each."""
-    scale = sigma * sigma
+def hessian_kernels(sigma):
     smooth, first, second = (gaussian_kernel(sigma, order) for order in (0, 1, 2))
     # Channels are hyy, hxx, hxy: scipy orders (2,0), (0,2), (1,1); rows (H) first.
-    rows = correlate(gray, [second, smooth, first], 2)
-    hyy, hxx, hxy = (correlate(rows, [smooth, second, first], 3) * scale).split(1, dim=1)
+    return [second, smooth, first], [smooth, second, first]
+
+
+def hessian_eigenvalues(gray, sigma, *, kernels=None):
+    """Scale-normalized Hessian eigenvalues (l1, l2) with |l1| <= |l2|, [N,1,H,W] each."""
+    scale = sigma * sigma
+    vertical, horizontal = hessian_kernels(sigma) if kernels is None else kernels
+    rows = correlate(gray, vertical, 2)
+    hyy, hxx, hxy = (correlate(rows, horizontal, 3) * scale).split(1, dim=1)
     half_trace = (hxx + hyy) / 2
     root = torch.sqrt(((hxx - hyy) / 2) ** 2 + hxy ** 2)
     first, second = half_trace + root, half_trace - root
