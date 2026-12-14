@@ -17,6 +17,9 @@ the scipy version as the reference. Only the ignore mask (connected cursor
 pieces) is computed on the CPU.
 """
 
+from functools import lru_cache
+
+import numpy as np
 from PIL import Image
 import torch
 import torch.nn.functional as F
@@ -43,13 +46,22 @@ CONTRAST = {"log_floor": 0.02, "background": 30.0, "texture": 40.0, "texture_cli
             "texture_floor": 0.25, "c_median": 2.0, "side": 2.0}
 
 
+@lru_cache(maxsize=64)
+def _hessian_weights(sigma, device):
+    """The row and column kernels of ``hessian``, float32 [3,S] each, kept on ``device`` between calls."""
+    smooth, first, second = (gaussian_kernel(sigma, order) for order in (0, 1, 2))
+    # Built outside inference mode, so any later caller may use the kept tensors.
+    with torch.inference_mode(False):
+        # Channels are hyy, hxx, hxy: scipy orders (2,0), (0,2), (1,1); rows (H) first.
+        return tuple(torch.as_tensor(np.stack(kernels), dtype=torch.float32, device=device)
+                     for kernels in ([second, smooth, first], [smooth, second, first]))
+
+
 def hessian(gray, sigma):
     """Scale-normalized Hessian (hyy, hxx, hxy), [N,1,H,W] each."""
     scale = sigma * sigma
-    smooth, first, second = (gaussian_kernel(sigma, order) for order in (0, 1, 2))
-    # Channels are hyy, hxx, hxy: scipy orders (2,0), (0,2), (1,1); rows (H) first.
-    rows = correlate(gray, [second, smooth, first], 2)
-    return (correlate(rows, [smooth, second, first], 3) * scale).split(1, dim=1)
+    rows, cols = _hessian_weights(float(sigma), gray.device)
+    return (correlate(correlate(gray, rows, 2), cols, 3) * scale).split(1, dim=1)
 
 
 def _eigenvalues(hyy, hxx, hxy):
@@ -68,12 +80,31 @@ def hessian_eigenvalues(gray, sigma):
 def quantile_c(eigenvalues, valid, quantile=C_QUANTILE):
     """Frangi ``c`` per frame: half the ``quantile`` of the max-over-scales Hessian norm on ``valid``."""
     norm = torch.stack([torch.sqrt(l1 * l1 + l2 * l2) for l1, l2 in eigenvalues]).amax(0)
-    c = torch.zeros(len(norm), 1, 1, 1, dtype=torch.float32, device=norm.device)
-    for index in range(len(norm)):
-        values = norm[index][valid[index]]
-        if values.numel():
-            c[index] = 0.5 * torch.quantile(values.double(), quantile).float()
-    return c
+    count = len(norm)
+    if quantile < 0.99:
+        c = torch.zeros(count, 1, 1, 1, dtype=torch.float32, device=norm.device)
+        for index in range(count):
+            values = norm[index][valid[index]]
+            if values.numel():
+                c[index] = 0.5 * torch.quantile(values.double(), quantile).float()
+        return c
+    # Near the maximum, every frame's upper tail is selected in one call rather than
+    # each frame sorted whole. What follows is ``torch.quantile``'s own float64
+    # arithmetic on the two order statistics it interpolates, so ``c`` is unchanged.
+    flat, inside = norm.reshape(count, -1), valid.reshape(count, -1)
+    totals = inside.sum(1)
+    ranks = quantile * (totals.double() - 1)
+    below = ranks.floor()
+    # Ranks are measured from each frame's largest valid value.
+    from_top = (totals - 1)[:, None] - torch.stack((below, ranks.ceil()), 1).long()
+    tail = min(max(int(from_top.max()) + 1, 1), flat.shape[1])
+    ordered = flat.masked_fill(~inside, -torch.inf).topk(tail, dim=1).values
+    pair = ordered.gather(1, from_top.clamp(0, tail - 1)).double()
+    value = torch.lerp(pair[:, 0], pair[:, 1], ranks - below)
+    # A NaN sorts above every number, and one among the values makes their quantile NaN.
+    value = torch.where(ordered[:, 0].isnan(), torch.full_like(value, torch.nan), value)
+    c = torch.where(totals > 0, 0.5 * value.float(), torch.zeros_like(value, dtype=torch.float32))
+    return c.view(count, 1, 1, 1)
 
 
 def _frangi(l1, l2, c, beta):

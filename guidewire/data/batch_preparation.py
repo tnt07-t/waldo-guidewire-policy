@@ -41,7 +41,10 @@ MODEL_HISTORY = ("all", "latest", "none")
 # Frames refilled and filtered together; bounds GPU memory near 2 GB at the native frame size.
 CHUNK_SIZE = 16
 MAX_WORKERS = 32
+# Host stages of one decision that can be under way at once.
+STAGE_WORKERS = 4
 _POOL = None
+_STAGE_POOL = None
 _POOL_LOCK = threading.Lock()
 
 
@@ -62,6 +65,19 @@ def worker_pool():
         if _POOL is None:
             _POOL = ThreadPoolExecutor(max_workers=worker_count(), thread_name_prefix="guidewire-prepare")
         return _POOL
+
+
+def stage_pool():
+    """Threads for whole host stages that run beside device work.
+
+    A stage may hand its own pieces to ``worker_pool``; with a pool of their
+    own, stages never wait for a thread that one of them holds.
+    """
+    global _STAGE_POOL
+    with _POOL_LOCK:
+        if _STAGE_POOL is None:
+            _STAGE_POOL = ThreadPoolExecutor(max_workers=STAGE_WORKERS, thread_name_prefix="guidewire-stage")
+        return _STAGE_POOL
 
 
 class Frame:

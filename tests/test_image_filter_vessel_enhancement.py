@@ -8,7 +8,7 @@ from scipy import ndimage
 import torch
 
 from guidewire.data.image_filters.vessel_enhancement import (
-    BETA, C_QUANTILE, VESSEL_SIGMAS, apply, apply_batch, cleaned_vesselness, contrast_vesselness,
+    BETA, C_QUANTILE, VESSEL_SIGMAS, apply, apply_batch, cleaned_vesselness, contrast_vesselness, quantile_c,
 )
 from guidewire.data.wire_localization import (
     CURSOR, EDGE_MARGIN, _effective_margin, clean_frame, gray_array, ignore_mask,
@@ -131,6 +131,29 @@ class VesselEnhancementTests(unittest.TestCase):
                 self.assertEqual([image.size for image in batched], [image.size for image in images])
                 for single, together in zip(alone, batched):
                     self.assertMatchesReference(gray_of(together), single)
+
+    def test_quantile_c_is_half_the_quantile_of_each_frame(self):
+        generator = torch.Generator().manual_seed(0)
+        for trial in range(60):
+            frames, height, width = (int(torch.randint(1, 40, (), generator=generator)) for _ in range(3))
+            frames = min(frames, 4)
+            eigenvalues = [tuple(torch.randn(frames, 1, height, width, generator=generator) for _ in range(2))
+                           for _ in range(2)]
+            if trial % 5 == 0:
+                # Equal values, so both interpolated order statistics often coincide.
+                eigenvalues = [(l1.round(), l2.round()) for l1, l2 in eigenvalues]
+            valid = torch.rand(frames, 1, height, width, generator=generator) < 0.8
+            if trial % 7 == 0:
+                valid[0] = False
+            norm = torch.stack([torch.sqrt(l1 * l1 + l2 * l2) for l1, l2 in eigenvalues]).amax(0)
+            for quantile in (C_QUANTILE, 0.99, 1.0, 0.5):
+                expected = torch.zeros(frames, 1, 1, 1)
+                for index in range(frames):
+                    values = norm[index][valid[index]]
+                    if values.numel():
+                        expected[index] = 0.5 * torch.quantile(values.double(), quantile).float()
+                with self.subTest(trial=trial, quantile=quantile):
+                    self.assertTrue(torch.equal(quantile_c(eigenvalues, valid, quantile), expected))
 
     @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
     def test_cuda_matches_scipy_reference(self):

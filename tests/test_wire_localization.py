@@ -11,6 +11,7 @@ import torch
 
 from guidewire.data.wire_localization import (
     CREST_UNKNOWN, CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, RELATIVE_WIRE, _coded_pieces, _effective_margin,
+    _near_pixels, dilate,
     batched_stages, chosen_crop_box, clamped_crop_box, code_crests, end_distances, wire_crop_box,
     clean_frame, cursor_mask, geodesic_distance, gray_array, ignore_mask, keep_recurring,
     localize_wire_crop, newest_recurring, piece_midpoint, recurring_pieces, relative_stages, select_wire,
@@ -232,6 +233,18 @@ class WireLocalizationTests(unittest.TestCase):
 
     def test_recurring_pieces_match_keep_recurring(self):
         self.assertRecurringMatchesReference("cpu")
+
+    def test_near_pixels_match_the_dilation(self):
+        rng = np.random.default_rng(5)
+        for shape in ((60, 80), (5, 40), (33, 7)):
+            for radius in (0, 3, 8):
+                mask = ndimage.maximum_filter(rng.random(shape) < 0.01, size=(2, 5))
+                # A piece in a corner, where the square around a pixel leaves the frame.
+                mask[0, 0] = mask[-1, -1] = True
+                ys, xs = np.divmod(np.arange(mask.size), shape[1])
+                with self.subTest(shape=shape, radius=radius):
+                    self.assertTrue(np.array_equal(_near_pixels(mask, radius, ys, xs), dilate(mask, radius)[ys, xs]))
+        self.assertFalse(_near_pixels(np.zeros((9, 9), dtype=bool), 8, np.arange(9), np.arange(9)).any())
 
     def test_newest_recurring_matches_keep_recurring(self):
         rng = np.random.default_rng(1)

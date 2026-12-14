@@ -1,5 +1,7 @@
 """Invented-input checks for the dual-detector pipeline."""
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
@@ -29,6 +31,8 @@ from guidewire.pipeline.features import METADATA_NAMES, decision_features, encod
 from guidewire.pipeline.evaluate import (
     GeometryHead, _heuristic_case, benchmark_cases, map_cases, stop_case_workers, time_inference,
 )
+from guidewire.pipeline.latency import main as latency_main
+from guidewire.pipeline.latency import overlap_matches_sequential, synthetic_case, synthetic_static_mask
 from guidewire.pipeline.nnunet_infer import (
     check_dataset_503_channels,
     fold_for_episode,
@@ -113,6 +117,33 @@ class DetectorPipelineTests(unittest.TestCase):
         for stage in ("scan", "refill", "wire_stages", "vessels", "detection", "route", "series",
                       "crop_resize", "encoder", "head"):
             self.assertIn(stage, timing["slowest_case_stage_milliseconds"])
+
+    def test_overlapped_stages_give_the_sequential_features(self):
+        torch.manual_seed(0)
+        encoder = FrameEncoder(pretrained=False).eval()
+        size = (420, 360)
+        prepare = DINOv2Preprocessor(size=518, wire_localization=True, crop_size=256)
+        prepare.static_mask = synthetic_static_mask(size)
+        for seed in range(3):
+            case = synthetic_case(seed, size)
+            with self.subTest(seed=seed):
+                self.assertTrue(overlap_matches_sequential(case, prepare, encoder, "cpu"))
+        self.assertTrue(decision_features(synthetic_case(0, size), prepare, encoder)["geometry"]["route_found"])
+        # A stage that fails on its thread fails the decision.
+        broken = dict(synthetic_case(0, size), goal_xy=None)
+        with self.assertRaises(TypeError):
+            decision_features(broken, prepare, encoder)
+
+    def test_latency_command_times_invented_frames(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            timing = latency_main(["--synthetic", "--synthetic-size", "420", "360", "--device", "cpu",
+                                   "--cases", "2", "--repeats", "1", "--warmups", "1"])
+        self.assertEqual(json.loads(printed.getvalue())["timing"]["heuristic"], timing)
+        self.assertEqual(timing["cases"], 2)
+        self.assertTrue(timing["overlap_matches_sequential"])
+        self.assertFalse(timing["missing_tip"])
+        self.assertEqual(timing["frames"], "synthetic")
 
     def test_empty_mask_is_explicit_and_uses_shared_fallback(self):
         empty = np.zeros((40, 50), dtype=bool)

@@ -159,19 +159,21 @@ def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device=
     )
 
 
-def heuristic_history_masks(history, *, static_mask=None, device="cpu", stages=None):
+def heuristic_history_masks(history, *, static_mask=None, device="cpu", stages=None, pool=None):
     """One strongest recurring or thin piece per history frame, native resolution.
 
-    ``stages`` reuses a ``history_stages`` result for the same frames.
+    ``stages`` reuses a ``history_stages`` result for the same frames. The
+    frames are searched side by side on the threads of the executor ``pool``.
     """
     if stages is None:
         stages = history_stages(history, static_mask=static_mask, device=device)
-    masks = []
-    for stage in stages:
+
+    def strongest(stage):
         source = stage["recurring"] if stage["recurring"].any() else stage["thin"]
         piece = wire.strongest_piece(source, stage["response"])
-        masks.append(np.zeros(source.shape, dtype=bool) if piece is None else piece)
-    return masks
+        return np.zeros(source.shape, dtype=bool) if piece is None else piece
+
+    return list(map(strongest, stages) if pool is None else pool.map(strongest, stages))
 
 
 def case_wire_masks(history_masks, goal_shape):

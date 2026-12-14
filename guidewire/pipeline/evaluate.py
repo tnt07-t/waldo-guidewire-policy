@@ -475,7 +475,9 @@ def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None,
 
     Every case is decided ``repeats`` times after ``warmups`` untimed
     decisions. The slowest decision bounds what this run observed, and one
-    more clocked decision of that case splits its time by stage.
+    more clocked decision of that case splits its time by stage. The clocked
+    decision runs its stages in turn, while a timed one overlaps the host
+    stages with the device ones, so the stage times add up to more than it.
     """
     def sync():
         if device == "cuda":

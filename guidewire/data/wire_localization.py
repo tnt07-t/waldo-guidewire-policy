@@ -175,14 +175,19 @@ def cursor_mask(gray, *, level, min_pixels, max_pixels, max_extent, grow, exclud
     labels, count = label_pieces(candidates[window])
     sizes = np.bincount(labels.ravel(), minlength=count + 1)
     keep = np.zeros(count + 1, dtype=bool)
-    boxes = ndimage.find_objects(labels)
     # Only blobs of a fitting size have their extent checked; noise specks are far more numerous.
-    for index in np.flatnonzero((sizes >= min_pixels) & (sizes <= max_pixels)).tolist():
-        if index == 0:
-            continue
+    fitting = np.flatnonzero((sizes[1:] >= min_pixels) & (sizes[1:] <= max_pixels)) + 1
+    if not len(fitting):
+        return out
+    boxes = ndimage.find_objects(labels)
+    for index in fitting.tolist():
         box = boxes[index - 1]
         keep[index] = max(box[0].stop - box[0].start, box[1].stop - box[1].start) <= max_extent
-    out[window] = dilate(keep[labels], grow)
+    kept = keep[labels]
+    # The grown outline stays inside the kept blobs' own bounding box grown by ``grow``.
+    inside = _bounds(kept, max(grow, 0))
+    if inside is not None:
+        out[window][inside] = dilate(kept[inside], grow)
     return out
 
 
@@ -690,17 +695,23 @@ def _crest_pieces(code, crest, *, width_range, min_length, min_elongation):
     out = np.zeros(code.shape, dtype=bool)
     if count == 0:
         return out, (np.zeros(0, dtype=np.intp),) * 2 + (np.zeros(0, dtype=labels.dtype),)
-    ys, xs = _nonzero(marked)
-    piece, depth = labels[ys, xs], crest[ys, xs]
-    if (depth == CREST_UNKNOWN).any():
+    # Only piece pixels hold a crest, so an unknown one shows in the whole frame.
+    if (crest == CREST_UNKNOWN).any():
         return None
+    labels_flat = labels.ravel()
     strong = np.zeros(count + 1, dtype=bool)
-    strong[piece[code[ys, xs] >= 2]] = True
+    strong[labels_flat[np.flatnonzero(code.ravel() >= 2)]] = True
+    # Only a piece that reaches the high level can be kept, so only those are measured.
+    flat = np.flatnonzero(marked)
+    piece = labels_flat[flat]
+    reaching = strong[piece]
+    flat, piece = flat[reaching], piece[reaching]
+    depth = crest.ravel()[flat]
     pixels = np.bincount(piece, minlength=count + 1)
     ridge = depth > 0
-    owner, depth = piece[ridge], np.sqrt(depth[ridge].astype(np.float64))
-    order = np.lexsort((depth, owner))
-    owner, depth = owner[order], depth[order]
+    # Squared distances are below 256, so one sorted key orders the ridge pixels by piece, then distance.
+    key = np.sort(piece[ridge].astype(np.int64) << 8 | depth[ridge])
+    owner, depth = key >> 8, np.sqrt((key & 255).astype(np.float64))
     crests = np.bincount(owner, minlength=count + 1)
     first = np.cumsum(crests) - crests
     found = crests > 0
@@ -713,9 +724,9 @@ def _crest_pieces(code, crest, *, width_range, min_length, min_elongation):
             & (length >= min_length) & (length / width >= min_elongation))
     keep[0] = False
     chosen = keep[piece]
-    ys, xs, piece = ys[chosen], xs[chosen], piece[chosen]
-    out[ys, xs] = True
-    return out, (ys, xs, piece)
+    flat, piece = flat[chosen], piece[chosen]
+    out.ravel()[flat] = True
+    return out, (*np.divmod(flat, code.shape[1]), piece)
 
 
 def _piece_pixels(mask):
@@ -766,10 +777,32 @@ def _coded_pieces(code, crest=None, **shape):
     return out
 
 
-def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None):
+def _near_pixels(mask, radius, ys, xs):
+    """``dilate(mask, radius)[ys, xs]`` without the dilation.
+
+    A summed-area table of the mask's bounding box counts the mask pixels in
+    the square around each (y, x); the dilation is True where one is found.
+    """
+    box = _bounds(mask)
+    if box is None:
+        return np.zeros(len(ys), dtype=bool)
+    inside = mask[box]
+    height, width = inside.shape
+    # A zero first row and column, so every square is four lookups.
+    table = np.zeros((height + 1, width + 1), dtype=np.int32)
+    np.cumsum(np.cumsum(inside, axis=0, dtype=np.int32), axis=1, out=table[1:, 1:])
+    top, bottom = (np.clip(ys + reach - box[0].start, 0, height) for reach in (-radius, radius + 1))
+    left, right = (np.clip(xs + reach - box[1].start, 0, width) for reach in (-radius, radius + 1))
+    return table[bottom, right] - table[top, right] - table[bottom, left] + table[top, left] > 0
+
+
+def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, pool=None):
     """``keep_recurring`` with the dilation and the overlap lookups batched on ``device``.
 
     ``pixels`` holds each mask's ``_piece_pixels`` when the caller has them.
+    On the CPU no mask is dilated: the pieces are sparse, so each frame's
+    overlaps are counted from a summed-area table (``_near_pixels``), on the
+    threads of the executor ``pool`` if one is given.
     """
     if pixels is None:
         pixels = [_piece_pixels(mask) for mask in masks]
@@ -777,17 +810,22 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None):
     if not any(len(ys) for ys, _, _ in pixels):
         return out
     device = torch.device(device)
-    with torch.inference_mode():
-        near = torch.from_numpy(np.stack(masks)[:, None]).to(device).float()
-        if radius > 0:
-            # Padding never wins a max, like scipy's reflected edge (it repeats window pixels).
-            size = 2 * radius + 1
-            near = F.max_pool2d(near, (1, size), stride=1, padding=(0, radius))
-            near = F.max_pool2d(near, (size, 1), stride=1, padding=(radius, 0))
-        # One lookup for the pixels of every frame: [frames, pixels].
-        ys = torch.from_numpy(np.concatenate([ys for ys, _, _ in pixels])).to(device)
-        xs = torch.from_numpy(np.concatenate([xs for _, xs, _ in pixels])).to(device)
-        hits = (near[:, 0, ys, xs] > 0).cpu().numpy()
+    # One lookup for the pixels of every frame: [frames, pixels].
+    every_y = np.concatenate([ys for ys, _, _ in pixels])
+    every_x = np.concatenate([xs for _, xs, _ in pixels])
+    if device.type == "cpu":
+        hits = np.stack(list((map if pool is None else pool.map)(
+            lambda mask: _near_pixels(np.asarray(mask, dtype=bool), radius, every_y, every_x), masks)))
+    else:
+        with torch.inference_mode():
+            near = torch.from_numpy(np.stack(masks)[:, None]).to(device).float()
+            if radius > 0:
+                # Padding never wins a max, like scipy's reflected edge (it repeats window pixels).
+                size = 2 * radius + 1
+                near = F.max_pool2d(near, (1, size), stride=1, padding=(0, radius))
+                near = F.max_pool2d(near, (size, 1), stride=1, padding=(radius, 0))
+            ys, xs = torch.from_numpy(every_y).to(device), torch.from_numpy(every_x).to(device)
+            hits = (near[:, 0, ys, xs] > 0).cpu().numpy()
     start = 0
     for index, (ys, xs, piece) in enumerate(pixels):
         stop = start + len(ys)
@@ -914,13 +952,33 @@ def clean_stages(clean, ignore, options=None, *, faint=True, pool=None):
     ``pool`` is an executor whose threads extract the frames' pieces side by
     side (scipy releases the interpreter lock); without one they run in turn.
     """
+    return piece_stages(dense_stages(clean, ignore, options, faint=faint), options,
+                        faint=faint, device=clean.device, pool=pool)
+
+
+def dense_stages(clean, ignore, options=None, *, faint=True):
+    """Device half of ``clean_stages``: numpy (responses [N,H,W], codes [N,K,H,W], crests [N,K,H,W]).
+
+    ``piece_stages`` turns them into the stages. A caller with other device
+    work for the same frames can run that while the pieces are extracted.
+    """
     o = merged_options(RELATIVE_WIRE, options)
-    kinds = _piece_kinds(o, faint)
     with torch.inference_mode(), torch_ops.exact_float32():
         response, codes = wire_codes(clean, ignore, o, faint=faint)
         crests = code_crests(codes).cpu().numpy()
         codes = codes.cpu().numpy()
         responses = response[:, 0].cpu().numpy()
+    return responses, codes, crests
+
+
+def piece_stages(dense, options=None, *, faint=True, device="cpu", pool=None):
+    """Host half of ``clean_stages``, from the ``dense_stages`` of the same options.
+
+    The recurrence lookups run on ``device``; see ``clean_stages`` for ``pool``.
+    """
+    o = merged_options(RELATIVE_WIRE, options)
+    kinds = _piece_kinds(o, faint)
+    responses, codes, crests = dense
 
     def pieces(job):
         marks, crest, (_, _, _, length, elongation) = job
@@ -941,8 +999,9 @@ def clean_stages(clean, ignore, options=None, *, faint=True, pool=None):
         [stage["thin"] for stage in stages],
         radius=o["recur_radius"],
         min_support=o["min_support"] if len(stages) > 1 else 0,
-        device=clean.device,
+        device=device,
         pixels=thin_pixels,
+        pool=pool,
     )
     for stage, mask in zip(stages, recurring):
         stage["recurring"] = mask

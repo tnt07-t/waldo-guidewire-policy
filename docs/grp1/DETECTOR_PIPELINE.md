@@ -23,7 +23,66 @@ Disk IO is excluded.
 On the heuristic path it times detection, history masks, geometry features, the wire crop, frozen ResNet-18 encoding of the cropped goal and latest frame, and a newly constructed crop+geometry head.
 That head is not the selected training checkpoint, and the geometry-transformer models are outside the timer.
 It reports the median, p95 and maximum over all timed decisions, each case's median, and a per-stage split of one more decision of the slowest case.
+That one decision runs its stages in turn, so its stage times add up to more than a timed decision, which overlaps them.
+`python -m guidewire.pipeline.latency` runs the same timer on the same cases without fitting anything.
 The timings recorded below predate this protocol: they are five repeats of one case.
+
+## Decision latency - December 14
+
+Status: not timed on Perlmutter.
+The 4,692 ms recorded below is still the newest A100 number, and it timed the path from before December 13.
+Every number in this section is from a laptop CPU, where the dense filtering that an A100 runs takes most of the time.
+They show which host work was removed, not what a decision costs on an A100.
+
+To time the current code on a GPU node, with nothing fitted:
+
+```sh
+python -m guidewire.pipeline.latency --split-position 0
+python -m guidewire.pipeline.latency --synthetic
+```
+
+The first command times the 16 validation cases that `--benchmark` times, with the same protocol, and prints the same `timing` line.
+It reads the training frames once for the static overlay mask and decodes only those 16 cases.
+The second command times invented native-size frames and needs no dataset.
+Both print `overlap_matches_sequential`, which is true when every timed case gave the same features with its stages overlapped as with them run in turn.
+
+What changed in `decision_features`:
+
+- The host stages overlap the device ones on four `stage_pool` threads.
+  The wire pieces, the detection, the history masks and the crop are worked out while the device filters the vessels.
+  The route and the frame series are worked out side by side while the device encodes the two crops.
+  The mask the route reads is built beside the frame scans.
+- The recurrence of the wire pieces is counted on the host from a summed-area table of each frame's pieces (`_near_pixels`).
+  The device lookup would have queued behind the vessel filters, and on a CPU it dilated six whole frames.
+- Frangi's `c` selects the upper tail of all eight frames in one `topk` call.
+  Before, each frame's usable pixels were gathered and sorted whole in float64.
+  The two order statistics are interpolated with `torch.quantile`'s own arithmetic, so `c` is bit for bit the same.
+- Only the wire pieces that reach the high threshold have their ridge pixels sorted, with one integer key per pixel.
+  No other piece can be kept, so the kept pieces are the same.
+- The cursor search stops when no blob has a fitting size and grows the outline only around the blobs it keeps.
+- The refill no longer copies the batch out and back while every frame is still being filled.
+- The Hessian kernels stay on the device between decisions.
+
+Nothing that a decision computes changed.
+On four synthetic native-size cases the embeddings, geometry vector, route, tip and mask equal the December 13 code bit for bit on the CPU.
+The cached `heuristic_*_v2.npz` and crop features stay valid.
+
+Laptop CPU, the same four cases: 1,930 ms median before, 1,693 ms after.
+The clocked wire stage fell from about 240 ms to about 135 ms and Frangi's `c` from 152 ms to 34 ms for eight frames.
+A case whose frames hold many near-white specks scanned in about 16 ms, down from 34 ms.
+
+What a decision still waits for, in order: the frame scans, the refill, the wire filters and their download, the vessel filters, then the slower of the route and the series, then the head.
+On the laptop the route takes about 14 ms and the series about 17 ms, most of it one shortest-path search each.
+The rest is device work that this laptop cannot time.
+The stage split of a Perlmutter run is needed to choose the next step.
+
+Not done, because each changes what a decision computes or what the timer measures:
+
+- Reusing per-frame work across decisions of one episode.
+  Five of six history frames and the goal frame repeat between consecutive decisions, so the refill, the wire filters and the vessel filters could run on two frames in place of eight.
+  The timer decides independent cases, so it would not show this, and batches of other sizes can differ in the last float digits on a GPU.
+- Half precision, TF32, a smaller frame, or a compiled encoder.
+  Each changes the features the classifier was fitted on.
 
 ## Decision latency - December 13
 

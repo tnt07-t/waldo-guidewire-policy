@@ -166,7 +166,9 @@ def smooth_fill(gray, mask, *, sigma=FILL_SIGMA, min_weight=FILL_MIN_WEIGHT):
         if not len(active):
             return out
         last = sigma >= limit
-        support, remaining, filled = source[active], todo[active], out[active]
+        # With every frame active the batch itself is worked on; nothing is copied out and back.
+        whole = len(active) == len(todo)
+        support, remaining, filled = (source, todo, out) if whole else (source[active], todo[active], out[active])
         # Likewise only the windows still holding unfilled pixels are blurred.
         for top, bottom, left, right in todo_windows(remaining.any(0)[0].cpu().numpy(),
                                                      int(TRUNCATE * sigma + 0.5)):
@@ -176,8 +178,9 @@ def smooth_fill(gray, mask, *, sigma=FILL_SIGMA, min_weight=FILL_MIN_WEIGHT):
             ready = pending & (weight > 0 if last else weight >= min_weight)
             filled[window] = torch.where(ready, smoothed / weight, filled[window])
             pending &= ~ready
-        out[active] = filled
-        todo[active] = remaining
+        if not whole:
+            out[active] = filled
+            todo[active] = remaining
         if last:
             for index in todo.flatten(1).any(1).nonzero().flatten().tolist():
                 out[index][todo[index]] = gray[index][~mask[index]].mean()
