@@ -1,5 +1,7 @@
 """Inspect wire and vessel geometry using only f6 and its native target coordinates."""
 
+from __future__ import annotations
+
 from dataclasses import dataclass
 
 import numpy as np

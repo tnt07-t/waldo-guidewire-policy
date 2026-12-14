@@ -205,16 +205,26 @@ def masked_quantile(values, valid, quantile):
     """``float(np.quantile(frame[valid], quantile))`` per [N,1,H,W] frame; 0.0 with nothing valid.
 
     The two neighbouring order statistics are found on the device and
-    interpolated by numpy itself, so each result equals numpy's bit for bit.
+    interpolated with NumPy using the fraction between those ranks.
     """
     count = len(values)
-    flat = torch.where(valid, values, torch.full_like(values, torch.inf)).reshape(count, -1)
-    ordered = flat.sort(dim=1).values
-    totals = valid.reshape(count, -1).sum(1).tolist()
+    flat = values.reshape(count, -1)
+    valid = valid.reshape(count, -1)
+    totals = valid.sum(1).tolist()
     lower = [min(max(int(np.floor(quantile * (total - 1))), 0), flat.shape[1] - 1) for total in totals]
     upper = [min(low + 1, max(total - 1, 0)) for low, total in zip(lower, totals)]
     rows = torch.arange(count, device=values.device)
-    index = torch.tensor([lower, upper], device=values.device)
+    if 0.99 <= quantile <= 1:
+        # Near the maximum, select only enough of the upper tail to reach both
+        # order statistics. Ranks are measured from each frame's last valid value.
+        last = [max(total - 1, 0) for total in totals]
+        from_top = [[end - rank for end, rank in zip(last, ranks)] for ranks in (lower, upper)]
+        tail_size = max(from_top[0]) + 1
+        ordered = flat.masked_fill(~valid, -torch.inf).topk(tail_size, dim=1).values
+        index = torch.tensor(from_top, device=values.device)
+    else:
+        ordered = flat.masked_fill(~valid, torch.inf).sort(dim=1).values
+        index = torch.tensor([lower, upper], device=values.device)
     pairs = ordered[rows, index].T.cpu().numpy()
     out = []
     for pair, low, total in zip(pairs, lower, totals):

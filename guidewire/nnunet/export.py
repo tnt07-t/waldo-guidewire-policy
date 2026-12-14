@@ -148,18 +148,22 @@ def fit_static_mask(dataset):
 
 
 def write_image_channels(frame, static, img_dir, cid, *, extra_tophat):
-    """Write native-resolution inputs using the pilot preprocessing."""
+    """Write native-resolution inputs using the Dataset 503 channel order.
+
+    Channel 0 is the cleaned grayscale frame. Channel 1, when requested, is the
+    black top-hat response scaled by the 99.9th percentile of unmasked pixels.
+    """
     gray = gray_array(frame)
     ign = ignore_mask(gray, static=static)
     cleaned = clean_frame(gray, ign)
     cleaned_u8 = np.clip(np.rint(cleaned * 255.0), 0, 255).astype(np.uint8)
-    Image.fromarray(cleaned_u8).save(img_dir / f"{cid}_0000.png")
+    Image.fromarray(cleaned_u8).save(Path(img_dir) / f"{cid}_0000.png")
 
     if extra_tophat:
         th = wire_response(cleaned, ign)
         scale = float(np.quantile(th[~ign], 0.999)) if (~ign).any() else 1.0
         th_u8 = np.clip(np.rint((th / max(scale, 1e-6)) * 255.0), 0, 255).astype(np.uint8)
-        Image.fromarray(th_u8).save(img_dir / f"{cid}_0001.png")
+        Image.fromarray(th_u8).save(Path(img_dir) / f"{cid}_0001.png")
 
 
 def export_split(
