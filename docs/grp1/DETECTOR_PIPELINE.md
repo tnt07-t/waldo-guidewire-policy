@@ -54,9 +54,35 @@ The stage times add up to 196.24 ms, more than a timed decision, because a timed
 In that run `wire_stages` held the wire filters, their download, the piece extraction and the recurrence, and `detection` held the history masks.
 The host work that follows the wire filters was the longest chain: the pieces, the detection, then the series.
 
-### Second round, not timed on Perlmutter yet
+### Second round, commit `b763fc1`
 
-These changes follow from that split.
+Timed on Perlmutter with the same command and protocol: 110.98 ms median, 126.15 ms p95 and 127.21 ms maximum per decision.
+`overlap_matches_sequential` was true.
+The slowest case, with its stages in turn, split as follows; the stage times add up to 171.79 ms.
+
+| Stage | ms |
+|---|---:|
+| scan | 8.63 |
+| refill | 25.06 |
+| wire_filters | 7.53 |
+| wire_stages | 49.86 |
+| detection | 3.62 |
+| crop_resize | 11.35 |
+| history_masks | 2.55 |
+| vessels | 25.46 |
+| goal_route | 16.49 |
+| route | 10.46 |
+| encoder | 3.08 |
+| series | 5.89 |
+| head | 1.81 |
+
+The wire filters and their download take 7.53 ms, so the device is not what the wire stage waits for.
+Extracting the pieces and counting their recurrence on the host takes 49.86 ms, more than any other stage and about two and a half times the laptop's time for noisier synthetic frames.
+Whether that is few CPUs for the worker threads or many marked pixels in the real frames is not known yet.
+The next run reports both: `host` holds the CPU and thread counts, `slowest_case_wire_counts` the pixel and piece counts per frame, and the stage is split into `wire_pieces` and `wire_recurrence`.
+The pieces are now also labelled inside the bounding box of the marked pixels when that is under half the frame.
+
+These changes follow from the first split.
 Their features equal commit `bbf3473` bit for bit on five synthetic native-size cases on the CPU.
 
 - Each host stage starts as soon as what it reads exists, where before it waited for a whole earlier stage.
@@ -72,7 +98,7 @@ Their features equal commit `bbf3473` bit for bit on five synthetic native-size 
 - The two crops are resized side by side.
 - The frame scan compares the 8-bit levels with the cursor level and makes no float copy of the frame.
 
-The clocked stages are now `scan`, `refill`, `wire_filters`, `wire_stages`, `detection`, `crop_resize`, `history_masks`, `vessels`, `goal_route`, `route`, `encoder`, `series` and `head`.
+The clocked stages of that commit are `scan`, `refill`, `wire_filters`, `wire_stages`, `detection`, `crop_resize`, `history_masks`, `vessels`, `goal_route`, `route`, `encoder`, `series` and `head`.
 `wire_filters` is the device work and its download, `wire_stages` the pieces and their recurrence, `detection` the chosen piece, and `series` what remains after `goal_route`.
 
 Laptop CPU, one synthetic case, host stages before and after this round: scan 5.2 to 3.4 ms, detection with history masks 8.1 to 2.5 ms, the search from the goal 15.5 to 12.3 ms, crop 8.2 to 4.6 ms.

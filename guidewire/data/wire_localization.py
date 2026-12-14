@@ -704,10 +704,16 @@ def _crest_pieces(code, crest, *, width_range, min_length, min_elongation):
     pixels in raster order and a number per pixel that tells its piece.
     """
     marked = code > 0
-    labels, count = label_pieces(marked)
     out = np.zeros(code.shape, dtype=bool)
-    if count == 0:
-        return out, (np.zeros(0, dtype=np.intp),) * 2 + (np.zeros(0, dtype=labels.dtype),)
+    # Pieces are numbered in raster order, which their bounding box keeps.
+    box = _bounds(marked)
+    if box is None:
+        return out, (np.zeros(0, dtype=np.intp),) * 2 + (np.zeros(0, dtype=np.int32),)
+    if 2 * (box[0].stop - box[0].start) * (box[1].stop - box[1].start) > marked.size:
+        labels, count = label_pieces(marked)
+    else:
+        labels = np.zeros(code.shape, dtype=np.int32)
+        labels[box], count = label_pieces(marked[box])
     # Only piece pixels hold a crest, so an unknown one shows in the whole frame.
     if (crest == CREST_UNKNOWN).any():
         return None
@@ -1006,10 +1012,11 @@ def response_stages(stages, responses):
     return stages
 
 
-def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=None):
+def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=None, lap=None):
     """The pieces of ``piece_stages``, which need the codes and crests but no response.
 
     A caller can extract them while the responses are still on their way from the device.
+    ``lap`` is called once the pieces are extracted, before their recurrence is counted.
     """
     o = merged_options(RELATIVE_WIRE, options)
     kinds = _piece_kinds(o, faint)
@@ -1029,6 +1036,8 @@ def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=
             if name == "thin":
                 thin_pixels.append(pixels)
         stages.append(stage)
+    if lap is not None:
+        lap()
     kept = []
     recurring = recurring_pieces(
         [stage["thin"] for stage in stages],

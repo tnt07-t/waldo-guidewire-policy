@@ -114,7 +114,7 @@ class DetectorPipelineTests(unittest.TestCase):
         self.assertGreaterEqual(timing["milliseconds_max"], timing["milliseconds_median"])
         self.assertEqual(len(timing["case_milliseconds_median"]), 3)
         self.assertIn(timing["action"], ("ADVANCE", "RETRACT"))
-        for stage in ("scan", "refill", "wire_filters", "wire_stages", "vessels", "detection", "history_masks",
+        for stage in ("scan", "refill", "wire_filters", "wire_pieces", "wire_recurrence", "vessels", "detection", "history_masks",
                       "goal_route", "route", "series", "crop_resize", "encoder", "head"):
             self.assertIn(stage, timing["slowest_case_stage_milliseconds"])
 
@@ -144,6 +144,11 @@ class DetectorPipelineTests(unittest.TestCase):
         self.assertTrue(timing["overlap_matches_sequential"])
         self.assertFalse(timing["missing_tip"])
         self.assertEqual(timing["frames"], "synthetic")
+        self.assertGreaterEqual(timing["host"]["worker_threads"], 1)
+        for name in ("marked_pixels", "strong_pixels", "marked_pieces", "thin_pixels", "recurring_pixels",
+                     "marked_box_share", "thin_box_share"):
+            self.assertEqual(len(timing["slowest_case_wire_counts"][name]), 6)
+        self.assertGreater(min(timing["slowest_case_wire_counts"]["thin_pixels"]), 0)
 
     def test_empty_mask_is_explicit_and_uses_shared_fallback(self):
         empty = np.zeros((40, 50), dtype=bool)

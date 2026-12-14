@@ -12,7 +12,10 @@ frames once for the static overlay mask and trains nothing, so it answers in
 about a minute. ``--synthetic`` times invented native-size frames instead and
 needs no dataset, which makes it runnable anywhere.
 
-Only aggregate timings are printed and nothing is written.
+Only aggregate timings and counts are printed and nothing is written.
+``host`` tells how many CPUs and threads the host stages had, and
+``slowest_case_wire_counts`` how many pixels and pieces the wire stages of
+the slowest case worked through.
 ``overlap_matches_sequential`` tells whether every timed case gave the same
 features with its host stages overlapped as with them run one after another.
 """
@@ -26,7 +29,10 @@ from PIL import Image, ImageDraw
 from scipy import ndimage
 import torch
 
+from guidewire.data import wire_localization as wire
+from guidewire.data.batch_preparation import STAGE_WORKERS, scan, worker_count
 from guidewire.data.dataset import GuidewireDataset
+from guidewire.data.image_filters.torch_ops import exact_float32, smooth_fill
 from guidewire.data.preprocessing import DINOv2Preprocessor
 from guidewire.data.wire_localization import MANUAL_BOXES, NATIVE_SIZE, SHIFT_PAD, box_mask, dilate
 from guidewire.encoders.cnn import FrameEncoder
@@ -108,6 +114,51 @@ def overlap_matches_sequential(case, prepare, encoder, device):
             and np.array_equal(overlapped["detection"].mask, sequential["detection"].mask))
 
 
+def host_threads():
+    """The CPUs this process may use and the threads the host stages get."""
+    try:
+        cpus = len(os.sched_getaffinity(0))
+    except AttributeError:
+        cpus = os.cpu_count()
+    return {"cpus": cpus, "worker_threads": worker_count(), "stage_threads": STAGE_WORKERS,
+            "torch_threads": torch.get_num_threads()}
+
+
+def wire_counts(case, prepare, device):
+    """Per history frame, how much the wire pieces of one case are extracted from; counts only.
+
+    ``marked_pixels`` reach the low threshold and ``strong_pixels`` the high
+    one, ``marked_pieces`` are their connected pieces, and ``thin_pixels`` and
+    ``recurring_pixels`` are what the shape and recurrence filters keep. The
+    two shares are the part of the frame inside the bounding box of the
+    marked and of the thin pixels.
+    """
+    frames = [scan(frame, prepare.static_mask) for frame in case["history"]]
+    with torch.inference_mode(), exact_float32():
+        gray = torch.from_numpy(np.stack([frame.levels for frame in frames]).astype(np.float32) / 255.0)
+        ignore = torch.from_numpy(np.stack([frame.ignore for frame in frames]))[:, None].to(device)
+        _response, codes = wire.wire_codes(smooth_fill(gray[:, None].to(device), ignore), ignore)
+        crests = wire.code_crests(codes).cpu().numpy()
+        codes = codes.cpu().numpy()
+    stages = wire.coded_stages(codes, crests, faint=False)
+
+    def share(mask):
+        box = wire._bounds(mask)
+        return 0.0 if box is None else round(
+            (box[0].stop - box[0].start) * (box[1].stop - box[1].start) / mask.size, 3)
+
+    marked = codes[:, 0] > 0
+    return {
+        "marked_pixels": [int(frame.sum()) for frame in marked],
+        "strong_pixels": [int((frame >= 2).sum()) for frame in codes[:, 0]],
+        "marked_pieces": [int(wire.label_pieces(frame)[1]) for frame in marked],
+        "thin_pixels": [int(stage["thin"].sum()) for stage in stages],
+        "recurring_pixels": [int(stage["recurring"].sum()) for stage in stages],
+        "marked_box_share": [share(frame) for frame in marked],
+        "thin_box_share": [share(stage["thin"]) for stage in stages],
+    }
+
+
 def parse_args(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
@@ -155,6 +206,8 @@ def main(argv=None):
     timing["overlap_matches_sequential"] = all(
         overlap_matches_sequential(case, prepare, encoder, args.device) for case in cases)
     timing["frames"] = "synthetic" if args.synthetic else f"split {args.split_position} validation"
+    timing["host"] = host_threads()
+    timing["slowest_case_wire_counts"] = wire_counts(cases[timing["slowest_case_position"]], prepare, args.device)
     print(json.dumps({"timing": {"heuristic": timing}}))
     return timing
 

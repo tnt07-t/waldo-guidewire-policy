@@ -238,8 +238,8 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
 
     def wire_pieces(codes, crests, responses):
         # Recurrence is counted on the host: a device lookup would queue behind the vessel filters.
-        stages = wire.coded_stages(codes, crests, faint=False, pool=pool)
-        lap("wire_stages")
+        stages = wire.coded_stages(codes, crests, faint=False, pool=pool, lap=lambda: lap("wire_pieces"))
+        lap("wire_recurrence")
         # The crop centers on the heuristic wire piece whichever detector steers the geometry.
         chosen = wire.select_wire(wire.response_stages(stages, responses.result()), depths)
         detection = heuristic_detection(history, depths, chosen=chosen) if wire_detector is None else None
