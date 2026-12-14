@@ -197,7 +197,7 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
     import torch
 
     from guidewire.data import wire_localization as wire
-    from guidewire.data.batch_preparation import _masks, scan, stage_pool, worker_pool
+    from guidewire.data.batch_preparation import scan_frames, stage_pool, worker_pool
     from guidewire.data.image_filters import torch_ops, vessel_enhancement
     from guidewire.diagnostics.single_frame_geometry import _fixed_overlays
     from guidewire.geometry import descriptors
@@ -216,11 +216,6 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
     if len({frame.size for frame in frames}) != 1:
         raise ValueError("All frames of a case must share one size")
     pool = worker_pool()
-    # The single-frame route masks the newest frame by the hand-marked boxes, not the fitted overlays.
-    route_mask = pool.submit(lambda: _masks(np.asarray(history[-1].convert("L")), _fixed_overlays(history[-1].size)))
-    scans = list(pool.map(lambda frame: scan(frame, prepare.static_mask), frames))
-    route_ignore = route_mask.result()
-    lap("scan")
 
     def crop_pixels(chosen):
         box = wire.chosen_crop_box(chosen, crop_size=prepare.crop_size) if prepare.wire_localization else None
@@ -255,12 +250,16 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         return found
 
     with torch.inference_mode(), torch_ops.exact_float32():
+        # Frames: goal, f1 to f6, then f6 again under the route mask. The single-frame route masks
+        # the newest frame by the hand-marked boxes, not the fitted overlays.
+        levels, ignore, host_ignore = scan_frames(
+            frames, [prepare.static_mask, _fixed_overlays(history[-1].size)],
+            [(frame, 0) for frame in range(7)] + [(6, 1)], device, pool)
+        route_ignore = host_ignore(7)
+        lap("scan")
         # The 8-bit levels become floats through a numpy table, so they equal ``gray_array``.
         table = torch.from_numpy(np.arange(256, dtype=np.float32) / 255.0).to(device)
-        levels = torch.from_numpy(np.stack([frame.levels for frame in scans])).to(device)
         gray = table[levels.long()][:, None]
-        ignore = torch.from_numpy(np.stack([frame.ignore for frame in scans] + [route_ignore])[:, None]).to(device)
-        # Frames: goal, f1 to f6, then f6 again under the route mask.
         clean = torch_ops.smooth_fill(torch.cat((gray, gray[-1:])), ignore)
         lap("refill")
         response, codes = wire.wire_codes(clean[1:7], ignore[1:7])
@@ -295,15 +294,24 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         lap("route")
         return geometry
 
-    geometry = start(route_geometry)
+    def wire_series():
+        # What the series reads of the wire alone, while the search from the goal is still running.
+        wire_maps, recurring = mask_maps(case_wire_masks(masks.result(), (goal_raw.height, goal_raw.width)),
+                                         tuple(vessel.shape), vessel.device)
+        with torch.inference_mode():
+            parts = descriptors.wire_series(wire_maps, vessel.amax(0), recurring,
+                                            np.asarray(case["goal_xy"], dtype=np.float64))
+        lap("wire_series")
+        return wire_maps, recurring, parts
+
+    geometry, wire_parts = start(route_geometry), start(wire_series)
     pixels = crop_pixels(chosen) if crop is None else crop.result()
     with torch.inference_mode():
         goal, latest = encoder(pixels.to(device)).cpu().numpy()
     lap("encoder")
-    wire_maps, recurring = mask_maps(case_wire_masks(masks.result(), (goal_raw.height, goal_raw.width)),
-                                     tuple(vessel.shape), vessel.device)
+    wire_maps, recurring, parts = wire_parts.result()
     series = derived_series(route_series(wire_maps, vessel, recurring, case["goal_xy"], depths,
-                                         case["history_offsets_s"], route=route.result()))
+                                         case["history_offsets_s"], route=route.result(), parts=parts))
     lap("series")
     geometry = geometry.result()
     vector = _combined_vector(geometry, series)

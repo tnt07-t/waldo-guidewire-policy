@@ -206,6 +206,38 @@ class BatchPreparationTests(unittest.TestCase):
         batch = prepare.prepare_batch([case["goal"]], [[]], model_history="none")
         self.assertTrue(torch.equal(batch["goal"][0], prepare.prepare_image(case["goal"])["tensor"]))
 
+    def test_scan_frames_match_scan(self):
+        rng = np.random.default_rng(8)
+        size = (140, 110)
+        statics = [None, static_overlay(size), np.zeros((size[1], size[0]), dtype=bool)]
+        images = []
+        for trial in range(6):
+            pixels = rng.integers(40, 200, (size[1], size[0])).astype(np.uint8)
+            # Near-white blobs: a cursor, one too large, one in a corner, one on the static overlay.
+            if trial > 0:
+                pixels[50:62, 60:68] = 250
+            if trial > 1:
+                pixels[20:80, 15:75] = 245
+            if trial > 2:
+                pixels[-22:-16, -24:-17] = 255
+            if trial > 3:
+                pixels[rng.random(pixels.shape) < 0.002] = 240
+            images.append(Image.fromarray(pixels).convert("RGB"))
+        rows = [(frame, base) for frame in range(len(images)) for base in range(len(statics))]
+        with torch.inference_mode():
+            levels, ignore, host = batch_preparation.scan_frames(images, statics, rows, "cpu",
+                                                                 batch_preparation.worker_pool())
+        for row, (frame, base) in enumerate(rows):
+            expected = scan(images[frame], statics[base])
+            with self.subTest(frame=frame, base=base):
+                self.assertTrue(np.array_equal(levels[frame].numpy(), expected.levels))
+                self.assertTrue(np.array_equal(ignore[row, 0].numpy(), expected.ignore))
+                self.assertTrue(np.array_equal(host(row), expected.ignore))
+        # Some frames hold a cursor and some none, so both ways ran.
+        cursors = [bool((ignore[row, 0].numpy() & ~ignore[0, 0].numpy()).any()) for row in range(0, len(rows), 3)]
+        self.assertIn(True, cursors)
+        self.assertFalse(cursors[0])
+
     def test_worker_count_is_bounded(self):
         self.assertTrue(1 <= worker_count() <= batch_preparation.MAX_WORKERS)
 

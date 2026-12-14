@@ -34,7 +34,8 @@ from guidewire.data.image_filters.torch_ops import exact_float32, smooth_fill
 from guidewire.data.pillow_resize import resize_bicubic
 from guidewire.data.preprocessing import square_layout
 from guidewire.data.wire_localization import (
-    CURSOR, EDGE_MARGIN, _effective_margin, code_crests, ignore_mask, thin_pieces, wire_codes, wire_crop_box,
+    CURSOR, EDGE_MARGIN, _effective_margin, code_crests, cursor_mask, edge_mask, ignore_mask, thin_pieces,
+    wire_codes, wire_crop_box,
 )
 
 
@@ -115,6 +116,85 @@ def _masks(levels, static_mask):
     level = _cursor_level()
     return ignore_mask(levels, static=static_mask, margin=margin,
                        cursor=None if level is None else {**CURSOR, "level": level})
+
+
+_BASES = {}
+
+
+def _base(static_mask, shape, device):
+    """(array, tensor) of the ignore mask without the cursor: the frame edge and ``static_mask``.
+
+    Both are kept per static mask and device, so a mask must not be edited in
+    place once frames were scanned with it. The array is read-only.
+    """
+    key = (id(static_mask), shape, str(device))
+    held = _BASES.get(key)
+    if held is None or held[0] is not static_mask:
+        array = edge_mask(shape, _effective_margin(shape, EDGE_MARGIN))
+        if static_mask is not None:
+            if static_mask.shape != shape:
+                raise ValueError("static mask size must match the frame")
+            array |= static_mask
+        # Built outside inference mode, so any later caller may use the kept tensor.
+        with torch.inference_mode(False):
+            tensor = torch.from_numpy(array).to(device).clone()
+        array.setflags(write=False)
+        if len(_BASES) >= 8:
+            _BASES.clear()
+        held = _BASES[key] = (static_mask, array, tensor)
+    return held[1], held[2]
+
+
+def scan_frames(images, static_masks, rows, device, pool):
+    """``scan`` of same-sized frames with the pixel passes on ``device``.
+
+    ``rows`` pairs a position in ``images`` with one in ``static_masks``.
+    Returns the uint8 levels [F,H,W] of the images, the bool ignore masks
+    [R,1,H,W] of the rows, both on ``device``, and ``host(row)``, which gives
+    one row's ignore mask as a read-only numpy array. The masks equal
+    ``scan``'s. The edge and the static overlays are kept on the device, and
+    the device finds where each frame holds near-white pixels, so the host
+    only labels the cursor candidates inside that window.
+    """
+    arrays = list(pool.map(lambda image: np.asarray(image.convert("L")), images))
+    shape = arrays[0].shape
+    height, width = shape
+    levels = torch.from_numpy(np.stack(arrays)).to(device)
+    bases = [_base(mask, shape, device) for mask in static_masks]
+    ignore = torch.stack([bases[base][1] for _, base in rows])
+    patches = [None] * len(rows)
+    level = _cursor_level()
+    if level is not None:
+        frames = torch.tensor([frame for frame, _ in rows], device=device)
+        candidates = (levels[frames] >= level) & ~ignore
+        in_rows, in_cols = candidates.any(2).int(), candidates.any(1).int()
+        # Per row: whether it holds candidates, then their first and last row and column.
+        found = torch.stack((in_rows.amax(1), in_rows.argmax(1), height - in_rows.flip(1).argmax(1),
+                             in_cols.argmax(1), width - in_cols.flip(1).argmax(1)), 1).tolist()
+        grow = max(CURSOR["grow"], 0)
+        for row, (any_found, top, bottom, left, right) in enumerate(found):
+            if not any_found:
+                continue
+            # The cursor and its grown outline stay inside the candidates' bounding box grown by ``grow``.
+            window = (slice(max(top - grow, 0), min(bottom + grow, height)),
+                      slice(max(left - grow, 0), min(right + grow, width)))
+            frame, base = rows[row]
+            patch = cursor_mask(arrays[frame][window], exclude=bases[base][0][window],
+                                **{**CURSOR, "level": level})
+            if patch.any():
+                ignore[row][window] |= torch.from_numpy(patch).to(device)
+                patches[row] = (window, patch)
+
+    def host(row):
+        array = bases[rows[row][1]][0]
+        if patches[row] is not None:
+            window, patch = patches[row]
+            array = array.copy()
+            array[window] |= patch
+            array.setflags(write=False)
+        return array
+
+    return levels, ignore[:, None], host
 
 
 def scan(image, static_mask=None, *, masks=True):

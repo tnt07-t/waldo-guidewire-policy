@@ -115,7 +115,7 @@ class DetectorPipelineTests(unittest.TestCase):
         self.assertEqual(len(timing["case_milliseconds_median"]), 3)
         self.assertIn(timing["action"], ("ADVANCE", "RETRACT"))
         for stage in ("scan", "refill", "wire_filters", "wire_pieces", "wire_recurrence", "vessels", "detection", "history_masks",
-                      "goal_route", "route", "series", "crop_resize", "encoder", "head"):
+                      "goal_route", "route", "wire_series", "series", "crop_resize", "encoder", "head"):
             self.assertIn(stage, timing["slowest_case_stage_milliseconds"])
 
     def test_overlapped_stages_give_the_sequential_features(self):
@@ -131,7 +131,7 @@ class DetectorPipelineTests(unittest.TestCase):
         self.assertTrue(decision_features(synthetic_case(0, size), prepare, encoder)["geometry"]["route_found"])
         # A stage that fails on its thread fails the decision.
         broken = dict(synthetic_case(0, size), goal_xy=None)
-        with self.assertRaises((TypeError, ValueError)):
+        with self.assertRaises((TypeError, ValueError, IndexError)):
             decision_features(broken, prepare, encoder)
 
     def test_latency_command_times_invented_frames(self):

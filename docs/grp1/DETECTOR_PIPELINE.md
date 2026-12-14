@@ -82,6 +82,33 @@ Whether that is few CPUs for the worker threads or many marked pixels in the rea
 The next run reports both: `host` holds the CPU and thread counts, `slowest_case_wire_counts` the pixel and piece counts per frame, and the stage is split into `wire_pieces` and `wire_recurrence`.
 The pieces are now also labelled inside the bounding box of the marked pixels when that is under half the frame.
 
+### Third round, commit `c3718c7`, and what followed
+
+Timed on Perlmutter with 32 CPUs: 113.21 ms median, 130.79 ms p95 and 134.45 ms maximum, the same as the second round within run-to-run spread.
+That commit only added the counts and the finer split.
+The slowest case split into scan 9.41, refill 25.72, wire_filters 7.53, wire_pieces 12.75, wire_recurrence 32.42, detection 3.21, crop_resize 7.63, history_masks 2.09, vessels 25.40, goal_route 15.88, route 2.59, encoder 3.00, series 6.69 and head 2.02 ms.
+
+Its history frames held 154,541 to 188,646 marked pixels in 10,766 to 11,180 pieces, of which 31,532 to 50,472 pixels per frame were kept as thin pieces, spread over 87% to 94% of the frame.
+So the recurrence, at 32.42 ms, read about 240,000 pixels in each of six frame-sized tables, and the worker threads were not short of CPUs.
+The frame scans took 9.41 ms on 32 CPUs, about what they take one after another: their many short numpy calls hand the interpreter lock back and forth.
+
+Changes that followed, not timed on Perlmutter yet.
+Their features equal commit `c3718c7` bit for bit on six synthetic native-size cases on the CPU.
+
+- The recurrence dilates each frame's thin pieces by OR-ing four shifted copies along each axis (`_dilated`), and each frame reads the other frames' dilations at its own pixels, frame by frame on the worker threads.
+  The summed-area tables and their four lookups per pixel are gone.
+- The frame scan runs its pixel passes on the device (`scan_frames`).
+  The edge and the static overlays stay on the device between decisions, and the device reports where each frame holds near-white pixels, so the host labels cursor candidates only inside that window.
+  The worker threads now only convert the frames to gray, one call each.
+- What the series reads of the wire alone (`wire_series`) is worked out while the search from the goal is still running, so little is left after it.
+
+Laptop CPU, one synthetic case: recurrence 10.1 to 4.0 ms, and the series work left after the search from the goal 4.2 to 0.8 ms.
+The scan cannot be judged on the laptop, where its device passes run on the CPU.
+
+After these, the longest chain should be the device one: scan, refill, wire filters, vessel filters, then the search from the goal.
+
+### Second round, in detail
+
 These changes follow from the first split.
 Their features equal commit `bbf3473` bit for bit on five synthetic native-size cases on the CPU.
 

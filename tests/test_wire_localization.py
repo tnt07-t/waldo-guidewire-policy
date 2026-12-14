@@ -1,5 +1,6 @@
 """Invented-history checks for the batched notebook 08 wire localization."""
 
+from concurrent.futures import ThreadPoolExecutor
 import heapq
 import math
 import unittest
@@ -11,7 +12,7 @@ import torch
 
 from guidewire.data.wire_localization import (
     CREST_UNKNOWN, CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, RELATIVE_WIRE, _coded_pieces, _effective_margin,
-    _near_pixels, _piece_pixels, dilate, strongest_piece,
+    _dilated, _piece_pixels, dilate, strongest_piece,
     batched_stages, chosen_crop_box, clamped_crop_box, code_crests, end_distances, wire_crop_box,
     clean_frame, cursor_mask, geodesic_distance, gray_array, ignore_mask, keep_recurring,
     localize_wire_crop, newest_recurring, piece_midpoint, recurring_pieces, relative_stages, select_wire,
@@ -254,17 +255,28 @@ class WireLocalizationTests(unittest.TestCase):
                 self.assertTrue(np.array_equal(strongest_piece(mask, response, _piece_pixels(mask)),
                                                strongest_piece(mask, response)))
 
-    def test_near_pixels_match_the_dilation(self):
+    def test_shifted_dilation_matches_the_maximum_filter(self):
         rng = np.random.default_rng(5)
-        for shape in ((60, 80), (5, 40), (33, 7)):
-            for radius in (0, 3, 8):
-                mask = ndimage.maximum_filter(rng.random(shape) < 0.01, size=(2, 5))
-                # A piece in a corner, where the square around a pixel leaves the frame.
+        for shape in ((60, 80), (5, 40), (33, 7), (1, 1)):
+            for radius in (0, 1, 3, 5, 8, 11):
+                mask = rng.random(shape) < 0.01
+                # Pieces in the corners, where the square around a pixel leaves the frame.
                 mask[0, 0] = mask[-1, -1] = True
-                ys, xs = np.divmod(np.arange(mask.size), shape[1])
                 with self.subTest(shape=shape, radius=radius):
-                    self.assertTrue(np.array_equal(_near_pixels(mask, radius, ys, xs), dilate(mask, radius)[ys, xs]))
-        self.assertFalse(_near_pixels(np.zeros((9, 9), dtype=bool), 8, np.arange(9), np.arange(9)).any())
+                    self.assertTrue(np.array_equal(_dilated(mask, radius), dilate(mask, radius)))
+        self.assertFalse(_dilated(np.zeros((9, 9), dtype=bool), 8).any())
+
+    def test_recurring_pieces_on_pool_threads_match(self):
+        rng = np.random.default_rng(6)
+        masks = [ndimage.maximum_filter(rng.random((60, 80)) < 0.01, size=(2, 5)) for _ in range(6)]
+        expected = keep_recurring(masks, radius=8, min_support=1)
+        kept = []
+        with ThreadPoolExecutor(3) as pool:
+            actual = recurring_pieces(masks, radius=8, min_support=1, pool=pool, kept=kept)
+        for mask, reference, (ys, xs, _) in zip(actual, expected, kept):
+            self.assertTrue(np.array_equal(mask, reference))
+            self.assertEqual(len(ys), int(reference.sum()))
+            self.assertTrue(reference[ys, xs].all())
 
     def test_newest_recurring_matches_keep_recurring(self):
         rng = np.random.default_rng(1)

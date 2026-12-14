@@ -796,23 +796,24 @@ def _coded_pieces(code, crest=None, **shape):
     return out
 
 
-def _near_pixels(mask, radius, ys, xs):
-    """``dilate(mask, radius)[ys, xs]`` without the dilation.
+def _dilated(mask, radius):
+    """``dilate(mask, radius)`` from a few shifted copies of the mask OR-ed together.
 
-    A summed-area table of the mask's bounding box counts the mask pixels in
-    the square around each (y, x); the dilation is True where one is found.
+    A shift by 1, 2, 4, ... pixels each way doubles the reach, so a radius of
+    8 takes four shifts along each axis. What a shift moves past the frame
+    edge is dropped, as the square of the dilation is clipped there.
     """
-    box = _bounds(mask)
-    if box is None:
-        return np.zeros(len(ys), dtype=bool)
-    inside = mask[box]
-    height, width = inside.shape
-    # A zero first row and column, so every square is four lookups.
-    table = np.zeros((height + 1, width + 1), dtype=np.int32)
-    np.cumsum(np.cumsum(inside, axis=0, dtype=np.int32), axis=1, out=table[1:, 1:])
-    top, bottom = (np.clip(ys + reach - box[0].start, 0, height) for reach in (-radius, radius + 1))
-    left, right = (np.clip(xs + reach - box[1].start, 0, width) for reach in (-radius, radius + 1))
-    return table[bottom, right] - table[top, right] - table[bottom, left] + table[top, left] > 0
+    out = np.array(mask, dtype=bool)
+    for axis in (0, 1):
+        left, step = radius, 1
+        while left > 0:
+            shift = min(step, left)
+            ahead = (slice(shift, None),) if axis == 0 else (slice(None), slice(shift, None))
+            behind = (slice(None, -shift),) if axis == 0 else (slice(None), slice(None, -shift))
+            out[ahead] |= out[behind]
+            out[behind] |= out[ahead]
+            left, step = left - shift, 2 * step
+    return out
 
 
 def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, pool=None, kept=None):
@@ -820,9 +821,9 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, p
 
     ``pixels`` holds each mask's ``_piece_pixels`` when the caller has them.
     A list given as ``kept`` receives the ``_piece_pixels`` of each returned mask.
-    On the CPU no mask is dilated: the pieces are sparse, so each frame's
-    overlaps are counted from a summed-area table (``_near_pixels``), on the
-    threads of the executor ``pool`` if one is given.
+    On the CPU the masks are dilated by ``_dilated`` and each frame reads the
+    other frames' dilations at its own pixels, frame by frame on the threads
+    of the executor ``pool`` if one is given.
     """
     if pixels is None:
         pixels = [_piece_pixels(mask) for mask in masks]
@@ -832,12 +833,16 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, p
     if not any(len(ys) for ys, _, _ in pixels):
         return out
     device = torch.device(device)
-    # One lookup for the pixels of every frame: [frames, pixels].
-    every_y = np.concatenate([ys for ys, _, _ in pixels])
-    every_x = np.concatenate([xs for _, xs, _ in pixels])
+    run = map if pool is None else pool.map
     if device.type == "cpu":
-        hits = np.stack(list((map if pool is None else pool.map)(
-            lambda mask: _near_pixels(np.asarray(mask, dtype=bool), radius, every_y, every_x), masks)))
+        near = list(run(lambda mask: _dilated(mask, radius).ravel(), masks))
+        width = out[0].shape[1]
+
+        def overlaps(index):
+            """Per other frame, which of this frame's pixels lie in that frame's dilation."""
+            ys, xs, _ = pixels[index]
+            flat = ys * width + xs
+            return [dilated[flat] for other, dilated in enumerate(near) if other != index]
     else:
         with torch.inference_mode():
             near = torch.from_numpy(np.stack(masks)[:, None]).to(device).float()
@@ -846,26 +851,33 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, p
                 size = 2 * radius + 1
                 near = F.max_pool2d(near, (1, size), stride=1, padding=(0, radius))
                 near = F.max_pool2d(near, (size, 1), stride=1, padding=(radius, 0))
-            ys, xs = torch.from_numpy(every_y).to(device), torch.from_numpy(every_x).to(device)
+            # One lookup for the pixels of every frame: [frames, pixels].
+            ys = torch.from_numpy(np.concatenate([ys for ys, _, _ in pixels])).to(device)
+            xs = torch.from_numpy(np.concatenate([xs for _, xs, _ in pixels])).to(device)
             hits = (near[:, 0, ys, xs] > 0).cpu().numpy()
-    start = 0
-    for index, (ys, xs, piece) in enumerate(pixels):
-        stop = start + len(ys)
-        if stop > start:
-            count = int(piece.max())
-            sizes = np.bincount(piece, minlength=count + 1)
-            support = np.zeros(count + 1, dtype=np.int64)
-            for other_index, other in enumerate(hits[:, start:stop]):
-                if other_index != index:
-                    support += 2 * np.bincount(piece[other], minlength=count + 1) >= sizes
-            keep = support >= min_support
-            keep[0] = False
-            chosen = keep[piece]
-            ys, xs, piece = ys[chosen], xs[chosen], piece[chosen]
-            out[index][ys, xs] = True
-            if kept is not None:
-                kept[index] = (ys, xs, piece)
-        start = stop
+        starts = np.cumsum([0] + [len(ys) for ys, _, _ in pixels])
+
+        def overlaps(index):
+            return [row[starts[index]:starts[index + 1]] for other, row in enumerate(hits) if other != index]
+
+    def recur(index):
+        ys, xs, piece = pixels[index]
+        if not len(ys):
+            return
+        count = int(piece.max())
+        sizes = np.bincount(piece, minlength=count + 1)
+        support = np.zeros(count + 1, dtype=np.int64)
+        for other in overlaps(index):
+            support += 2 * np.bincount(piece[other], minlength=count + 1) >= sizes
+        keep = support >= min_support
+        keep[0] = False
+        chosen = keep[piece]
+        ys, xs, piece = ys[chosen], xs[chosen], piece[chosen]
+        out[index][ys, xs] = True
+        if kept is not None:
+            kept[index] = (ys, xs, piece)
+
+    list(run(recur, range(len(masks))))
     return out
 
 

@@ -95,24 +95,33 @@ def fill_missing(values, found, fallback):
     return values
 
 
-def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time):
-    """[6, len(SERIES)] per history frame; missing-wire frames are filled and flagged."""
-    route, distance, found = [], [], []
+def wire_series(wire, roadmap, recurring, goal_xy):
+    """(points, distance, on_vessel): what ``frame_series`` reads of the wire without the goal field.
+
+    Per history frame: the wire's (x, y) pixels, its straight distance to the
+    goal (NaN without a wire) and the share of its response on the roadmap.
+    A caller may work these out while the along-vessel search is still running.
+    """
+    points, distance = [], []
     for mask in recurring[1:]:
         ys, xs = mask_pixels(mask)
-        found.append(len(ys) > 0)
-        if len(ys):
-            points = np.stack((xs, ys), 1)
-            route.append(sample_coarse(goal_field, points, GOAL_FACTOR).min())
-            distance.append(np.hypot(xs - goal_xy[0], ys - goal_xy[1]).min())
-        else:
-            route.append(np.nan)
-            distance.append(np.nan)
-    found = np.asarray(found)
-    far = float(np.quantile(goal_field[np.isfinite(goal_field)], 0.95))
-    diagonal = float(np.hypot(*recurring.shape[1:]))
+        points.append(np.stack((xs, ys), 1))
+        distance.append(np.hypot(xs - goal_xy[0], ys - goal_xy[1]).min() if len(ys) else np.nan)
     history = wire[1:]
     on_vessel = ((history * roadmap).sum((1, 2)) / history.sum((1, 2)).clamp_min(1e-6)).cpu().numpy()
+    return points, distance, on_vessel
+
+
+def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time, *, parts=None):
+    """[6, len(SERIES)] per history frame; missing-wire frames are filled and flagged.
+
+    ``parts`` is the ``wire_series`` of the same maps when the caller has it.
+    """
+    points, distance, on_vessel = parts if parts is not None else wire_series(wire, roadmap, recurring, goal_xy)
+    found = np.asarray([len(frame) > 0 for frame in points])
+    route = [sample_coarse(goal_field, frame, GOAL_FACTOR).min() if len(frame) else np.nan for frame in points]
+    far = float(np.quantile(goal_field[np.isfinite(goal_field)], 0.95))
+    diagonal = float(np.hypot(*recurring.shape[1:]))
     return np.stack((
         np.asarray(depth, dtype=np.float64),
         np.asarray(time, dtype=np.float64),
@@ -153,18 +162,18 @@ def goal_route(vessel, goal_xy):
         return roadmap, along_vessel(roadmap, np.asarray(goal_xy, dtype=np.float64)[None], GOAL_FACTOR)[0]
 
 
-def route_series(wire, vessel, recurring, goal_xy, depth, time, *, route=None):
+def route_series(wire, vessel, recurring, goal_xy, depth, time, *, route=None, parts=None):
     """``case_geometry``'s ``series`` [6, 6] alone, from ``frame_maps`` results.
 
     It costs one along-vessel search from the goal; the patch descriptors and
     the pairwise patch distances, which the series never reads, are skipped.
-    ``route`` is the ``goal_route`` of ``vessel`` and ``goal_xy`` when the
-    caller has it.
+    ``route`` is the ``goal_route`` of ``vessel`` and ``goal_xy``, and
+    ``parts`` the ``wire_series`` of the maps, when the caller has them.
     """
     goal = np.asarray(goal_xy, dtype=np.float64)
     roadmap, goal_field = route if route is not None else goal_route(vessel, goal_xy)
     with torch.inference_mode():
-        return frame_series(wire, roadmap, recurring, goal_field, goal, depth, time)
+        return frame_series(wire, roadmap, recurring, goal_field, goal, depth, time, parts=parts)
 
 
 def case_series(images, goal_xy, depth, time, *, static_mask=None, device="cpu",
