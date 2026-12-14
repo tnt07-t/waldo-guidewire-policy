@@ -82,6 +82,21 @@ Whether that is few CPUs for the worker threads or many marked pixels in the rea
 The next run reports both: `host` holds the CPU and thread counts, `slowest_case_wire_counts` the pixel and piece counts per frame, and the stage is split into `wire_pieces` and `wire_recurrence`.
 The pieces are now also labelled inside the bounding box of the marked pixels when that is under half the frame.
 
+### Fourth round, commit `91421aa`, and what followed
+
+Timed on Perlmutter with 32 CPUs: 97.49 ms median, 121.87 ms p95 and 125.71 ms maximum per decision.
+`overlap_matches_sequential` was true.
+The slowest case, position 5, split into scan 39.16, refill 26.87, wire_filters 7.89, wire_pieces 13.72, wire_recurrence 9.16, detection 5.32, crop_resize 11.22, history_masks 1.86, vessels 26.80, goal_route 17.64, route 10.01, wire_series 4.24, encoder 3.02, series 1.18 and head 0.58 ms.
+Its history frames held 52,827 to 146,981 marked pixels and 11,156 to 28,215 thin pixels.
+
+The recurrence fell from 32.42 to 9.16 ms and the series after the search from the goal from 6.69 to 1.18 ms.
+The scan rose from 9.41 to 39.16 ms.
+`scan_frames` labelled the cursor candidates of its eight rows one after another on the calling thread, where `scan` had labelled each frame on its own worker thread.
+The device chain, scan, refill, wire filters, vessels, the search from the goal and the series, adds up to 118.74 ms, close to the case's 125.31 ms median, so the scan sits on the longest chain.
+
+Change that followed, not timed on Perlmutter yet: `scan_frames` labels the rows on the worker threads, side by side.
+The masks are the same, since each row reads only its own frame and static overlay.
+
 ### Third round, commit `c3718c7`, and what followed
 
 Timed on Perlmutter with 32 CPUs: 113.21 ms median, 130.79 ms p95 and 134.45 ms maximum, the same as the second round within run-to-run spread.

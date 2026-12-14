@@ -172,18 +172,21 @@ def scan_frames(images, static_masks, rows, device, pool):
         found = torch.stack((in_rows.amax(1), in_rows.argmax(1), height - in_rows.flip(1).argmax(1),
                              in_cols.argmax(1), width - in_cols.flip(1).argmax(1)), 1).tolist()
         grow = max(CURSOR["grow"], 0)
-        for row, (any_found, top, bottom, left, right) in enumerate(found):
-            if not any_found:
-                continue
-            # The cursor and its grown outline stay inside the candidates' bounding box grown by ``grow``.
-            window = (slice(max(top - grow, 0), min(bottom + grow, height)),
-                      slice(max(left - grow, 0), min(right + grow, width)))
+        # The cursor and its grown outline stay inside the candidates' bounding box grown by ``grow``.
+        windows = {row: (slice(max(top - grow, 0), min(bottom + grow, height)),
+                         slice(max(left - grow, 0), min(right + grow, width)))
+                   for row, (any_found, top, bottom, left, right) in enumerate(found) if any_found}
+
+        def label(row):
             frame, base = rows[row]
-            patch = cursor_mask(arrays[frame][window], exclude=bases[base][0][window],
-                                **{**CURSOR, "level": level})
+            window = windows[row]
+            return cursor_mask(arrays[frame][window], exclude=bases[base][0][window], **{**CURSOR, "level": level})
+
+        # Each row's labelling reads only its own frame, so the rows are labelled side by side.
+        for row, patch in zip(windows, pool.map(label, windows)):
             if patch.any():
-                ignore[row][window] |= torch.from_numpy(patch).to(device)
-                patches[row] = (window, patch)
+                ignore[row][windows[row]] |= torch.from_numpy(patch).to(device)
+                patches[row] = (windows[row], patch)
 
     def host(row):
         array = bases[rows[row][1]][0]
