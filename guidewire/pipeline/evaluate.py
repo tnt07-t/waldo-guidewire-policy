@@ -38,10 +38,11 @@ from guidewire.pipeline.detect import (
 from guidewire.pipeline.features import (
     GEOMETRY_NAMES,
     METADATA_NAMES,
+    StageClock,
     build_crop_preprocessor,
     case_geometry_features,
+    decision_features,
     encode_crop_batch,
-    encode_crop_case,
     metadata_vector,
     transformer_inputs,
 )
@@ -448,48 +449,72 @@ def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epoch
     }
 
 
-def time_inference(case, prepare, encoder, detection_fn, head, device, repeats=5):
-    """Batch-one latency; disk IO excluded after the case is in memory."""
+def decide(case, prepare, encoder, head, device, *, wire_detector=None, clock=None):
+    """One batch-one decision from an in-memory case: ``(action, features)``, action 1 for ADVANCE."""
+    features = decision_features(case, prepare, encoder, device, wire_detector=wire_detector, clock=clock)
+    metadata_values = metadata_vector(case)
+    history = torch.tensor(features["latest"], dtype=torch.float32, device=device).view(1, 1, -1).expand(1, 6, -1)
+    goal = torch.tensor(features["goal"], dtype=torch.float32, device=device).view(1, -1)
+    meta = torch.tensor(metadata_values, dtype=torch.float32, device=device)
+    metadata = torch.stack((meta[:6], meta[6:]), -1).view(1, 6, 2)
+    extra = None
+    if head.extra_dim:
+        extra = torch.tensor(
+            np.concatenate([features["vector"], metadata_values]),
+            dtype=torch.float32, device=device,
+        ).view(1, -1)
+    with torch.inference_mode():
+        action = int(head(history, goal, metadata, extra).argmax(-1).item())
+    if clock is not None:
+        clock.lap("head")
+    return action, features
+
+
+def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None, repeats=3, warmups=2):
+    """Batch-one latency over ``cases``; disk IO excluded, each case being in memory.
+
+    Every case is decided ``repeats`` times after ``warmups`` untimed
+    decisions. The slowest decision bounds what this run observed, and one
+    more clocked decision of that case splits its time by stage.
+    """
     def sync():
         if device == "cuda":
             torch.cuda.synchronize()
 
-    def once():
+    def once(case):
         sync()
         start = time.perf_counter()
-        detection, history_masks = detection_fn(case)
-        geometry, vector = case_geometry_features(
-            case, detection, history_masks=history_masks, static_mask=prepare.static_mask, device=device
-        )
-        goal, latest = encode_crop_case(case, prepare, encoder, device)
-        history = torch.tensor(latest, dtype=torch.float32, device=device).view(1, 1, -1).expand(1, 6, -1)
-        goal_t = torch.tensor(goal, dtype=torch.float32, device=device).view(1, -1)
-        meta = torch.tensor(metadata_vector(case), dtype=torch.float32, device=device)
-        metadata = torch.stack((meta[:6], meta[6:]), -1).view(1, 6, 2)
-        extra = None
-        if head.extra_dim:
-            extra = torch.tensor(
-                np.concatenate([vector, metadata_vector(case)]),
-                dtype=torch.float32, device=device,
-            ).view(1, -1)
-        with torch.inference_mode():
-            logits = head(history, goal_t, metadata, extra)
-            action = int(logits.argmax(-1).item())
+        action, features = decide(case, prepare, encoder, head, device, wire_detector=wire_detector)
         sync()
-        return (time.perf_counter() - start) * 1000.0, action, geometry
+        return (time.perf_counter() - start) * 1000.0, action, features
 
-    for _ in range(2):
-        once()
-    values = [once()[0] for _ in range(repeats)]
-    _ms, action, geometry = once()
+    for _ in range(warmups):
+        once(cases[0])
+    values = np.asarray([[once(case)[0] for _ in range(repeats)] for case in cases])
+    slowest = int(values.max(1).argmax())
+    clock = StageClock(device)
+    clock.start()
+    decide(cases[slowest], prepare, encoder, head, device, wire_detector=wire_detector, clock=clock)
+    _ms, action, features = once(cases[0])
     return {
+        "cases": len(cases),
         "repeats": repeats,
+        "warmups": warmups,
         "milliseconds_median": float(np.median(values)),
         "milliseconds_p95": float(np.percentile(values, 95)),
+        "milliseconds_max": float(values.max()),
+        "case_milliseconds_median": [float(value) for value in np.median(values, 1)],
+        "slowest_case_position": slowest,
+        "slowest_case_stage_milliseconds": {name: round(value, 2) for name, value in clock.stages.items()},
         "action": "ADVANCE" if action == 1 else "RETRACT",
-        "missing_tip": bool(geometry["missing_tip"]),
+        "missing_tip": bool(features["geometry"]["missing_tip"]),
         "note": "Latency is contextual only; no one-second cutoff is applied",
     }
+
+
+def benchmark_cases(cases, count=16):
+    """Up to ``count`` cases spread evenly over ``cases``, the first one included."""
+    return [cases[int(index)] for index in np.linspace(0, len(cases) - 1, min(count, len(cases)), dtype=int)]
 
 
 def _transformer_cache(cases, history_masks, prepare, encoder, static_mask, device):
@@ -701,6 +726,7 @@ def main(argv=None):
     timing = None
     if args.benchmark and val_cases:
         head = GeometryHead(extra_dim=len(GEOMETRY_NAMES) + len(METADATA_NAMES)).to(args.device).eval()
+        timed_cases = benchmark_cases(val_cases)
         if args.wire_detector == "nnunet" or args.compare:
             folds = available_folds(model_folder)
             fold = folds[0]
@@ -711,16 +737,11 @@ def main(argv=None):
                 )
                 history_masks = masks[case_stem(case["case_id"])]
                 return nnunet_detection(history_masks[-1]), history_masks
-            timing = {"nnunet": time_inference(val_cases[0], prepare, encoder, detect_nn, head, args.device)}
+            timing = {"nnunet": time_inference(timed_cases, prepare, encoder, head, args.device,
+                                               wire_detector=detect_nn)}
         if args.wire_detector == "heuristic" or args.compare:
-            def detect_h(case):
-                stages = history_stages(case["history"], static_mask=prepare.static_mask, device=args.device)
-                detection = heuristic_detection(case["history"], case["depth_relative_mm"], stages=stages)
-                return detection, heuristic_history_masks(case["history"], stages=stages)
             timing = timing or {}
-            timing["heuristic"] = time_inference(
-                val_cases[0], prepare, encoder, detect_h, head, args.device
-            )
+            timing["heuristic"] = time_inference(timed_cases, prepare, encoder, head, args.device)
 
     transformer = None
     if args.geometry_transformer:
@@ -836,3 +857,5 @@ def main(argv=None):
         )
     (output_dir / "summary.md").write_text("\n".join(lines) + "\n")
     print(json.dumps({name: arm["validation_balanced_accuracy_mean"] for name, arm in arms.items()}))
+    if timing:
+        print(json.dumps({"timing": timing}))

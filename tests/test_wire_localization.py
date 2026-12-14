@@ -10,7 +10,8 @@ from scipy import ndimage
 import torch
 
 from guidewire.data.wire_localization import (
-    CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, _effective_margin, batched_stages, clamped_crop_box,
+    CREST_UNKNOWN, CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, RELATIVE_WIRE, _coded_pieces, _effective_margin,
+    batched_stages, chosen_crop_box, clamped_crop_box, code_crests, end_distances, wire_crop_box,
     clean_frame, cursor_mask, geodesic_distance, gray_array, ignore_mask, keep_recurring,
     localize_wire_crop, newest_recurring, piece_midpoint, recurring_pieces, relative_stages, select_wire,
 )
@@ -245,6 +246,44 @@ class WireLocalizationTests(unittest.TestCase):
                         self.assertTrue(np.array_equal(actual, expected))
         empty = [np.zeros((9, 9), dtype=bool)] * 3
         self.assertFalse(newest_recurring(empty, radius=8, min_support=1).any())
+
+    def test_crest_pieces_match_the_distance_transform(self):
+        rng = np.random.default_rng(3)
+        shape = dict(width_range=RELATIVE_WIRE["width_range"], min_length=RELATIVE_WIRE["min_length"],
+                     min_elongation=RELATIVE_WIRE["min_elongation"])
+        fallbacks = 0
+        for trial in range(40):
+            size = (int(rng.integers(8, 90)), int(rng.integers(8, 90)))
+            # Thin lines of mixed widths; some trials add a blob too thick for the search window.
+            low = np.zeros(size, dtype=bool)
+            for _ in range(int(rng.integers(1, 6))):
+                start = (int(rng.integers(0, size[1])), int(rng.integers(0, size[0])))
+                end = (int(rng.integers(0, size[1])), int(rng.integers(0, size[0])))
+                low |= ndimage.maximum_filter(dark_line(size, start, end), size=int(rng.integers(1, 5)))
+            if trial % 4 == 0:
+                low[2:16, 3:20] = True
+            code = low.astype(np.uint8) + (low & (rng.random(size) < 0.2))
+            crest = code_crests(torch.from_numpy(code)[None, None])[0, 0].numpy()
+            fallbacks += int((crest == CREST_UNKNOWN).any())
+            with self.subTest(trial=trial):
+                self.assertTrue(np.array_equal(_coded_pieces(code, crest, **shape), _coded_pieces(code, **shape)))
+        # Both the sorted-pixel path and the scipy fallback ran.
+        self.assertTrue(0 < fallbacks < 40)
+
+    def test_chosen_crop_box_matches_wire_crop_box(self):
+        for name, history, static, crop in cases():
+            with self.subTest(case=name):
+                stages = batched_stages(*frame_inputs(history, static), faint=False)
+                chosen = select_wire(stages, DEPTHS[-len(history):])
+                expected = wire_crop_box([stage["thin"] for stage in stages], stages[-1]["response"],
+                                         crop_size=crop)
+                self.assertEqual(chosen_crop_box(chosen, crop_size=crop), expected)
+                if chosen["tip"] is not None:
+                    ends, first, second = end_distances(chosen["seed"])
+                    for (x, y), distance in zip(ends, (first, second)):
+                        seed = np.zeros(chosen["seed"].shape, dtype=bool)
+                        seed[y, x] = True
+                        self.assertTrue(np.array_equal(distance, geodesic_distance(chosen["seed"], seed)))
 
     def test_geodesic_distance_matches_the_python_heap(self):
         rng = np.random.default_rng(2)

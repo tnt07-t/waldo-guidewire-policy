@@ -170,10 +170,14 @@ def contrast_vesselness(clean, ignore, *, options=CONTRAST):
     return torch.where(ignore, torch.zeros_like(out), out)
 
 
+def levels(response):
+    """Continuous [N,1,H,W] vessel response -> [N,H,W] uint8 levels."""
+    return torch.round(response * 255.0).clamp(0, 255).to(torch.uint8)[:, 0]
+
+
 def respond(clean, ignore):
     """[N,1,H,W] refilled float32 gray and bool ignore -> [N,H,W] uint8 vessel response."""
-    response = cleaned_vesselness(clean, ignore)
-    return torch.round(response * 255.0).clamp(0, 255).to(torch.uint8)[:, 0]
+    return levels(cleaned_vesselness(clean, ignore))
 
 
 def apply_batch(images, static_mask, *, device="cpu", chunk_size=CHUNK_SIZE):

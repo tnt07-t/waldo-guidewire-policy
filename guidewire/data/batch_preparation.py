@@ -33,7 +33,7 @@ from guidewire.data.image_filters.torch_ops import exact_float32, smooth_fill
 from guidewire.data.pillow_resize import resize_bicubic
 from guidewire.data.preprocessing import square_layout
 from guidewire.data.wire_localization import (
-    CURSOR, EDGE_MARGIN, _effective_margin, ignore_mask, thin_pieces, wire_codes, wire_crop_box,
+    CURSOR, EDGE_MARGIN, _effective_margin, code_crests, ignore_mask, thin_pieces, wire_codes, wire_crop_box,
 )
 
 
@@ -215,11 +215,12 @@ def prepare_batch(preprocessor, goals, histories, *, model_history="all"):
             wire = [position for position, entry in enumerate(chunk) if entry.wire]
             if wire:
                 response, codes = wire_codes(*_pick((clean, ignore), wire, len(chunk)))
+                crests = code_crests(codes)[:, 0].cpu().numpy()
                 codes = codes[:, 0].cpu().numpy()
                 newest = [position for position, index in enumerate(wire) if chunk[index].newest]
                 responses = response[newest, 0].cpu().numpy() if newest else ()
                 for position, index in enumerate(wire):
-                    chunk[index].thin = pool.submit(thin_pieces, codes[position])
+                    chunk[index].thin = pool.submit(thin_pieces, codes[position], crests[position])
                 for position, frame in zip(newest, responses):
                     chunk[wire[position]].response = frame
             model = [position for position, entry in enumerate(chunk) if entry.model and filters]

@@ -18,7 +18,39 @@ Heuristic history masks are the strongest recurring piece on each history frame,
 
 Balanced accuracy is the mean of RETRACT recall and ADVANCE recall at threshold 0.5. Checkpoints are selected by validation balanced accuracy, with the earliest epoch on a tie. Standard deviations below are NumPy population standard deviations across the three seeds.
 
-The `--benchmark` timer uses one in-memory validation case, two warmup passes, and five timed repeats, with CUDA synchronization. Disk IO is excluded. On the heuristic path it times detection, history masks, geometry features, the wire crop, frozen ResNet-18 encoding of the cropped goal and latest frame, and a newly constructed crop+geometry head. That head is not the selected training checkpoint, and the geometry-transformer models are outside the timer. The milliseconds below are batch-one timing for that crop+geometry path.
+The `--benchmark` timer decides up to 16 evenly spaced in-memory validation cases three times each, after two warmup decisions, with CUDA synchronization.
+Disk IO is excluded.
+On the heuristic path it times detection, history masks, geometry features, the wire crop, frozen ResNet-18 encoding of the cropped goal and latest frame, and a newly constructed crop+geometry head.
+That head is not the selected training checkpoint, and the geometry-transformer models are outside the timer.
+It reports the median, p95 and maximum over all timed decisions, each case's median, and a per-stage split of one more decision of the slowest case.
+The timings recorded below predate this protocol: they are five repeats of one case.
+
+## Decision latency - December 13
+
+The December 12 timer ran detection, geometry and the crop as separate calls, at 4,345 ms per decision on Perlmutter before this change.
+`decision_features` in `guidewire/pipeline/features.py` now computes one decision in a single pass.
+The new path has not been timed on Perlmutter yet; the numbers in this section are from a laptop CPU and only show where the time went.
+
+What was removed:
+
+- The newest frame was refilled on the CPU with scipy for the single-frame route. It now joins the other frames in one device batch.
+- The history frames were scanned and refilled three times (detection, geometry series, crop) and are now scanned and refilled once. The wire stages serve the detection, the history masks and the crop box.
+- The geometry vector reads only the frame series, so the patch descriptors and the 128-source pairwise vessel search are skipped (`case_series`).
+- The wire response is not filtered when binary detector masks replace it.
+- Piece widths came from a full-frame distance transform per frame. A thresholded 7 px top-hat cannot hold a 7 x 7 square, so no piece pixel is farther than 3 * sqrt(2) px from the background, and a 9 x 9 window search on the device gives the same distances (`code_crests`). A frame that breaks this bound falls back to scipy.
+- The chosen wire piece was measured with twelve geodesic searches and is now measured with three on one pixel graph.
+
+On synthetic native-size cases the features, tips, masks and embeddings equal the previous code bit for bit on the CPU.
+On a GPU the single batch can differ from the separate batches in the last float digits, as the batched crop preparation already does.
+The cached `heuristic_*_v2.npz` features stay valid.
+
+Laptop CPU, one synthetic 1065 x 1050 case: 6.6 s before, 2.1 s after.
+About 1.9 s of the remainder is dense filtering that runs on the GPU on Perlmutter (refill, top-hat, Frangi, encoder).
+The CPU-bound remainder (scans, piece labelling, geodesics, route and goal searches, crop resize) fell from about 0.45 s to about 0.07 s.
+
+Why the time is bounded per decision: every stage works on fixed-size arrays (seven frames, a 1/3 route grid, a 1/4 goal grid), the refill doubles its width at most nine times, and no stage loops in Python per wire piece any longer.
+Heavy-noise and no-wire synthetic cases stayed within about 1.2 times the ordinary case.
+The benchmark's `milliseconds_max` and `slowest_case_stage_milliseconds` give the measured bound and its stage split on real cases.
 
 ## Split 0 heuristic steering benchmark — December 12
 

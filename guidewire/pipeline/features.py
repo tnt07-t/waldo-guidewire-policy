@@ -1,9 +1,11 @@
 """Shared crop, geometry, and metadata features for the detector comparison."""
 
+import time
+
 import numpy as np
 
-from guidewire.data.preprocessing import DINOv2Preprocessor
-from guidewire.geometry.descriptors import SERIES, case_geometry
+from guidewire.data.preprocessing import DINOv2Preprocessor, check_history
+from guidewire.geometry.descriptors import SERIES, case_geometry, case_series
 from guidewire.geometry.model import series_features
 from guidewire.pipeline.detect import case_wire_masks, geometry_from_detection
 
@@ -77,13 +79,21 @@ def geometry_vector(geometry):
     return values
 
 
-def transformer_series(case, history_masks, *, static_mask=None, device="cpu"):
-    """Geometry-transformer series from the selected detector's history masks."""
+def derived_series(series):
+    """The route quantities ``series_features`` derives from one case's [6, 6] frame series."""
     import torch
 
+    derived = series_features(torch.from_numpy(series).unsqueeze(0), "full")[0, 12:].numpy()
+    if derived.shape != (11,) or not np.isfinite(derived).all():
+        raise ValueError("Geometry-transformer series features are incomplete")
+    return derived.astype(np.float64)
+
+
+def transformer_series(case, history_masks, *, static_mask=None, device="cpu"):
+    """Derived geometry-transformer series from the selected detector's history masks."""
     goal = case["goal_raw"]
     masks = case_wire_masks(history_masks, (goal.height, goal.width))
-    geometry = case_geometry(
+    return derived_series(case_series(
         [goal, *case["history"]],
         case["goal_xy"],
         case["depth_relative_mm"],
@@ -91,25 +101,140 @@ def transformer_series(case, history_masks, *, static_mask=None, device="cpu"):
         static_mask=static_mask,
         device=device,
         wire_masks=masks,
-    )
-    series = torch.from_numpy(geometry["series"]).unsqueeze(0)
-    derived = series_features(series, "full")[0, 12:].numpy()
-    if derived.shape != (11,) or not np.isfinite(derived).all():
-        raise ValueError("Geometry-transformer series features are incomplete")
-    return geometry, derived.astype(np.float64)
+    ))
+
+
+def _combined_vector(geometry, series):
+    vector = np.concatenate([geometry_vector(geometry), series])
+    if vector.shape != (len(GEOMETRY_NAMES),):
+        raise ValueError("Combined geometry feature vector is incomplete")
+    return vector
 
 
 def case_geometry_features(case, detection, *, history_masks, static_mask=None, device="cpu"):
     geometry = geometry_from_detection(
         case["history"][-1], case["goal_xy"], detection, device=device
     )
-    _transformer, series = transformer_series(
-        case, history_masks, static_mask=static_mask, device=device
-    )
-    vector = np.concatenate([geometry_vector(geometry), series])
-    if vector.shape != (len(GEOMETRY_NAMES),):
-        raise ValueError("Combined geometry feature vector is incomplete")
-    return geometry, vector
+    series = transformer_series(case, history_masks, static_mask=static_mask, device=device)
+    return geometry, _combined_vector(geometry, series)
+
+
+class StageClock:
+    """Wall milliseconds per named stage of ``decision_features``.
+
+    The device is drained at every stage boundary, so queued GPU work is
+    charged to the stage that issued it. That waiting makes a clocked run a
+    little slower than an unclocked one.
+    """
+
+    def __init__(self, device):
+        self.device = str(device)
+        self.stages = {}
+        self._last = None
+
+    def _now(self):
+        import torch
+
+        if self.device.startswith("cuda"):
+            torch.cuda.synchronize()
+        return time.perf_counter()
+
+    def start(self):
+        self._last = self._now()
+
+    def lap(self, name):
+        now = self._now()
+        self.stages[name] = self.stages.get(name, 0.0) + (now - self._last) * 1000.0
+        self._last = now
+
+
+def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=None, clock=None):
+    """Everything one decision reads from a raw case, with each shared stage computed once.
+
+    Returns ``goal`` and ``latest`` crop embeddings, the geometry ``vector``,
+    the single-frame ``geometry`` and the ``detection``. They are what
+    heuristic detection, ``case_geometry_features`` and ``encode_crop_case``
+    return when called one after another, float rounding aside: those calls
+    scan and refill the history frames three times, the newest frame a fourth
+    time and filter its vessels twice. Here every frame is scanned once, all
+    of them are refilled and vessel-filtered in one batch on ``device``, and
+    the wire stages serve the detection, the history masks and the crop box.
+
+    ``wire_detector(case)`` returns ``(detection, history_masks)`` from another
+    detector (nnU-Net); the wire stages then only place the crop.
+    ``clock`` is a started ``StageClock``.
+    """
+    import torch
+
+    from guidewire.data import wire_localization as wire
+    from guidewire.data.batch_preparation import scan, worker_pool
+    from guidewire.data.image_filters import torch_ops, vessel_enhancement
+    from guidewire.diagnostics.single_frame_geometry import frame_ignore
+    from guidewire.geometry.descriptors import mask_maps, route_series
+    from guidewire.pipeline.detect import heuristic_detection, heuristic_history_masks
+
+    def lap(name):
+        if clock is not None:
+            clock.lap(name)
+
+    check_history(case)
+    history, goal_raw = case["history"], case["goal_raw"]
+    frames = [goal_raw, *history]
+    if len({frame.size for frame in frames}) != 1:
+        raise ValueError("All frames of a case must share one size")
+    pool = worker_pool()
+    scans = list(pool.map(lambda frame: scan(frame, prepare.static_mask), frames))
+    # The single-frame route masks the newest frame by the hand-marked boxes, not the fitted overlays.
+    route_ignore, _margin = frame_ignore(scans[-1].levels.astype(np.float32) / 255.0)
+    lap("scan")
+
+    with torch.inference_mode(), torch_ops.exact_float32():
+        # The 8-bit levels become floats through a numpy table, so they equal ``gray_array``.
+        table = torch.from_numpy(np.arange(256, dtype=np.float32) / 255.0).to(device)
+        levels = torch.from_numpy(np.stack([frame.levels for frame in scans])).to(device)
+        gray = table[levels.long()][:, None]
+        ignore = torch.from_numpy(np.stack([frame.ignore for frame in scans] + [route_ignore])[:, None]).to(device)
+        # Frames: goal, f1 to f6, then f6 again under the route mask.
+        clean = torch_ops.smooth_fill(torch.cat((gray, gray[-1:])), ignore)
+        lap("refill")
+        stages = wire.clean_stages(clean[1:7], ignore[1:7], faint=False, pool=pool)
+        lap("wire_stages")
+        response = vessel_enhancement.cleaned_vesselness(clean, ignore)
+        vessel = vessel_enhancement.levels(response[:7]).float() / 255
+        route_response = response[7, 0].cpu().numpy()
+        lap("vessels")
+
+    # The crop centers on the heuristic wire piece whichever detector steers the geometry.
+    chosen = wire.select_wire(stages, case["depth_relative_mm"])
+    end_distances = None
+    if wire_detector is None:
+        detection = heuristic_detection(history, case["depth_relative_mm"], chosen=chosen)
+        history_masks = heuristic_history_masks(history, stages=stages)
+        end_distances = chosen["end_distances"]
+    else:
+        detection, history_masks = wire_detector(case)
+    lap("detection")
+
+    geometry = geometry_from_detection(history[-1], case["goal_xy"], detection,
+                                       vessel=(route_ignore, route_response), end_distances=end_distances)
+    lap("route")
+    masks = case_wire_masks(history_masks, (goal_raw.height, goal_raw.width))
+    wire_maps, recurring = mask_maps(masks, tuple(vessel.shape), vessel.device)
+    series = derived_series(route_series(wire_maps, vessel, recurring, case["goal_xy"],
+                                         case["depth_relative_mm"], case["history_offsets_s"]))
+    vector = _combined_vector(geometry, series)
+    lap("series")
+
+    box = wire.chosen_crop_box(chosen, crop_size=prepare.crop_size) if prepare.wire_localization else None
+    images = prepare.filter_images([case["goal"], history[-1]])
+    if box is not None:
+        images = [image.crop(box) for image in images]
+    pixels = torch.stack([prepare.prepare_image(image)["tensor"] for image in images])
+    lap("crop_resize")
+    with torch.inference_mode():
+        goal, latest = encoder(pixels.to(device)).cpu().numpy()
+    lap("encoder")
+    return {"goal": goal, "latest": latest, "vector": vector, "geometry": geometry, "detection": detection}
 
 
 def encode_crop_batch(cases, prepare, encoder, device):

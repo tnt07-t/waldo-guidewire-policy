@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -94,11 +95,24 @@ def _wire_geometry(clean, ignore, margin, flags, *, trace=False):
     return selected, tip, None
 
 
+def _cells(array, combine):
+    """``combine`` (a binary ufunc) over the GRID_STEP squares of [H, W] ``array``, short edge squares included."""
+    rows = array[::GRID_STEP].copy()
+    for offset in range(1, GRID_STEP):
+        part = array[offset::GRID_STEP]
+        combine(rows[:len(part)], part, out=rows[:len(part)])
+    cells = rows[:, ::GRID_STEP].copy()
+    for offset in range(1, GRID_STEP):
+        part = rows[:, offset::GRID_STEP]
+        combine(cells[:, :part.shape[1]], part, out=cells[:, :part.shape[1]])
+    return cells
+
+
 def _route_grid(response, ignore):
     rows = np.arange(0, response.shape[0], GRID_STEP)
     cols = np.arange(0, response.shape[1], GRID_STEP)
-    strength = np.maximum.reduceat(np.maximum.reduceat(response, rows, axis=0), cols, axis=1)
-    blocked = np.logical_or.reduceat(np.logical_or.reduceat(ignore, rows, axis=0), cols, axis=1)
+    strength = _cells(response, np.maximum)
+    blocked = _cells(ignore, np.logical_or)
     center_y = (rows + np.minimum(rows + GRID_STEP - 1, response.shape[0] - 1)) / 2
     center_x = (cols + np.minimum(cols + GRID_STEP - 1, response.shape[1] - 1)) / 2
     xx, yy = np.meshgrid(center_x, center_y)
@@ -233,12 +247,25 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
     return route, direction
 
 
+@lru_cache(maxsize=8)
+def _fixed_overlays(size_wh):
+    """The hand-marked overlay boxes of a native-size frame, grown by the shift pad; empty otherwise."""
+    boxes = wire.MANUAL_BOXES.values() if size_wh == wire.NATIVE_SIZE else ()
+    fixed = wire.dilate(wire.box_mask((size_wh[1], size_wh[0]), boxes), wire.SHIFT_PAD)
+    fixed.setflags(write=False)
+    return fixed
+
+
+def frame_ignore(gray):
+    """(ignore, margin) of one gray frame: its edge, the hand-marked overlay boxes and the cursor."""
+    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
+    fixed = _fixed_overlays((gray.shape[1], gray.shape[0]))
+    return wire.ignore_mask(gray, static=fixed, margin=margin), margin
+
+
 def _prepare_frame(frame):
     gray = wire.gray_array(frame)
-    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
-    boxes = wire.MANUAL_BOXES.values() if frame.size == wire.NATIVE_SIZE else ()
-    fixed = wire.dilate(wire.box_mask(gray.shape, boxes), wire.SHIFT_PAD)
-    ignore = wire.ignore_mask(gray, static=fixed, margin=margin)
+    ignore, margin = frame_ignore(gray)
     return wire.clean_frame(gray, ignore), ignore, margin
 
 
