@@ -134,22 +134,53 @@ def _geometry_inputs(case):
             ("history", "goal_raw", "goal_xy", "depth_relative_mm", "history_offsets_s")}
 
 
+# Spawned case workers, shared by every partition until ``stop_case_workers``.
+_POOL = None
+
+
+def _warm_worker(device):
+    """Import this module and set up ``device`` in a worker, so its first case starts at once."""
+    torch.zeros(1, device=device)
+
+
+def start_case_workers(workers, device):
+    """Start ``workers`` spawned processes now and keep them for every later ``map_cases``.
+
+    A worker's start (importing torch and this package, then a CUDA context)
+    took about 45 s on Perlmutter, mostly file-system waits. Starting early
+    overlaps it with case loading and crop extraction; reuse pays it once.
+    Each worker gets an equal share of this process's CPUs for its threads.
+    """
+    global _POOL
+    if workers <= 1 or _POOL is not None:
+        return
+    _POOL = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"),
+                                initializer=torch.set_num_threads,
+                                initargs=(max(1, worker_count() // workers),))
+    for _ in range(workers):
+        _POOL.submit(_warm_worker, device)
+
+
+def stop_case_workers():
+    global _POOL
+    if _POOL is not None:
+        _POOL.shutdown()
+        _POOL = None
+
+
 def map_cases(function, cases, *, static_mask, device, workers):
     """``[function(case, static_mask=..., device=...) for case in cases]``, in case order.
 
-    With ``workers`` > 1 the cases are spread over that many spawned processes,
-    each with an equal share of this process's CPUs for its own threads. Cases
-    are independent, so the results equal the serial loop's.
+    With ``workers`` > 1 the cases are spread over the shared spawned workers,
+    started here if ``start_case_workers`` has not run. Cases are independent,
+    so the results equal the serial loop's.
     """
     inputs = [_geometry_inputs(case) for case in cases]
     task = partial(function, static_mask=static_mask, device=device)
     if workers <= 1 or len(inputs) <= 1:
         return [task(case) for case in inputs]
-    workers = min(workers, len(inputs))
-    with ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"),
-                             initializer=torch.set_num_threads,
-                             initargs=(max(1, worker_count() // workers),)) as pool:
-        return list(pool.map(task, inputs))
+    start_case_workers(workers, device)
+    return list(_POOL.map(task, inputs))
 
 
 def _heuristic_case(case, *, static_mask, device):
@@ -571,6 +602,8 @@ def main(argv=None):
         raise SystemExit("CUDA unavailable")
     if args.workers < 1:
         raise SystemExit("--workers must be at least 1")
+    # Worker start-up overlaps case loading and crop extraction.
+    start_case_workers(args.workers, args.device)
 
     datasets = {
         name: GuidewireDataset(data_dir, split_position=args.split_position, partition=name)
@@ -778,6 +811,7 @@ def main(argv=None):
                 "Only one segmenter fold is available; steering-training episodes seen by that fold cannot receive out-of-fold masks"
             )
 
+    stop_case_workers()
     output_dir.mkdir(parents=True, mode=0o700)
     (output_dir / "metrics.json").write_text(
         json.dumps(report, indent=2, allow_nan=False, default=float) + "\n"

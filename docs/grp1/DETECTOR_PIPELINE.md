@@ -67,6 +67,7 @@ Missing-tip rate, localization error, wrong-end counts, and test-set performance
 ## Perlmutter commands
 
 Heuristic geometry extraction runs over `--workers` spawned processes (default 8), each with an equal share of the allocated CPUs and its own CUDA context on the shared GPU.
+The workers start when the run starts and serve every partition. Starting one took about 45 s on Perlmutter, mostly import file-system waits, so that start overlaps case loading and crop extraction and is paid once.
 Cases are independent, so the features equal those of `--workers 1`, which keeps everything in one process.
 Crop features are prepared 16 cases at a time with `prepare_batch`; batched encoder calls can differ from one-case calls in the last float digits.
 Detection and the history masks share one wire-stage pass per case.

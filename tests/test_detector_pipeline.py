@@ -22,7 +22,7 @@ from guidewire.pipeline.detect import (
 )
 from guidewire.pipeline.features import BASE_GEOMETRY_NAMES, GEOMETRY_NAMES, case_geometry_features, geometry_vector
 from guidewire.pipeline.features import GEOMETRY_NAMES, geometry_vector
-from guidewire.pipeline.evaluate import _heuristic_case, map_cases
+from guidewire.pipeline.evaluate import _heuristic_case, map_cases, stop_case_workers
 from guidewire.pipeline.nnunet_infer import (
     check_dataset_503_channels,
     fold_for_episode,
@@ -185,6 +185,7 @@ class DetectorPipelineTests(unittest.TestCase):
             "history_offsets_s": [0, 1, 2, 3, 4, 5],
         } for start in (12, 18, 24)]
         serial = map_cases(_heuristic_case, cases, static_mask=None, device="cpu", workers=1)
+        self.addCleanup(stop_case_workers)
         parallel = map_cases(_heuristic_case, cases, static_mask=None, device="cpu", workers=2)
         for (left, left_detection), (right, right_detection) in zip(serial, parallel):
             np.testing.assert_array_equal(left, right)
