@@ -82,6 +82,21 @@ Whether that is few CPUs for the worker threads or many marked pixels in the rea
 The next run reports both: `host` holds the CPU and thread counts, `slowest_case_wire_counts` the pixel and piece counts per frame, and the stage is split into `wire_pieces` and `wire_recurrence`.
 The pieces are now also labelled inside the bounding box of the marked pixels when that is under half the frame.
 
+### Fifth round, the scan labelled side by side
+
+Timed on Perlmutter with 32 CPUs: 98.30 ms median, 108.04 ms p95 and 111.30 ms maximum per decision.
+`overlap_matches_sequential` was true.
+The p95 fell by 13.83 ms and the maximum by 14.41 ms, but the median stayed where it was.
+The slowest case, position 0, split into scan 9.24, refill 24.04, wire_filters 7.43, wire_pieces 10.06, wire_recurrence 8.68, detection 5.54, crop_resize 15.32, history_masks 1.88, vessels 25.45, goal_route 17.55, route 9.11, wire_series 4.33, encoder 2.95, series 1.44 and head 0.57 ms.
+
+So the scan is back near 9 ms.
+In that split the device chain adds up to 85.15 ms and the wire chain, from the scan through the encoder, to 83.26 ms, yet the case took 104.12 ms overlapped.
+The overlapped decision therefore waits on something the split, which runs its stages in turn, does not show.
+Host threads holding the interpreter lock could delay the main thread as it issues device work, for example.
+
+The next run reports `median_case_finished_milliseconds`: for the case with the median time, decided three more times with its stages overlapped, the median time each stage finished at (`StageTimeline`).
+The device is drained only at the start, so the gaps between those times show which chain the decision waits for.
+
 ### Fourth round, commit `91421aa`, and what followed
 
 Timed on Perlmutter with 32 CPUs: 97.49 ms median, 121.87 ms p95 and 125.71 ms maximum per decision.

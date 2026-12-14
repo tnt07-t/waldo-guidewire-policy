@@ -39,6 +39,7 @@ from guidewire.pipeline.features import (
     GEOMETRY_NAMES,
     METADATA_NAMES,
     StageClock,
+    StageTimeline,
     build_crop_preprocessor,
     case_geometry_features,
     decision_features,
@@ -478,6 +479,9 @@ def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None,
     more clocked decision of that case splits its time by stage. The clocked
     decision runs its stages in turn, while a timed one overlaps the host
     stages with the device ones, so the stage times add up to more than it.
+    The case whose median is the median one is decided ``repeats`` more times
+    with a ``StageTimeline``; per stage, the median time it finished at shows
+    which chain the overlapped decision waits for.
     """
     def sync():
         if device == "cuda":
@@ -497,6 +501,13 @@ def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None,
     clock = StageClock(device)
     clock.start()
     decide(cases[slowest], prepare, encoder, head, device, wire_detector=wire_detector, clock=clock)
+    middle = int(np.argsort(np.median(values, 1))[len(cases) // 2])
+    finished = []
+    for _ in range(repeats):
+        timeline = StageTimeline(device)
+        timeline.start()
+        decide(cases[middle], prepare, encoder, head, device, wire_detector=wire_detector, clock=timeline)
+        finished.append(timeline.stages)
     _ms, action, features = once(cases[0])
     return {
         "cases": len(cases),
@@ -508,6 +519,9 @@ def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None,
         "case_milliseconds_median": [float(value) for value in np.median(values, 1)],
         "slowest_case_position": slowest,
         "slowest_case_stage_milliseconds": {name: round(value, 2) for name, value in clock.stages.items()},
+        "median_case_position": middle,
+        "median_case_finished_milliseconds": {
+            name: round(float(np.median([stages[name] for stages in finished])), 2) for name in finished[0]},
         "action": "ADVANCE" if action == 1 else "RETRACT",
         "missing_tip": bool(features["geometry"]["missing_tip"]),
         "note": "Latency is contextual only; no one-second cutoff is applied",

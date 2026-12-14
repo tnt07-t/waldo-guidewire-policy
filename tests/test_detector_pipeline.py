@@ -117,6 +117,10 @@ class DetectorPipelineTests(unittest.TestCase):
         for stage in ("scan", "refill", "wire_filters", "wire_pieces", "wire_recurrence", "vessels", "detection", "history_masks",
                       "goal_route", "route", "wire_series", "series", "crop_resize", "encoder", "head"):
             self.assertIn(stage, timing["slowest_case_stage_milliseconds"])
+        finished = timing["median_case_finished_milliseconds"]
+        self.assertEqual(set(finished), set(timing["slowest_case_stage_milliseconds"]))
+        # The head reads every other stage, so it finishes last.
+        self.assertEqual(max(finished.values()), finished["head"])
 
     def test_overlapped_stages_give_the_sequential_features(self):
         torch.manual_seed(0)

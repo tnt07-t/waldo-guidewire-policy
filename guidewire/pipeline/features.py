@@ -1,6 +1,7 @@
 """Shared crop, geometry, and metadata features for the detector comparison."""
 
 from concurrent.futures import Future
+import threading
 import time
 
 import numpy as np
@@ -149,6 +150,37 @@ class StageClock:
         self._last = now
 
 
+class StageTimeline:
+    """When each named stage of an overlapped ``decision_features`` finished, in ms after ``start``.
+
+    Unlike ``StageClock`` it leaves the stages overlapped and drains the
+    device only at ``start``, so it times the decision as it really runs.
+    ``wire_filters`` and ``vessels`` end on a copy to the host, so they are
+    stamped once their device work is done; ``refill`` once its last read of
+    the device returns, and every host stage when it returns.
+    """
+
+    overlaps = True
+
+    def __init__(self, device):
+        self.device = str(device)
+        self.stages = {}
+        self._start = None
+        self._lock = threading.Lock()
+
+    def start(self):
+        import torch
+
+        if self.device.startswith("cuda"):
+            torch.cuda.synchronize()
+        self._start = time.perf_counter()
+
+    def lap(self, name):
+        now = (time.perf_counter() - self._start) * 1000.0
+        with self._lock:
+            self.stages[name] = now
+
+
 def _run_now(function, *arguments):
     """``Executor.submit`` on the calling thread: the returned future is finished."""
     future = Future()
@@ -192,7 +224,7 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
     does on its own, so the features do not depend on the overlap. ``clock``
     is a started ``StageClock``; a clocked decision runs its stages one after
     another, so each stage's time is its own and their sum exceeds an
-    unclocked decision.
+    unclocked decision. A started ``StageTimeline`` keeps them overlapped.
     """
     import torch
 
@@ -208,7 +240,9 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         if clock is not None:
             clock.lap(name)
 
-    start = stage_pool().submit if clock is None else _run_now
+    # Clocked stages run one after another; a timeline leaves them overlapped.
+    in_turn = clock is not None and not getattr(clock, "overlaps", False)
+    start = _run_now if in_turn else stage_pool().submit
     check_history(case)
     history, goal_raw = case["history"], case["goal_raw"]
     depths = case["depth_relative_mm"]
@@ -267,11 +301,11 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         codes = codes.cpu().numpy()
         # The pieces need no response, so they are extracted while it comes off the device.
         responses = Future()
-        if clock is None:
+        if not in_turn:
             pieces = start(wire_pieces, codes, crests, responses)
         _settle(responses, lambda: response[:, 0].cpu().numpy())
         lap("wire_filters")
-        if clock is not None:
+        if in_turn:
             pieces = start(wire_pieces, codes, crests, responses)
         response = vessel_enhancement.cleaned_vesselness(clean, ignore)
         vessel = vessel_enhancement.levels(response[:7]).float() / 255
