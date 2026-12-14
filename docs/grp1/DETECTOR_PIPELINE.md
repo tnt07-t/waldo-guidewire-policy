@@ -30,6 +30,7 @@ The timings recorded below predate this protocol: they are five repeats of one c
 The December 12 timer ran detection, geometry and the crop as separate calls, at 4,345 ms per decision on Perlmutter before this change.
 `decision_features` in `guidewire/pipeline/features.py` now computes one decision in a single pass.
 The new path has not been timed on Perlmutter yet; the numbers in this section are from a laptop CPU and only show where the time went.
+The rerun recorded below still timed the old path, at 4,692 ms.
 
 What was removed:
 
@@ -51,6 +52,39 @@ The CPU-bound remainder (scans, piece labelling, geodesics, route and goal searc
 Why the time is bounded per decision: every stage works on fixed-size arrays (seven frames, a 1/3 route grid, a 1/4 goal grid), the refill doubles its width at most nine times, and no stage loops in Python per wire piece any longer.
 Heavy-noise and no-wire synthetic cases stayed within about 1.2 times the ordinary case.
 The benchmark's `milliseconds_max` and `slowest_case_stage_milliseconds` give the measured bound and its stage split on real cases.
+
+## Split 0 heuristic crop + geometry rerun - December 13
+
+Run on Perlmutter with the heuristic detector, seeds 0 to 2, and the cached split 0 features.
+nnU-Net and the geometry transformer were unused.
+The test partition remains reserved.
+
+```sh
+python -m guidewire.pipeline --split-position 0 --seeds 0 1 2 --benchmark \
+  --cache-dir "$PSCRATCH/waldo-pipeline-cache/split0-parallel" \
+  --output-dir "$PSCRATCH/waldo-pipeline/heuristic-split0-seeds012-$(date +%H%M%S)"
+```
+
+BA, accuracy and recalls are percentages.
+The best epoch is the checkpoint selected by validation BA, out of the epochs run before early stopping.
+
+| Seed | Best epoch | Epochs run | Val BA | Val accuracy | RETRACT recall | ADVANCE recall | Train BA |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 51 | 66 | 73.08 | 71.25 | 85.29 | 60.87 | 91.25 |
+| 1 | 9 | 24 | 70.91 | 68.75 | 85.29 | 56.52 | 76.90 |
+| 2 | 45 | 60 | 73.08 | 71.25 | 85.29 | 60.87 | 86.91 |
+
+Mean validation BA was 72.36% with a population standard deviation of 1.02 points.
+The selected seed was 0.
+Mean validation accuracy was 70.42%, mean RETRACT recall 85.29%, and mean ADVANCE recall 59.42%.
+Mean training BA was 85.02%, a 12.66-point gap from the validation mean.
+ADVANCE recall stayed below RETRACT recall in every seed.
+The missing-tip rate was 0% on both the training and the validation cases.
+
+The benchmark reported 4,692.45 ms median and 4,737.39 ms p95 per decision, for the action ADVANCE with a tip found.
+That report has the old shape, five repeats of one case with no stage split, so this run timed the path from before the December 13 single-pass change.
+The single-pass path is still unmeasured on Perlmutter.
+A run on commit `77d381b` or later prints a `timing` line with `cases`, `milliseconds_max` and `slowest_case_stage_milliseconds`.
 
 ## Split 0 heuristic steering benchmark — December 12
 
