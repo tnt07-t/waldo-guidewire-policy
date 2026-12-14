@@ -112,6 +112,22 @@ def case_geometry_features(case, detection, *, history_masks, static_mask=None, 
     return geometry, vector
 
 
+def encode_crop_batch(cases, prepare, encoder, device):
+    """``encode_crop_case`` for several cases: one batched crop pass and two encoder calls.
+
+    ``prepare_batch`` builds the same crop boxes and model inputs as
+    ``prepare_case``; batched encoder calls can differ in the last float digits.
+    """
+    import torch
+
+    prepared = prepare.prepare_batch([case["goal"] for case in cases],
+                                     [case["history"] for case in cases], model_history="latest")
+    with torch.inference_mode():
+        goal = encoder(prepared["goal"].to(device))
+        latest = encoder(prepared["history"][:, -1].to(device))
+    return goal.cpu().numpy(), latest.cpu().numpy()
+
+
 def encode_crop_case(case, prepare, encoder, device):
     """Frozen latest-frame and goal embeddings after the shared wire crop."""
     import torch

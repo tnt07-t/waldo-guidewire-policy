@@ -14,6 +14,7 @@ from guidewire.pipeline.detect import (
     case_wire_masks,
     heuristic_detection,
     heuristic_history_masks,
+    history_stages,
     localization_against_marks,
     nnunet_detection,
     resolve_missing_tip,
@@ -21,11 +22,19 @@ from guidewire.pipeline.detect import (
 )
 from guidewire.pipeline.features import BASE_GEOMETRY_NAMES, GEOMETRY_NAMES, case_geometry_features, geometry_vector
 from guidewire.pipeline.features import GEOMETRY_NAMES, geometry_vector
+from guidewire.pipeline.evaluate import _heuristic_case, map_cases
 from guidewire.pipeline.nnunet_infer import (
     check_dataset_503_channels,
     fold_for_episode,
     read_mask,
 )
+
+
+def _wire_frame(column):
+    """A 48 x 48 gray frame with a dark vertical 3-pixel line ending at row 30."""
+    frame = np.full((48, 48), 120, dtype=np.uint8)
+    frame[8:30, column:column + 3] = 40
+    return frame
 
 
 class DetectorPipelineTests(unittest.TestCase):
@@ -153,6 +162,33 @@ class DetectorPipelineTests(unittest.TestCase):
         )
         self.assertEqual(len(vector), len(GEOMETRY_NAMES))
         self.assertTrue(np.isfinite(vector).all())
+
+    def test_shared_stages_match_separate_detection_and_masks(self):
+        frames = [Image.fromarray(_wire_frame(column)).convert("RGB") for column in range(20, 26)]
+        depths = [0, 1, 2, 3, 4, 5]
+        stages = history_stages(frames, device="cpu")
+        shared = heuristic_detection(frames, depths, stages=stages)
+        separate = heuristic_detection(frames, depths, device="cpu")
+        self.assertEqual(shared.tip_xy, separate.tip_xy)
+        np.testing.assert_array_equal(shared.mask, separate.mask)
+        for left, right in zip(heuristic_history_masks(frames, stages=stages),
+                               heuristic_history_masks(frames, device="cpu")):
+            np.testing.assert_array_equal(left, right)
+
+    def test_parallel_geometry_matches_serial_in_case_order(self):
+        goal = Image.fromarray(np.full((48, 48), 100, dtype=np.uint8)).convert("RGB")
+        cases = [{
+            "goal_raw": goal,
+            "goal_xy": [24.0, 24.0],
+            "history": [Image.fromarray(_wire_frame(start + step)).convert("RGB") for step in range(6)],
+            "depth_relative_mm": [0, 1, 2, 3, 4, 5],
+            "history_offsets_s": [0, 1, 2, 3, 4, 5],
+        } for start in (12, 18, 24)]
+        serial = map_cases(_heuristic_case, cases, static_mask=None, device="cpu", workers=1)
+        parallel = map_cases(_heuristic_case, cases, static_mask=None, device="cpu", workers=2)
+        for (left, left_detection), (right, right_detection) in zip(serial, parallel):
+            np.testing.assert_array_equal(left, right)
+            self.assertEqual(left_detection.tip_xy, right_detection.tip_xy)
 
     def test_heuristic_empty_history_uses_same_fallback(self):
         frames = [Image.fromarray(np.full((48, 48), 120, dtype=np.uint8)).convert("RGB")

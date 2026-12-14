@@ -114,15 +114,24 @@ def _detection(detector, mask, *, flags=()):
     )
 
 
-def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device="cpu"):
-    """Strongest recurring thin piece on the newest history frame."""
+def history_stages(history, *, static_mask=None, device="cpu"):
+    """Thin, recurring and response stages of the six history frames, computed once."""
     grays, ignores = [], []
     for image in history:
         gray = wire.gray_array(image)
         margin = wire._effective_margin(gray.shape)
         ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
         grays.append(gray)
-    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
+    return wire.batched_stages(grays, ignores, device=device, faint=False)
+
+
+def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device="cpu", stages=None):
+    """Strongest recurring thin piece on the newest history frame.
+
+    ``stages`` reuses a ``history_stages`` result for the same frames.
+    """
+    if stages is None:
+        stages = history_stages(history, static_mask=static_mask, device=device)
     chosen = wire.select_wire(stages, depth_relative_mm)
     flags = () if chosen["tip"] is not None else ("No thin wire candidate",)
     detection = _detection("heuristic", chosen["wire"], flags=flags)
@@ -145,15 +154,13 @@ def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device=
     return detection
 
 
-def heuristic_history_masks(history, *, static_mask=None, device="cpu"):
-    """One strongest recurring or thin piece per history frame, native resolution."""
-    grays, ignores = [], []
-    for image in history:
-        gray = wire.gray_array(image)
-        margin = wire._effective_margin(gray.shape)
-        ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
-        grays.append(gray)
-    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
+def heuristic_history_masks(history, *, static_mask=None, device="cpu", stages=None):
+    """One strongest recurring or thin piece per history frame, native resolution.
+
+    ``stages`` reuses a ``history_stages`` result for the same frames.
+    """
+    if stages is None:
+        stages = history_stages(history, static_mask=static_mask, device=device)
     masks = []
     for stage in stages:
         source = stage["recurring"] if stage["recurring"].any() else stage["thin"]

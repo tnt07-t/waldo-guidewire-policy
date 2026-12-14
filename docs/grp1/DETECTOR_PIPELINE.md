@@ -66,6 +66,11 @@ Missing-tip rate, localization error, wrong-end counts, and test-set performance
 
 ## Perlmutter commands
 
+Heuristic geometry extraction runs over `--workers` spawned processes (default 8), each with an equal share of the allocated CPUs and its own CUDA context on the shared GPU.
+Cases are independent, so the features equal those of `--workers 1`, which keeps everything in one process.
+Crop features are prepared 16 cases at a time with `prepare_batch`; batched encoder calls can differ from one-case calls in the last float digits.
+Detection and the history masks share one wire-stage pass per case.
+
 ```sh
 source scripts/nnunet/env.sh
 export DATA_DIR="${DATA_DIR:-$PSCRATCH/CS5470_FinalProject/shorthorizon2}"
