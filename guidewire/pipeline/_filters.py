@@ -45,44 +45,24 @@ def todo_windows(todo, radius):
     return trimmed
 
 
-def _quantile_c(eigenvalues, valid, quantile=vessels.C_QUANTILE):
-    """Same two float64 order statistics as quantile_c, via one upper-tail selection."""
-    norm = torch.stack([torch.sqrt(l1 * l1 + l2 * l2) for l1, l2 in eigenvalues]).amax(0)
-    count = len(norm)
-    flat, inside = norm.reshape(count, -1), valid.reshape(count, -1)
-    totals = inside.sum(1)
-    ranks = quantile * (totals.double() - 1)
-    below = ranks.floor()
-    # Ranks are measured from each frame's largest valid value.
-    from_top = (totals - 1)[:, None] - torch.stack((below, ranks.ceil()), 1).long()
-    # A full frame bounds the rank, avoiding a CUDA scalar read per filter.
-    tail = min(flat.shape[1], int(np.ceil((1 - quantile) * (flat.shape[1] - 1))) + 1)
-    ordered = flat.masked_fill(~inside, -torch.inf).topk(tail, dim=1).values
-    pair = ordered.gather(1, from_top.clamp(0, tail - 1)).double()
-    value = torch.lerp(pair[:, 0], pair[:, 1], ranks - below)
-    # A NaN sorts above every number, and one among the values makes their quantile NaN.
-    value = torch.where(ordered[:, 0].isnan(), torch.full_like(value, torch.nan), value)
-    c = torch.where(totals > 0, 0.5 * value.float(), torch.zeros_like(value, dtype=torch.float32))
-    return c.view(count, 1, 1, 1)
-
-
 @lru_cache(maxsize=32)
 def _weights(sigma, device, hessian=False):
     """Only constant kernels are shared across decisions. Avoid a copy per axis and tile."""
     if hessian:
-        groups = vessels.hessian_kernels(sigma)
-    else:
-        groups = ([ops.gaussian_kernel(sigma, 0)] * 2,)
+        return vessels.hessian_weights(sigma, device)
+    groups = ([ops.gaussian_kernel(sigma, 0)] * 2,)
     return tuple(torch.as_tensor(np.stack(group), dtype=torch.float32, device=device) for group in groups)
 
 
 def vesselness(clean, ignore):
-    eigenvalues = [
-        vessels.hessian_eigenvalues(clean, sigma, kernels=_weights(sigma, clean.device, True))
-        for sigma in vessels.VESSEL_SIGMAS
-    ]
-    response = vessels.vesselness(eigenvalues, c=_quantile_c(eigenvalues, ~ignore))
-    return torch.where(ignore, torch.zeros_like(response), response)
+    """The OLD path's cleaned_vesselness; fused Triton kernels on CUDA, no host sync."""
+    return vessels.cleaned_vesselness(clean, ignore)
+
+
+def vesselness_with_route(clean, ignore, route_clean, route_ignore):
+    """(stack, strict f6) responses from one batch. Every step but cuDNN's H pass is per frame."""
+    response = vesselness(torch.cat((clean, route_clean)), torch.cat((ignore, route_ignore)))
+    return response[:-len(route_clean)], response[-len(route_clean):]
 
 
 @lru_cache(maxsize=4)
