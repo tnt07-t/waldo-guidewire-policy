@@ -97,6 +97,25 @@ def strict(grid, ignore, tip, goal, heading):
     return result, None
 
 
+def closest_reachable(grid, strict_route, disconnected, goal, heading):
+    """Follow supported cells to the closest reachable point for a failed goal."""
+    if strict_route.status not in ("goal unmatched", "disconnected graph"):
+        return strict_route
+    if disconnected is None:
+        source = grid.snap(strict_route.snap_tip)
+        costs, previous = grid.search(source)
+    else:
+        source, _, (costs, previous) = disconnected
+    reachable = np.flatnonzero(np.isfinite(costs))
+    offsets = grid.points[reachable] - goal
+    squared = np.einsum("ij,ij->i", offsets, offsets)
+    nearest = reachable[squared == squared.min()]
+    end = nearest[np.argmin(costs[nearest])]
+    path = grid.points[geo._path_ids(previous, source, end)]
+    result = strict_route.with_path(path, heading, costs[end])
+    return replace(result, status="partial")
+
+
 def clear_segment(ignore, start, stop):
     # Subpixel sampling covers the rasterized line, including short snap-scale rays.
     steps = int(np.ceil(2 * np.linalg.norm(np.subtract(stop, start)))) + 1
