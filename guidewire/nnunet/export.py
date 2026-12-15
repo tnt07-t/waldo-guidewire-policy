@@ -134,19 +134,6 @@ def _find_mask_file(mask_dir, case_id):
     return None
 
 
-def _fit_static_mask(dataset):
-    """Fit the static overlay mask on one newest history frame per training episode."""
-    seen = set()
-    stats = StaticPixels()
-    for idx in range(len(dataset)):
-        ep = dataset.records[dataset.indices[idx]]["episode"]
-        if ep in seen:
-            continue
-        seen.add(ep)
-        stats.add(gray_array(dataset[idx]["history"][5]))
-    return stats.mask()
-
-
 def fit_static_mask(dataset):
     """Fit the static overlay mask on one newest history frame per training episode."""
     seen = set()
@@ -156,8 +143,7 @@ def fit_static_mask(dataset):
         if ep in seen:
             continue
         seen.add(ep)
-        _, latest, _ = dataset.read_goal_and_latest(idx)
-        stats.add(gray_array(latest))
+        stats.add(gray_array(dataset.read_latest(idx)[0]))
     return stats.mask()
 
 
@@ -207,7 +193,7 @@ def export_split(
         raise ValueError("wire task requires --mask-dir or --marks-csv")
 
     ds = GuidewireDataset(Path(data_dir), split_position=split_position, partition="train")
-    static = _fit_static_mask(ds)
+    static = fit_static_mask(ds)
 
     suffix = "GuidewireVessels" if task == "vessels" else "GuidewireWire"
     dataset_name = f"Dataset{dataset_id:03d}_{suffix}"
@@ -248,17 +234,7 @@ def export_split(
                 marks[pos]["points"], (frame.height, frame.width), radius=wire_radius
             )
 
-        gray = gray_array(frame)
-        ign = ignore_mask(gray, static=static)
-        cleaned = clean_frame(gray, ign)
-        cleaned_u8 = np.clip(np.rint(cleaned * 255.0), 0, 255).astype(np.uint8)
-        Image.fromarray(cleaned_u8).save(img_dir / f"{cid}_0000.png")
-
-        if extra_tophat:
-            th = wire_response(cleaned, ign)
-            scale = float(np.quantile(th[~ign], 0.999)) if (~ign).any() else 1.0
-            th_u8 = np.clip(np.rint((th / max(scale, 1e-6)) * 255.0), 0, 255).astype(np.uint8)
-            Image.fromarray(th_u8).save(img_dir / f"{cid}_0001.png")
+        write_image_channels(frame, static, img_dir, cid, extra_tophat=extra_tophat)
 
         Image.fromarray(mask).save(lbl_dir / f"{cid}.png")
         case_ids.append(cid)

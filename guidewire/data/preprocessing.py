@@ -28,7 +28,7 @@ DIFFERENCE_MODES = ("median", "previous")
 # Optional full-frame filters (notebooks 05/06/07/09), applied in this order
 # before any wire crop. Each lives in guidewire/data/image_filters/<name>.py.
 IMAGE_FILTERS = ("masked_pixel_filling", "background_flattening",
-                 "wire_enhancement", "vessel_enhancement")
+                 "wire_enhancement", "vessel_enhancement", "contrast_vessel_enhancement")
 # Context padding: the 8-bit gray nearest the average ImageNet channel mean.
 CONTEXT_FILL = round(sum(MEAN) / 3 * 255)
 
@@ -65,23 +65,31 @@ def assemble_case(case, goal, history, preparation):
     return prepared
 
 
-def fit_square(image, size, fill):
-    """Proportional bicubic resize into a ``size`` square on ``fill`` padding.
+def square_layout(size_wh, size):
+    """Where a proportionally resized image sits in a ``size`` square.
 
-    Returns the square image and its geometry in Pillow's (width, height)
-    convention; padding is L,T,R,B.
+    Returns the resized (width, height) and the (left, top) of its centered
+    position.
     """
-    width, height = image.size
+    width, height = size_wh
     if width <= 0 or height <= 0:
         raise ValueError("image dimensions must be positive")
     # Fit the longer side to the square; one shared scale preserves shape.
     scale = size / max(width, height)
     resized_size = (max(1, round(width * scale)),
                     max(1, round(height * scale)))
-    resized = image.resize(resized_size, resample=Image.Resampling.BICUBIC)
     # Center without cropping. An odd leftover pixel goes right or below.
-    left = (size - resized_size[0]) // 2
-    top = (size - resized_size[1]) // 2
+    return resized_size, ((size - resized_size[0]) // 2, (size - resized_size[1]) // 2)
+
+
+def fit_square(image, size, fill):
+    """Proportional bicubic resize into a ``size`` square on ``fill`` padding.
+
+    Returns the square image and its geometry in Pillow's (width, height)
+    convention; padding is L,T,R,B.
+    """
+    resized_size, (left, top) = square_layout(image.size, size)
+    resized = image.resize(resized_size, resample=Image.Resampling.BICUBIC)
     square = Image.new(image.mode, (size, size), fill)
     square.paste(resized, (left, top))
     return square, {
@@ -188,18 +196,26 @@ class DINOv2Preprocessor:
     """
 
     def __init__(self, size=518, *, wire_localization=False, static_mask=None, crop_size=512,
-                 image_filters=(), filter_device="cpu", resize_device=None):
+                 image_filters=(), filter_device="cpu", resize_device=None, wire_detector="heuristic",
+                 wire_mask_provider=None):
         if type(size) is not int or size <= 0 or size % 14:
             raise ValueError("size must be a positive integer divisible by 14")
         if type(crop_size) is not int or crop_size <= 0:
             raise ValueError("crop_size must be a positive integer")
+        if wire_detector not in ("heuristic", "nnunet"):
+            raise ValueError("wire_detector must be heuristic or nnunet")
         self.size = size
-        self.wire_localization = bool(wire_localization)
+        # nnU-Net supplies the wire used to place the crop, so localization stays on.
+        self.wire_detector = wire_detector
+        self.wire_localization = bool(wire_localization) or wire_detector == "nnunet"
+        self.wire_mask_provider = wire_mask_provider
         self.static_mask = static_mask
         self.crop_size = crop_size
         unknown = set(image_filters) - set(IMAGE_FILTERS)
         if unknown:
             raise ValueError(f"Unknown image filters: {sorted(unknown)}")
+        if {"vessel_enhancement", "contrast_vessel_enhancement"} <= set(image_filters):
+            raise ValueError("vessel_enhancement and contrast_vessel_enhancement are alternatives")
         self.image_filters = tuple(name for name in IMAGE_FILTERS if name in image_filters)
         self.filter_device = filter_device
         self.padding_rgb = tuple(round(value * 255) for value in MEAN)
@@ -241,8 +257,22 @@ class DINOv2Preprocessor:
         """Apply the enabled full-frame filters; the raw image is returned unchanged if none."""
         return self.filter_images([image])[0]
 
-    def localize_crop_box(self, history, depth_relative_mm):
-        """Return the wire-localized crop box (left, top, right, bottom)."""
+    def localize_crop_box(self, history, depth_relative_mm, case_id=None):
+        """Return the wire-localized crop box (left, top, right, bottom).
+
+        The heuristic detector uses notebook 08 recurring pieces. The nnU-Net
+        detector uses the mask returned by ``wire_mask_provider``.
+        """
+        if self.wire_detector == "nnunet":
+            from guidewire.data.wire_localization import crop_box_from_wire_mask
+            if self.wire_mask_provider is None:
+                raise ValueError("nnU-Net wire detection needs a wire mask provider")
+            mask = self.wire_mask_provider(history, case_id)
+            frame = history[-1]
+            shape = getattr(mask, "shape", None)
+            if shape is None or tuple(shape) != (frame.height, frame.width):
+                raise ValueError("nnU-Net mask shape does not match the newest history frame")
+            return crop_box_from_wire_mask(mask, crop_size=self.crop_size)
         from guidewire.data.wire_localization import localize_wire_crop
         return localize_wire_crop(
             history,
@@ -251,6 +281,28 @@ class DINOv2Preprocessor:
             crop_size=self.crop_size,
             device=self.filter_device,
         )
+
+    def scan(self, image, *, goal=False):
+        """CPU half of ``prepare_batch`` for one frame, safe to run on loader threads.
+
+        Computes what the device stages read: the frame's grayscale and ignore
+        mask, when a filter or (for history frames) the wire crop needs them.
+        With a GPU ``filter_device``, ``prepare_batch`` scans the frames there
+        instead, so this only wraps the image.
+        """
+        from guidewire.data.batch_preparation import scan
+        needed = bool(self.image_filters) or (self.wire_localization and not goal)
+        return scan(image, self.static_mask, masks=needed and torch.device(self.filter_device).type == "cpu")
+
+    def prepare_batch(self, goals, histories, *, model_history="all", case_ids=None):
+        """Batched ``prepare_case`` on ``filter_device``; see ``batch_preparation.prepare_batch``.
+
+        Returns ``goal`` [B,3,H,W], ``history`` [B,T,3,H,W] and ``crop_boxes``
+        with the same values as ``prepare_case``, without previews or geometry.
+        ``case_ids`` selects each case's nnU-Net mask when that detector places the crop.
+        """
+        from guidewire.data.batch_preparation import prepare_batch
+        return prepare_batch(self, goals, histories, model_history=model_history, case_ids=case_ids)
 
     def preview_image(self, image):
         """Return the model's RGB preview and geometry before normalization."""
@@ -317,7 +369,9 @@ class DINOv2Preprocessor:
         """
         check_history(case)
         crop_box = (
-            self.localize_crop_box(case["history"], case["depth_relative_mm"])
+            self.localize_crop_box(
+                case["history"], case["depth_relative_mm"], case.get("case_id")
+            )
             if self.wire_localization
             else None
         )
@@ -339,6 +393,7 @@ class DINOv2Preprocessor:
         if crop_box is not None:
             preparation.update({
                 "wire_localization": True,
+                "wire_detector": self.wire_detector,
                 "wire_crop_size": self.crop_size,
                 "wire_crop_box_ltrb": crop_box,
             })

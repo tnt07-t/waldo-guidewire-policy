@@ -3,8 +3,11 @@
 Maps are computed at native resolution and pooled onto the patch grid that
 ``DINOv2Preprocessor`` produces (proportional fit into a 518 square with
 centered padding, 14 px patches), so patch ``p`` here is DINOv2 token ``p``.
-Along-vessel distances come from Dijkstra on a downsampled grid whose step
+Along-vessel distances are shortest paths on a downsampled grid whose step
 cost falls where vesselness is high; no binary vessel mask or graph is needed.
+A roadmap on a CUDA device is searched there (``guidewire.geometry.grid_paths``,
+equal to Dijkstra up to float rounding); otherwise scipy's Dijkstra runs on
+the host, bit for bit as ``grid_graph`` defines it.
 """
 
 import functools
@@ -17,6 +20,7 @@ import torch
 import torch.nn.functional as F
 
 from guidewire.data.image_filters.torch_ops import correlate, gaussian_kernel
+from guidewire.geometry import grid_paths
 
 
 INPUT_SIZE = 518
@@ -94,30 +98,66 @@ def line_orientation(tensor_sums, eps=1e-8):
     return torch.stack((-(jxx - jyy), -2 * jxy)) / (trace + eps)
 
 
-def coarse_cost(roadmap, factor, floor=COST_FLOOR):
-    """Native [H, W] vesselness (0-1) -> numpy cost at 1/``factor`` resolution."""
+def coarse_cost_tensor(roadmap, factor, floor=COST_FLOOR):
+    """Native [H, W] vesselness (0-1) -> float64 cost at 1/``factor`` resolution, on the roadmap's device."""
     pooled = F.avg_pool2d(torch.as_tensor(roadmap, dtype=torch.float32)[None, None],
                           factor, ceil_mode=True)[0, 0]
-    return ((1 + floor) / (pooled.clamp(0, 1) + floor)).cpu().numpy().astype(np.float64)
+    cost = (1 + floor) / (pooled.clamp(0, 1) + floor)
+    # MPS has no float64; its searches run on the CPU.
+    return (cost.cpu() if cost.device.type == "mps" else cost).double()
+
+
+def coarse_cost(roadmap, factor, floor=COST_FLOOR):
+    """Native [H, W] vesselness (0-1) -> numpy cost at 1/``factor`` resolution."""
+    return coarse_cost_tensor(roadmap, factor, floor).cpu().numpy()
+
+
+def step_weights(cost, step):
+    """The ``grid_paths`` edge costs of ``grid_graph``: per ``grid_paths.STEPS`` entry, an [h, w] map.
+
+    An edge costs its length times the mean of its end costs, as in
+    ``grid_weights``; edges that would leave the grid cost inf.
+    """
+    height, width = cost.shape
+    maps = []
+    for dy, dx in grid_paths.STEPS:
+        weight = torch.full_like(cost, float("inf"))
+        a, b = _grid_ends(height, width, dy, dx)
+        weight[a] = math.hypot(dy, dx) * step * (cost[a] + cost[b]) / 2
+        maps.append(weight)
+    return maps
+
+
+GRID_STEPS = ((0, 1), (1, 0), (1, 1), (1, -1))
+
+
+def _grid_ends(height, width, dy, dx):
+    """Index pairs (a, b) of the [height, width] cells joined by one ``GRID_STEPS`` step."""
+    rows = slice(0, height - dy)
+    return (rows, slice(max(0, -dx), width - max(0, dx))), (slice(dy, None), slice(max(0, dx), width + min(0, dx)))
+
+
+def grid_weights(cost, step):
+    """Cost of every grid edge, step by step in ``GRID_STEPS`` order: its length times the mean of its end costs."""
+    height, width = cost.shape
+    weights = []
+    for dy, dx in GRID_STEPS:
+        a, b = _grid_ends(height, width, dy, dx)
+        weights.append((math.hypot(dy, dx) * step * (cost[a] + cost[b]) / 2).ravel())
+    return np.concatenate(weights)
+
+
+def _grid_pairs(height, width):
+    """(sources, targets): the end cells of every grid edge, in ``grid_weights`` order."""
+    ids = np.arange(height * width).reshape(height, width)
+    ends = [_grid_ends(height, width, dy, dx) for dy, dx in GRID_STEPS]
+    return (np.concatenate([ids[a].ravel() for a, _ in ends]),
+            np.concatenate([ids[b].ravel() for _, b in ends]))
 
 
 def grid_graph(cost, step):
     """Undirected 8-connected grid; an edge costs its length times the mean of its end costs."""
-    height, width = cost.shape
-    ids = np.arange(height * width).reshape(height, width)
-    sources, targets, weights = [], [], []
-    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
-        rows = slice(0, height - dy)
-        a_cols = slice(max(0, -dx), width - max(0, dx))
-        b_cols = slice(max(0, dx), width + min(0, dx))
-        a, b = ids[rows, a_cols], ids[dy:, b_cols]
-        length = math.hypot(dy, dx) * step
-        sources.append(a.ravel())
-        targets.append(b.ravel())
-        weights.append((length * (cost[rows, a_cols] + cost[dy:, b_cols]) / 2).ravel())
-    count = height * width
-    return csr_matrix((np.concatenate(weights), (np.concatenate(sources), np.concatenate(targets))),
-                      shape=(count, count))
+    return csr_matrix((grid_weights(cost, step), _grid_pairs(*cost.shape)), shape=(cost.size, cost.size))
 
 
 @functools.lru_cache(maxsize=16)
@@ -174,8 +214,12 @@ def coarse_node(points_xy, factor, shape):
 def along_vessel(roadmap, sources_xy, factor, *, exact=False):
     """[S, h, w] along-vessel distance, in native pixels, from each source on the 1/``factor`` grid.
 
-    ``exact`` builds the original upper-triangle graph per call; both give the same distances.
+    A roadmap on a CUDA device is searched there, all sources together. On
+    the host, ``exact`` builds the original upper-triangle graph per call;
+    both host graphs give the same distances.
     """
+    if torch.is_tensor(roadmap) and roadmap.device.type == "cuda" and not exact:
+        return along_vessel_tensor(roadmap, sources_xy, factor).cpu().numpy()
     cost = coarse_cost(roadmap, factor)
     nodes = coarse_node(sources_xy, factor, cost.shape)
     return search_field(cost, nodes, factor, exact=exact).reshape(len(nodes), *cost.shape)
@@ -268,6 +312,15 @@ class GoalField:
         farthest = max(float(np.hypot(nodes // width - row, nodes % width - col).min())
                        for nodes in node_sets)
         return (self.SLACK * farthest + self.MARGIN) * self.factor
+def along_vessel_tensor(roadmap, sources_xy, factor):
+    """[S, h, w] float64 along-vessel distance, in native pixels, on the roadmap's device.
+
+    One search per source on the 1/``factor`` grid, all of them together.
+    """
+    cost = coarse_cost_tensor(roadmap, factor)
+    nodes = coarse_node(sources_xy, factor, tuple(cost.shape))
+    return grid_paths.shortest_distances(step_weights(cost, factor), nodes)
+
 
 
 def sample_coarse(field, points_xy, factor):

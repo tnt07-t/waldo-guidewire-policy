@@ -13,7 +13,7 @@ from guidewire.data.image_filters import vessel_enhancement, wire_enhancement
 from guidewire.data.image_filters.torch_ops import exact_float32, frame_batches
 from guidewire.data.wire_localization import batched_stages
 from guidewire.geometry.fields import (
-    GRID, GoalField, along_vessel, coarse_node, line_orientation, log_distance, patch_centers,
+    GRID, GoalField, along_vessel, along_vessel_tensor, coarse_node, line_orientation, log_distance, patch_centers,
     patch_index, pool_max, pool_mean, sample_coarse, structure_tensor,
 )
 
@@ -166,11 +166,18 @@ def select_tokens(score, goal_patch, count):
 
 
 def pairwise(roadmap, points):
-    """[K, K, 2] log distances between patch centers: along vessels, then straight."""
-    fields = along_vessel(roadmap, points, PAIR_FACTOR)
-    flat = fields.reshape(len(points), -1)
-    nodes = coarse_node(points, PAIR_FACTOR, fields.shape[1:])
-    vessel = flat[:, nodes]
+    """[K, K, 2] log distances between patch centers: along vessels, then straight.
+
+    On a CUDA roadmap the K searches run there together and only the [K, K] distances come back.
+    """
+    if torch.is_tensor(roadmap) and roadmap.device.type == "cuda":
+        fields = along_vessel_tensor(roadmap, points, PAIR_FACTOR)
+        nodes = coarse_node(points, PAIR_FACTOR, tuple(fields.shape[1:]))
+        vessel = fields.reshape(len(points), -1)[:, torch.as_tensor(nodes, device=fields.device)].cpu().numpy()
+    else:
+        fields = along_vessel(roadmap, points, PAIR_FACTOR)
+        nodes = coarse_node(points, PAIR_FACTOR, fields.shape[1:])
+        vessel = fields.reshape(len(points), -1)[:, nodes]
     vessel = np.minimum(vessel, vessel.T)
     straight = np.hypot(*(points[:, None, :] - points[None, :, :]).transpose(2, 0, 1))
     return np.stack((log_distance(vessel), log_distance(straight)), -1).astype(np.float32)

@@ -2,18 +2,24 @@
 
 Channel 0 is the newest cleaned grayscale frame. Channel 1 is the black
 top-hat response. Checkpoints stay outside Git and are passed as a path.
+
+Prediction runs in this process: the channels are built on the GPU with the
+arithmetic ``guidewire.nnunet.export.write_image_channels`` uses for the
+training PNGs, and one ``nnUNetPredictor`` per model folder and fold is
+loaded once and kept. Its settings are those of
+``nnUNetv2_predict_from_modelfolder``'s defaults (sliding windows with step
+0.5, Gaussian weighting, mirroring), so the masks match the command's.
 """
 
 import json
-import shutil
-import subprocess
-import tempfile
 from pathlib import Path
+import threading
 
 import numpy as np
 from PIL import Image
+import torch
 
-from guidewire.nnunet.export import fit_static_mask, write_image_channels
+from guidewire.nnunet.export import fit_static_mask
 
 
 EXPECTED_CHANNELS = ("cleaned_gray", "tophat_7px")
@@ -120,29 +126,71 @@ def map_segmenter_cases(dataset, splits):
     return mapping, missing
 
 
-def predict_fold(frames, stems, model_folder, fold, output_dir, static_mask):
-    """Write Dataset 503 channels and run one fold's best checkpoint."""
-    output_dir = Path(output_dir)
-    output_dir.mkdir(parents=True, exist_ok=True)
+def default_device():
+    return "cuda" if torch.cuda.is_available() else "cpu"
+
+
+def dataset_503_inputs(frames, static_mask, device):
+    """Float32 numpy [N, 2, 1, H, W] nnU-Net inputs of same-sized Pillow frames.
+
+    Per frame, the 8-bit cleaned gray and the 8-bit black top-hat scaled by
+    its 99.9th percentile over unignored pixels, as ``write_image_channels``
+    saves them and nnU-Net's natural-image reader loads them back. The
+    refill, the filters and the quantile run batched on ``device``.
+    """
+    from guidewire.data import wire_localization as wire
+    from guidewire.data.batch_preparation import scan_frames, worker_pool
+    from guidewire.data.image_filters import torch_ops
+
+    with torch.inference_mode(), torch_ops.exact_float32():
+        levels, ignore, _ = scan_frames(frames, [static_mask], [(frame, 0) for frame in range(len(frames))],
+                                        device, worker_pool())
+        table = torch.from_numpy(np.arange(256, dtype=np.float32) / 255.0).to(device)
+        clean = torch_ops.smooth_fill(table[levels.long()][:, None], ignore)
+        response = torch_ops.black_tophat(torch_ops.gaussian(clean, wire.WIRE_BLUR), wire.WIRE_WINDOW)
+        response = torch.where(ignore, torch.zeros_like(response), response)
+        scales = [max(scale, 1e-6) for scale in torch_ops.masked_quantile(response, ~ignore, 0.999)]
+        scale = torch.tensor(scales, dtype=torch.float32, device=device).view(-1, 1, 1, 1)
+        channels = torch.cat((clean * 255.0, response / scale * 255.0), 1)
+        channels = channels.round().clamp_(0, 255)
+    return channels.cpu().numpy()[:, :, None]
+
+
+_PREDICTORS = {}
+_PREDICTORS_LOCK = threading.Lock()
+
+
+def predictor(model_folder, fold, device):
+    """The kept ``nnUNetPredictor`` of one fold's best checkpoint on ``device``."""
     model_folder = resolve_model_folder(model_folder)
-    checkpoint = model_folder / f"fold_{fold}" / "checkpoint_best.pth"
-    if not checkpoint.is_file():
-        raise FileNotFoundError(f"Missing checkpoint: {checkpoint}")
-    check_dataset_503_channels(model_folder)
-    with tempfile.TemporaryDirectory(prefix="waldo-nnunet-input-") as temporary:
-        inputs = Path(temporary)
-        for frame, stem in zip(frames, stems):
-            write_image_channels(frame, static_mask, inputs, stem, extra_tophat=True)
-        command = [
-            "nnUNetv2_predict_from_modelfolder",
-            "-i", str(inputs),
-            "-o", str(output_dir),
-            "-m", str(model_folder),
-            "-f", str(fold),
-            "-chk", "checkpoint_best.pth",
-        ]
-        subprocess.run(command, check=True)
-    return output_dir
+    key = (str(model_folder), int(fold), str(device))
+    with _PREDICTORS_LOCK:
+        if key not in _PREDICTORS:
+            checkpoint = model_folder / f"fold_{fold}" / "checkpoint_best.pth"
+            if not checkpoint.is_file():
+                raise FileNotFoundError(f"Missing checkpoint: {checkpoint}")
+            check_dataset_503_channels(model_folder)
+            from nnunetv2.inference.predict_from_raw_data import nnUNetPredictor
+
+            loaded = nnUNetPredictor(
+                tile_step_size=0.5, use_gaussian=True, use_mirroring=True,
+                perform_everything_on_device=torch.device(device).type == "cuda",
+                device=torch.device(device), verbose=False, verbose_preprocessing=False, allow_tqdm=False,
+            )
+            loaded.initialize_from_trained_model_folder(str(model_folder), use_folds=(int(fold),),
+                                                        checkpoint_name="checkpoint_best.pth")
+            _PREDICTORS[key] = loaded
+        return _PREDICTORS[key]
+
+
+def predict_masks(frames, model_folder, fold, static_mask, *, device=None):
+    """Bool [H, W] wire masks of same-sized Pillow frames from one fold's best checkpoint."""
+    device = device or default_device()
+    inputs = dataset_503_inputs(list(frames), static_mask, device)
+    model = predictor(model_folder, fold, device)
+    # The natural-image reader gives 2D images this spacing; segmentations come back [1, H, W].
+    return [model.predict_single_npy_array(image, {"spacing": (999, 1, 1)}, None, None, False)[0] > 0
+            for image in inputs]
 
 
 def read_mask(path, shape=None):
@@ -154,6 +202,35 @@ def read_mask(path, shape=None):
 
 def history_stem(case_id, index):
     return f"{case_stem(case_id)}_h{index}"
+
+
+def latest_masks_for_cases(cases, model_folder, splits, case_episodes, cache_dir, static_mask):
+    """Newest-frame nnU-Net masks, using an out-of-fold checkpoint when required.
+
+    Episodes the segmenter never saw use the first available fold. A case whose
+    episode was used to train every available fold raises ValueError.
+    """
+    model_folder = resolve_model_folder(model_folder)
+    folds = available_folds(model_folder)
+    if not folds:
+        raise FileNotFoundError(f"No fold_*/checkpoint_best.pth under {model_folder}")
+    seen = segmenter_episodes(splits, case_episodes)
+    grouped = {}
+    for case in cases:
+        fold = fold_for_episode(case["episode"], splits, case_episodes, folds)
+        if fold is None:
+            if str(case["episode"]) in seen:
+                raise ValueError(
+                    "No out-of-fold nnU-Net checkpoint for episode " + str(case["episode"])
+                )
+            fold = folds[0]
+        grouped.setdefault(fold, []).append(case)
+    masks = {}
+    for fold, fold_cases in grouped.items():
+        masks.update(cached_or_predict(
+            fold_cases, model_folder, fold, cache_dir, static_mask, history=False
+        ))
+    return masks
 
 
 def cached_or_predict(cases, model_folder, fold, cache_dir, static_mask, *, history=False):
@@ -172,21 +249,17 @@ def cached_or_predict(cases, model_folder, fold, cache_dir, static_mask, *, hist
         else:
             jobs.append((case, case["history"][-1], case_stem(case["case_id"])))
     missing = [(case, frame, stem) for case, frame, stem in jobs if not (cache_dir / f"{stem}.png").is_file()]
-    if missing:
-        with tempfile.TemporaryDirectory(prefix="waldo-nnunet-pred-") as temporary:
-            predict_fold(
-                [frame for _case, frame, _stem in missing],
-                [stem for _case, _frame, stem in missing],
-                model_folder,
-                fold,
-                temporary,
-                static_mask,
-            )
-            for _case, _frame, stem in missing:
-                source = Path(temporary) / f"{stem}.png"
-                if not source.is_file():
-                    raise FileNotFoundError(f"nnU-Net did not write {stem}.png")
-                shutil.copy2(source, cache_dir / f"{stem}.png")
+    # Frames go to the predictor in groups of one size, a case's worth at a time.
+    for start in range(0, len(missing), 8):
+        group = missing[start:start + 8]
+        sizes = {}
+        for _case, frame, stem in group:
+            sizes.setdefault(frame.size, []).append((frame, stem))
+        for same in sizes.values():
+            masks = predict_masks([frame for frame, _ in same], model_folder, fold, static_mask)
+            for (_frame, stem), mask in zip(same, masks):
+                # Label values as the command writes them: 0 background, 1 wire.
+                Image.fromarray(mask.astype(np.uint8)).save(cache_dir / f"{stem}.png")
     if history:
         masks = {}
         for case in cases:

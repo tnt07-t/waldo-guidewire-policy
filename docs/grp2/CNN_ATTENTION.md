@@ -101,6 +101,46 @@ the pipeline finished; class recalls and learning curves determine interpretatio
 When finished, exit the compute shell and allocation shell, then check
 `squeue -u "$USER"`. Cancel only the recorded allocation if still active.
 
+### Feature extraction speed
+
+Extraction prepares whole batches of cases on the GPU through `DINOv2Preprocessor.prepare_batch` (`guidewire/data/batch_preparation.py`).
+This covers `--wire-localization`, every image filter flag such as `--contrast-vessel-enhancement`, and the resize to the model input.
+The preparation arithmetic is unchanged, and the tests keep `prepare_case` as the reference.
+On invented native-size frames the crop boxes were identical, and the model inputs were identical up to float32 rounding in the filters: in one run 3 of 6.4 million values differed, each by one 8-bit level.
+
+- Worker threads decode the next batch and build its ignore masks while the GPU prepares the current one.
+- Each frame is refilled once, and the wire crop and the first filter share the result.
+- The refill blurs only windows around the pixels still to fill, about a ninth of the arithmetic at the native frame size.
+- Connected pieces and crop centers run on worker threads, and the path lengths use scipy's compiled Dijkstra.
+- Filter outputs stay on the GPU for the crop, a bit-exact port of Pillow's bicubic resize, and the normalization.
+- Temporal heads (`mean_mlp`, `attention`, `gru`, `lstm`) now use this batched path too, and the latency benchmark calls it with one case.
+
+Temporal heads previously encoded one image per call.
+Their features now come from batched encoder calls, which can differ in the last float digits.
+
+Local measurements used invented 1065 x 1050 frames on an Apple GPU (MPS) and exclude decoding and the encoder.
+MPS has no float64, so one vessel-map quantile ran on the CPU in both columns.
+They are not Perlmutter results.
+
+| Preparation, model inputs | Before (ms/case) | After (ms/case) |
+|---|---:|---:|
+| Wire crop, goal + latest | 251 | 136 |
+| Wire crop, goal + six frames | 513 | 141 |
+| Contrast vessel map + wire crop, goal + latest | 460 | 263 |
+| Contrast vessel map + wire crop, goal + six frames | 1239 | 569 |
+
+With the CPU as the filter device, goal + latest went from 3.5 s to 0.49 s per case for the wire crop and from 5.8 s to 1.9 s with the contrast vessel map.
+
+The A100 speed-up is not measured yet.
+Measure it inside a GPU allocation; the script prints only aggregate timings and whether both paths agree:
+
+```sh
+python3 -B -m guidewire.diagnostics.preparation_speed --split-position 0 --cases 64 \
+  --wire-localization --contrast-vessel-enhancement
+```
+
+For the change against an older commit, compare `extraction_seconds` in the `metrics.json` of two otherwise equal runs.
+
 ## Diagnostics and outputs
 
 `guidewire/diagnostics/temporal.py --help` lists checkpoint-inspection options. Inspect

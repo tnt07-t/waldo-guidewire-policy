@@ -109,6 +109,31 @@ class DetectorPipelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_dataset_503_channels(model)
 
+    def test_in_process_nnunet_inputs_match_the_written_channels(self):
+        from PIL import ImageDraw
+        from guidewire.pipeline.nnunet_infer import dataset_503_inputs
+
+        frames = []
+        for step in range(3):
+            image = Image.new("L", (420, 360), 190)
+            draw = ImageDraw.Draw(image)
+            draw.line([(109, 105), (245, 105), (270, 164), (360, 164)], fill=100, width=12)
+            draw.line([(0, 105), (96 + 2 * step, 105)], fill=35, width=3)
+            frames.append(image.convert("RGB"))
+        static = np.zeros((360, 420), dtype=bool)
+        static[300:340, 20:90] = True
+        inputs = dataset_503_inputs(frames, static, "cpu")
+        self.assertEqual(inputs.shape, (3, 2, 1, 360, 420))
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, frame in enumerate(frames):
+                write_image_channels(frame, static, tmp, f"f{index}", extra_tophat=True)
+                for channel in range(2):
+                    written = np.asarray(Image.open(Path(tmp) / f"f{index}_000{channel}.png"), dtype=np.float32)
+                    # Float32 filter rounding can move a level by one.
+                    difference = np.abs(inputs[index, channel, 0] - written)
+                    self.assertLessEqual(float(difference.max()), 1.0)
+                    self.assertLess(float((difference > 0).mean()), 0.001)
+
     def test_out_of_fold_assignment(self):
         splits = [
             {"train": ["case_2"], "val": ["case_1"]},

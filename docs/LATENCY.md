@@ -34,3 +34,50 @@ The optional `--history-frames 4` selects f3–f6 throughout. `--crop-encoder no
 The [existing selected-head timer](../guidewire/pipeline/latency.py) uses the full-shape path with the already fitted head. It retains two warmups, one decision per selected case and the cached-prediction mismatch count. Its stages are overlapping host spans. Require zero mismatches. The initial GPU worker setting allows one worker per scanned frame, bounded by available CPUs. A measured optimum on Perlmutter remains open.
 
 P1, P2 and P3 stay in the [separate routing review](VESSEL_ROUTING_PLAN.md). The classifier continues to use its original strict route and temporal field. The training loop and feature caches are unchanged. Current [benchmark results and verification limits](BENCHMARK_PROGRESS.md#local-per-decision-latency-experiment--december-14) distinguish synthetic timings from real runs.
+
+## Every model: test accuracy and trained-model latency
+
+`scripts/benchmark_all/run.sh` trains each model family, scores it once on the test partition and times its trained decision path.
+It needs one node with four GPUs, and starts one run on each GPU.
+
+```bash
+salloc -A YOUR_GPU_ACCOUNT -C gpu -q interactive -N 1 --gpus=4 --exclusive -t 04:00:00
+cd waldo-guidewire-policy && git checkout andrew/speed && git pull --ff-only
+NNUNET_MODEL=/path/to/Dataset503/trainer bash scripts/benchmark_all/run.sh
+```
+
+| GPU | Run | Models |
+|---|---|---|
+| 0 | `pipeline` | crop-only, heuristic crop + geometry, nnU-Net crop + geometry, and the `geometry` and `geometry_metadata_series` transformers on each detector's masks; crop-only is scored but not timed |
+| 1 | `votes` | three-seed geometry votes on strongest-soft, original-soft and strongest-binary wire input |
+| 2 | `heads-resnet18` | frozen ResNet-18 with `latest_goal_mlp`, `goal_metadata_mlp`, `latest_mlp`, `mean_mlp`, `attention`, `gru` and `lstm` heads, full frame then wire crop |
+| 3 | `heads-dinov2` | the same heads on frozen DINOv2 |
+
+The script stops before starting if CuPy is missing or built for another CUDA version than torch.
+Without `NNUNET_MODEL` the nnU-Net arms are skipped; with it, `nnunetv2` must be installed in the environment.
+Each model selects its checkpoint by validation balanced accuracy, and the test partition never chooses between seeds.
+The selected model is then timed batch-one on up to 16 evenly spaced test cases, from decoded frames to a decision, with CUDA synchronization.
+Each timed decision is compared with the model's scored prediction for that case, so the report shows that the timed path is the scored model.
+Each nnU-Net decision predicts its six masks afresh with the predictor loaded once in the process; no mask cache is read.
+
+Each run is pinned to the 32 CPUs `nvidia-smi topo -m` lists as nearest its GPU, while the other three runs share the node.
+Memory bandwidth and the file system are shared, so a later latency-only rerun on an idle node can be slightly faster.
+
+`RUN_ROOT/SUMMARY.md` collects every model into one table, and `RUN_ROOT/logs/<run>.log` holds each run's output.
+`python -m guidewire.evaluation.benchmark_summary RUN_ROOT` rebuilds the table from finished runs.
+
+## What runs on the GPU
+
+The heuristic decision path is the `Inference` engine above, unchanged by the benchmark merge: Triton fills, crests and Frangi kernels on the GPU, and exact, bounded SciPy searches and piece extraction on the host, checked against the reference.
+
+The benchmark merge moved these other steps onto the GPU on a CUDA device:
+
+- The 128-source pairwise vessel distances of the geometry transformers and votes run as one batched min-plus search there (`guidewire/geometry/grid_paths.py`, used by `descriptors.pairwise` and `fields.along_vessel` for CUDA roadmaps).
+  Its distances equal Dijkstra's to within float rounding (`tests/test_grid_paths.py`).
+- `batched_stages` finds the wire pieces, their recurrence and their pixels there (`guidewire/data/device_pieces.py`, CuPy labelling renumbered in scipy's raster order).
+  The geometry descriptors of the transformers and votes read these stages.
+- The frozen-encoder heads of `guidewire.temporal.evaluation` scan, crop, resize and normalize their frames there with Pillow's integer arithmetic (`batch_preparation.prepare_images`, `gray_levels`).
+- nnU-Net runs in the same process with one predictor per fold, and its two input channels are built on the GPU (`nnunet_infer.predict_masks`).
+  Timed nnU-Net decisions predict their masks afresh; no mask cache is read.
+
+On the CPU, and on Apple's MPS device, which lacks float64, the same functions fall back to numpy and SciPy, which the tests keep as the reference.

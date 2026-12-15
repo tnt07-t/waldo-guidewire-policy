@@ -144,6 +144,142 @@ The local-only `notebooks/vit_tip_occlusion_pilot.ipynb` uses one split-0 traini
 
 For scoring, use the saved split-0 summary-static checkpoint and its saved movement scales. Each occlusion changes only the newest frame. Compare the change in ADVANCE probability from the original for the tip and nearby patches. The tip patch may also cover surrounding structures, so use this case to check that the edits are interpretable and the workflow runs. Keep images, patch coordinates and per-case scores on Perlmutter.
 
+## Single-frame geometry review on Perlmutter
+
+From a Perlmutter checkout containing the review code, run this in the project Python environment with PyTorch, NumPy, SciPy, and Pillow:
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --count 6
+```
+
+The command selects the first six distinct episodes in the split-0 training list and decodes only `f6` for each. It uses `DATA_DIR` when set and otherwise reads `$PSCRATCH/CS5470_FinalProject/shorthorizon2`. Start with `--count 1` for a smoke check. Use `--device cuda` on a GPU allocation to put the Frangi filter on the GPU. Open the PNG panels from the printed scratch directory in the Perlmutter VS Code session. Keep panels and per-case notes on Perlmutter.
+
+Run `python -m guidewire.diagnostics.review_single_frame --all-training` to render all 267 split-0 training cases in split order. Each PNG is named for its one-based training position, from `train-001.png` through `train-267.png`.
+
+By default each panel compares two vessel filters side by side (`--vessels compare`); pass `--vessels frangi` or `--vessels contrast` for the earlier four-tile panel with one filter.
+The `frangi` filter is the notebook 09 port, whose sensitivity `c` comes from the 99.5th percentile of the whole frame, so the catheter and bone edges set the scale and faint vessels fall below the map threshold.
+The `contrast` filter first measures each pixel in log intensity against its sigma 30 surroundings, because X-ray attenuation multiplies and the same dye is the same log step in bright and dark regions.
+It divides that detail by the local texture level (sigma 40, clipped at the 95th percentile and floored at the 25th), sets `c` to twice the median Hessian strength, and keeps a scale only where both sides across the tube are brighter than its centre, which damps step edges such as vertebral borders.
+The relative-contrast tile shows that normalized input with vessels dark.
+In the local-contrast vessel map, that tile also guides the gap filling: a gap pixel at least 1.5 texture units darker than its surroundings is free to cross, so bridges follow faint dark valleys for up to three times the plain 24 pixel search, while gaps across bright background stay expensive.
+Thin dark bone lines still pass this single-frame check, and only motion or dye history can separate them.
+
+For each case, first inspect the native `f6` and identify the visible wire and tip independently. Compare with the cleaned frame, then check whether the cyan wire and tip arrow follow the physical wire. The pink ring shows the original `goal_xy`. The vessel map shows connected vessels in white on black. Frangi pieces of at least 0.10 response are joined across gaps of up to about 24 empty pixels along the cheapest path, which follows faint response where it exists. A joined group stays white when it reaches a strong seed (at least 0.35) and covers at least 400 pixels. Bridged gaps take the brightness of the vessel ends they join. Weak or isolated response stays dim gray. Compare the vessel map to the green route and its entrance arrow. Gold dashes show gaps from the tip or goal to the nearest supported route cell. Verify that the green path follows a vessel and that the displayed angle agrees with the visible directions. A small angle indicates alignment and an angle near 180° indicates opposing directions. The endpoint order, Frangi response and path are image-based estimates. Record ambiguous human judgments, false tips, and implausible routes independently of the automatic flags.
+
+### Compare the current wire with the catheter-anchored detector
+
+The current single-frame wire ranks thin pieces by their absolute top-hat, so a wire inside dye loses to the walls of a hollow catheter over bright lung.
+The anchored detector divides the top-hat by the local closing (`1 - I / closing(I)`), so a wire over dye and over lung score alike.
+It marks the catheter where a thin ridge has a parallel partner 4-10 px away across a brighter lumen, drops thin pieces that lie mostly on it, and resets the thresholds without it.
+From the catheter end nearest `goal_xy` it follows the cheapest path toward the goal, preferring thin dark ridges and crossing dye or a contrast-filled catheter tip when needed.
+The wire is the chain of thin pieces met along that path without a gap of more than 40 px, and the tip is its end farthest from the catheter.
+Without a catheter or a chain it falls back to the strongest remaining piece, weighted by catheter proximity when a catheter end exists.
+
+```bash
+module load pytorch/2.13.0
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --wire-detector anchored --workers 8
+```
+
+Use `--count 6` for a smoke check.
+Each panel shows native `f6`, the relative top-hat with the catheter in brown, the current wire, and the anchored wire with the orange catheter mask and end marker and the gold path.
+The two status lines below report the current flags and how the anchored wire was found.
+Record per case whether each detector follows the physical wire and where each tip lands, and note cases where the catheter is missed or covers a vessel.
+These parameters are first guesses tuned only on invented frames.
+
+### Follow the device to its distal end
+
+While the guidewire is still inside the catheter, the strongest thin piece can be a stretch of the catheter, cut out where it crosses bone or vessels.
+The current heuristic then calls the piece end farther from the border the tip, which can point back down the catheter, hundreds of pixels from the real tip.
+The device trace (`guidewire/diagnostics/device_trace.py`) keeps the current piece and follows the curve from both of its ends on the relative top-hat `1 - I / closing(I)`, which scores a dark line over dye and over lung alike.
+Each 3 px step takes the strongest ridge in a ±20° fan ahead, and over gaps of up to 24 px the fan reaches further from the last accepted point.
+A step is accepted at 40% of the chosen piece's median relative top-hat, so a trace stops before faint vessels.
+If exactly one trace ends within 20 px of the border, or of a masked region joined to it, the device enters there and the other trace's end becomes the tip.
+If the border trace starts from the heuristic's proximal end, the tip moves only when the other trace adds at least 30 px.
+Otherwise the current tip stands.
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --positions 5 --wire-detector traced
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --wire-detector traced --workers 8
+```
+
+`--positions` renders the listed one-based training positions, as numbered in `train-NNN.png`.
+Each panel shows native `f6`, the relative top-hat with both gold traces and an orange ring at a border end, the current wire, and the device-traced wire.
+The status lines report the current flags and what the trace decided.
+Check that every moved tip lands on the physical tip, and that cases the current heuristic already gets right keep their tip.
+`analyze_frame(..., trace=True)` applies the same step before the vessel route.
+These parameters are first guesses tuned only on invented frames.
+
+### Compare the heuristic with Suhani’s nnU-Net
+
+From the updated checkout on a Perlmutter GPU allocation, activate the existing nnU-Net environment and set `NNUNET_MODEL` to the accessible Dataset 503 model directory containing `fold_0/checkpoint_best.pth`, `dataset.json`, and `plans.json`. Run:
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --all-training \
+  --wire-mode compare --device cuda --nnunet-model "${NNUNET_MODEL:?Set NNUNET_MODEL to Suhani's Dataset 503 model directory}"
+```
+
+Use `--count 1` in place of `--all-training` for a smoke check. Each comparison panel shows native `f6`, the heuristic overlay, and the nnU-Net mask in the same native coordinates. Switch to `--wire-mode nnunet` for just the original and learned overlay. For the original four-panel gallery, use the default `heuristic` mode without any nnU-Net argument.
+
+Inference uses the pilot’s cleaned grayscale and black top-hat channels. The printed gallery directory also contains `nnunet-masks`. To rerender, replace `--nnunet-model` with `--nnunet-masks /path/to/nnunet-masks` and omit `--device cuda` for CPU rendering. The mask directory must cover every requested position. Keep the source images, channels, masks, and galleries on Perlmutter. This is a visual review of the steering training split, which includes cases the segmenter trained on.
+
+Review the three-frame heuristic below before starting learned-mask inference. For the later nnU-Net comparison, use real learned masks from one case or the six saved validation predictions if available. Compare the original, heuristic wire/tip overlay, and learned mask on the same `f6` frames. Inspect wire continuity, false positives, and the visible endpoint before expanding to all 267 training cases. A reliable learned tip can then be evaluated as a start point for the existing Frangi route search toward `goal_xy`.
+
+### Review wire progression across two or three frames
+
+Run the full split-0 training comparison directly from the updated Perlmutter checkout in a compute allocation. Set workers to fit the allocated CPUs and memory. The temporal heuristic runs on CPU.
+
+```bash
+module load pytorch/2.13.0
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --frames 3 --layers compare --workers 2
+```
+
+Each training PNG shows original f4, f5 and f6 above three cleaned f6 overlays. Edge, native-size fixed overlay (including warning and logo), and cursor masking plus smooth filling feed all three detectors. Read left to right. `baseline` preserves the overlap tracker. `appearance` rescores up to four strong pieces by contrast, projected length, smoothness, historical support, intensity and width consistency. It rejects a candidate if any five-sample centerline median differs from its overall median by more than 24 grayscale levels. Among candidates scoring at least 70% of the best, it prefers coherent endpoint travel with overlapping shafts and stable appearance. A border-only tip has no motion history. `combined` adds a short aligned faint extension in orange only if its median intensity and width agree within 24 levels and 45% and it passes internal consistency checks. Gaps remain unfilled. These are provisional tolerances. Check false rejections at crossings and meaningful changes in tip position. The printed processing times cover the selected variants together and exclude image I/O, learned inference and panel rendering.
+
+Select one variant with `--layers baseline`, `--layers appearance` or `--layers combined`. Omitting `--layers` keeps the original temporal review.
+
+Use `--frames 2` for `f5–f6` or omit the flag for the original `f6` review. For a comparison on a GPU allocation, use the existing nnU-Net environment and run:
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --all-training --frames 3 \
+  --wire-mode compare --nnunet-model "${NNUNET_MODEL:?Set NNUNET_MODEL to Suhani's Dataset 503 model directory}"
+```
+
+Use `--wire-mode nnunet` to show only the learned detections. The temporal gallery shows each detector’s chronological frames, the latest tip estimate, and a map of where the earlier masks overlap. Cyan marks the selected wire, muted purple marks other candidates, and gold connects the estimated tip positions. The cyan arrow is the latest local wire tangent. The tip can travel in the opposite direction during retraction.
+
+The detector runs separately on each frame. Recent overlap gives matching candidates a modest boost, with the final shape constrained to pixels detected in `f6`. The track requires overlapping components and one endpoint that moves more than the other. Missing or ambiguous matches are labeled in the panel. Sudden image motion, foreshortening, and stable tips can make this cue inconclusive. Suhani trained on `f6`, so masks from older frames are an exploratory use of the checkpoint.
+
+Saved masks use `case_<id>_f4.png`, `case_<id>_f5.png`, and the existing `case_<id>.png` for `f6`. A three-frame mask cache also works with two or one frame. Keep the masks and gallery on Perlmutter.
+
+### Compare vessel maps at a fixed tip
+
+In an interactive Perlmutter compute shell with this checkout, run the CPU gallery on split 0. Keep the entire output in scratch.
+
+```bash
+module load pytorch/2.13.0
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_vessels --all-training --workers 16
+```
+
+Use at most the allocated CPU count. The default tip is Appearance on f4–f6, with no faint extension. Select `--tip single`, `baseline`, `appearance` or `combined` for a separate run. A border estimate has no motion evidence. One tip and tangent are held fixed within each panel. When there is no estimate or an endpoint is masked, inspect the maps alone. Snapped vessel cells can differ between maps. Gold connectors show those distances. Both columns use the same Dijkstra settings. Optional `--turn-cost` applies a heading penalty of 18 times one minus the cosine of the turn to **both** paths. It can discourage false turns at crossings but can also penalize real forks.
+
+The two columns show **Baseline** and **Layered**. Read the unmarked maps above the route overlays. Baseline uses Frangi on cleaned f6. Layered divides out the sigma-60 background and adds back 70% of the seven-pixel black top-hat before Frangi to reduce narrow wire shortcuts. This can also weaken narrow vessels. The same processing applies to any accepted history frame. Without a clearer aligned frame the candidate uses processed f6 alone. This compares the combined method as a whole and cannot attribute gains to individual layers.
+
+History adapts notebook 10 to one case. Rank usable half-resolution area above or equal to 0.15 with a common sensitivity (median of the six half-maximum Hessian norms). This differs from the training-wide calibration and episode grouping. Relative rank can favor clutter. Check only scores above f6, in descending order. Estimate translation by cross-correlating masked band-pass images at half resolution. Require correlation at least 0.55, peak margin 0.05 outside four half-resolution pixels and shifts up to 16 native pixels per axis. Local motion can still misalign branches. Take the larger of current and 75% of aligned earlier response only on jointly valid pixels with current response at least 0.08 or response at least 0.20 within a five-pixel square radius. These settings are exploratory. No future cases, action labels or marked goal image enter the maps.
+
+Review tip validity separately. For each map record visible branch coverage, lost anatomy and false lines even if routing abstains. For readable anatomy with a credible tip, compare branch choice, gaps, crossing errors and entrance direction. Keep border-only tips and unreadable cases separate. Higher connection counts alone do not show better routing. Private JSON beside each PNG includes tip source and status, history selection, route flags, projected lengths, length-to-chord ratios, entrance vectors, angles, snap gaps and processing times in the order printed by the runner. Angles compare the wire tangent with the route entrance, independent of travel direction. These are 2D diagnostics only.
+
+### Single-frame review gate and paired classifier plan
+
+The following protocol is proposed. The local synthetic pilot verified panel generation. The independent Perlmutter audit and classifier comparison are pending.
+
+1. **Fix the audit sample.** Use the episode-diverse six-case split-0 training pilot above. Keep a separate challenge set for difficult cases. Audit both flagged and unflagged predictions and report each sample separately so enrichment for failures does not distort pilot coverage.
+2. **Record independent marks before revealing estimates.** In a staged review, show only raw native-resolution `f6`, with action and predictions hidden. Mark the tip and a nearby proximal point on the wire. Their displacement from proximal point to tip defines the forward direction. Then reveal `goal_xy` and mark the visible vessel branch toward it and its entrance direction, or record ambiguous branch or unreadable anatomy. Save the marks before revealing cleanup, continuous vessel response and the overlay. The current combined panel already draws wire and route arrows. Highlight the actual tangent segments used for both arrows in the proposed review and keep both endpoint snap gaps visible. Verify that 0° means aligned and 180° means opposite.
+3. **Set and apply the gate.** Use repeated independent human marks on training cases to set native-pixel and angular tolerances before scoring predictions. Check tip offset, tip direction and reversals, route entrance direction, agreement with the chosen branch, vessel support across the route, snap gaps, and whether cleanup removes visible anatomy or leaves artifacts that drive a prediction. Report usable and ambiguous counts over all reviewed cases, plus pass/failure counts with the number assessable for each check. Count confident-looking failures among unflagged cases. Revise the estimator or flags for unflagged reversals or unsupported routes, then repeat the gate on fresh, previously untouched training episodes. Tran reviews the evidence and approves moving to classification.
+4. **Lock both inputs and the analysis after signoff.** Freeze geometry features and flags. Compare geometry alone against identical geometry plus one frozen DINOv2 embedding of cleaned `f6` before any review annotations. Fix the encoder, input preparation and pooling before fitting. Keep the encoder frozen throughout. Use the same 267 split-0 training rows and 80 validation rows in both arms, retaining ambiguous rows with shared flags and imputing missing geometry from each fold’s training rows.
+5. **Fit and compare matched predictions.** Use identical episode-grouped training-only cross-validation folds, logistic heads, scaling procedure, class-weight rule, decision threshold and candidate `C` grid. Fit scaling and imputation inside each training fold and select `C` separately per arm by training-fold cross-validation. Refit on all training episodes and score validation once. Report each arm’s balanced accuracy and per-action recall, the paired balanced-accuracy difference (embedding arm minus geometry), and an interval from resampling whole validation episodes with both arms’ predictions kept together. Report discordant correctness counts in both directions and usable/ambiguous coverage with denominators. This split-0 comparison is exploratory. Reserve all 69 test rows. Action labels represent operator decisions. Keep images, marks, embeddings and per-case predictions on Perlmutter and share only aggregates.
+
 ## Independent tip and crop audit on Perlmutter
 
 **Question.** Can a person identify the physical guidewire tip in the latest frame, and does Andrew’s frozen estimate agree well enough to inform crop coverage? The goal marker shows where the operator is aiming and can be far from the tip.

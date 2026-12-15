@@ -16,6 +16,7 @@ import time
 
 import torch
 
+from guidewire.data.batch_preparation import prepare_images
 from guidewire.data.dataset import GuidewireDataset
 from guidewire.data.preprocessing import CHECKPOINT, DINOv2Preprocessor
 from guidewire.data.wire_localization import fit_static_mask
@@ -32,8 +33,7 @@ def extract_case(case, prepare, encoder, static_mask, *, tokens=TOKENS, device="
     geometry = case_geometry(images, case["goal_xy"], case["depth_relative_mm"],
                              case["history_offsets_s"], static_mask=static_mask,
                              tokens=tokens, device=device)
-    pixels = torch.stack([prepare.prepare_image(image)["tensor"] for image in images])
-    patches = encoder.encode_patches(pixels)
+    patches = encoder.encode_patches(prepare_images(prepare, images, device=encoder.device))
     positions = torch.from_numpy(geometry["positions"]).to(patches.device)
     return {
         "visual": patches[:, positions].half().cpu(),

@@ -750,6 +750,40 @@ class WireLocalizationTests(unittest.TestCase):
         box = prep.localize_crop_box(frames, [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0])
         self.assertEqual(box, (30, 20, 90, 80))
 
+    def test_nnunet_wire_detector_centers_the_crop_on_the_mask_midpoint(self):
+        frames = [Image.new("RGB", (120, 100), (180, 180, 180)) for _ in range(6)]
+        mask = __import__("numpy").zeros((100, 120), dtype=bool)
+        mask[40:70, 88:91] = True
+        prep = DINOv2Preprocessor(
+            size=56, crop_size=60, wire_detector="nnunet",
+            wire_mask_provider=lambda history, case_id: mask,
+        )
+        self.assertTrue(prep.wire_localization)
+        box = prep.localize_crop_box(frames, [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0], "invented")
+        left, top, right, bottom = box
+        self.assertEqual((right - left, bottom - top), (60, 60))
+        self.assertLessEqual(abs((left + right) / 2 - 89), 2)
+        self.assertLessEqual(abs((top + bottom) / 2 - 54), 2)
+        prepared = prep.prepare_case({
+            "goal": frames[-1].copy(),
+            "history": frames,
+            "depth_relative_mm": [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0],
+            "history_offsets_s": [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0],
+            "case_id": "invented",
+        })
+        self.assertEqual(prepared["preparation"]["wire_detector"], "nnunet")
+        self.assertEqual(prepared["preparation"]["wire_crop_box_ltrb"], box)
+
+    def test_nnunet_wire_detector_falls_back_to_center_when_the_mask_is_empty(self):
+        frames = [Image.new("RGB", (120, 100), (180, 180, 180)) for _ in range(6)]
+        empty = __import__("numpy").zeros((100, 120), dtype=bool)
+        prep = DINOv2Preprocessor(
+            size=56, crop_size=60, wire_detector="nnunet",
+            wire_mask_provider=lambda history, case_id: empty,
+        )
+        box = prep.localize_crop_box(frames, [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0], "invented")
+        self.assertEqual(box, (30, 20, 90, 80))
+
     def test_dinov2_wire_localization_runs_on_the_filter_device(self):
         frames = [Image.new("RGB", (120, 100), (180, 180, 180)) for _ in range(6)]
         depths = [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0]

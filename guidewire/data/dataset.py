@@ -91,6 +91,19 @@ class GuidewireDataset:
         latest = self._read_image(paths[-1], row_index)
         return goal, latest, tuple(record["goal_xy"])
 
+    def read_latest(self, index):
+        """Decode f6 alone and return it with the native target coordinates."""
+        row_index, record = self._image_record(index)
+        return self._read_image(record["paths"][-1], row_index), tuple(record["goal_xy"])
+
+    def read_recent(self, index, count):
+        """Decode the last history frames in chronological order."""
+        if not 1 <= count <= 6:
+            raise ValueError("Expected between one and six history frames")
+        row_index, record = self._image_record(index)
+        frames = tuple(self._read_image(path, row_index) for path in record["paths"][-count:])
+        return frames, tuple(record["goal_xy"])
+
     def __getitem__(self, index):
         return self.read_window(index, 6)
 

@@ -9,6 +9,7 @@ use it too.
 
 from contextlib import contextmanager
 from functools import lru_cache
+import threading
 import warnings
 
 import numpy as np
@@ -31,6 +32,8 @@ TRUNCATE = 4.0
 # "exact" where the Triton kernel runs (CUDA) and "conv" elsewhere.
 FILL_IMPL = "auto"
 LINE_BLOCK = 128
+# Smallest cell side, in pixels, when the unfilled pixels are grouped into windows.
+MIN_WINDOW_CELL = 32
 
 
 def gaussian_kernel(sigma, order):
@@ -53,21 +56,41 @@ def gaussian_kernel(sigma, order):
     return phi[::-1].copy()
 
 
+# exact_float32 changes only cudnn.allow_tf32. Overlapping calls share this state.
+_TF32_LOCK = threading.Lock()
+_TF32_DEPTH = 0
+_TF32_PREVIOUS = None
+
+
 @contextmanager
 def exact_float32():
-    """Keep cuDNN from using reduced-precision TF32 for float32 convolutions."""
-    previous = torch.backends.cudnn.allow_tf32
-    torch.backends.cudnn.allow_tf32 = False
+    """Keep cuDNN from using reduced-precision TF32 for float32 convolutions.
+
+    The first active call saves the caller's cudnn TF32 setting and disables
+    it. Overlapping calls leave TF32 disabled. The last active call restores
+    the saved setting.
+    """
+    global _TF32_DEPTH, _TF32_PREVIOUS
+    with _TF32_LOCK:
+        if _TF32_DEPTH == 0:
+            _TF32_PREVIOUS = torch.backends.cudnn.allow_tf32
+            torch.backends.cudnn.allow_tf32 = False
+        _TF32_DEPTH += 1
     try:
         yield
     finally:
-        torch.backends.cudnn.allow_tf32 = previous
+        with _TF32_LOCK:
+            _TF32_DEPTH -= 1
+            if _TF32_DEPTH == 0:
+                torch.backends.cudnn.allow_tf32 = _TF32_PREVIOUS
+                _TF32_PREVIOUS = None
 
 
 def correlate(x, kernels, axis, pad=None):
     """Correlate [N,C,H,W] along H (``axis=2``) or W (``axis=3``) with edge replication.
 
-    ``kernels`` holds one 1-D kernel per output channel. With one input
+    ``kernels`` holds one 1-D kernel per output channel, as numpy arrays or
+    as one float32 [K,S] tensor on the device of ``x``. With one input
     channel every kernel reads it; otherwise kernel ``k`` reads channel ``k``.
     ``pad`` is the (before, after) replication along ``axis``; the default
     keeps the size. Like scipy's per-axis passes, the result is float32.
@@ -85,8 +108,10 @@ def correlate(x, kernels, axis, pad=None):
         weights = weights.view(count, 1, 1, size)
     else:
         raise ValueError("axis must be 2 (H) or 3 (W)")
-    if x.device.type == "cpu" and len(x) > 1:
+    if x.device.type in ("cpu", "mps") and len(x) > 1:
         # The CPU convolution is far slower on a batch of wide kernels than frame by frame.
+        # On MPS (PyTorch 2.15), batches of 3, 6 or 7 frames return wrong values for a
+        # 193-tap kernel along H with few output rows; single frames are correct.
         return torch.cat([F.conv2d(frame[None], weights, groups=x.shape[1]) for frame in padded])
     return F.conv2d(padded, weights, groups=x.shape[1])
 
@@ -128,6 +153,36 @@ def fill_impl(device, impl=None):
     if impl not in ("exact", "conv"):
         raise ValueError("impl must be 'auto', 'exact' or 'conv'")
     return impl
+
+
+def todo_windows(todo, radius):
+    """Disjoint (top, bottom, left, right) windows that together hold every True pixel of ``todo`` [H,W].
+
+    The ignored pixels are a thin frame edge, a few overlay boxes and a cursor,
+    so their one bounding box is nearly the whole frame. Here the frame is cut
+    into square cells; occupied cells join into runs along each cell row, equal
+    runs of consecutive rows stack into one rectangle, and every rectangle is
+    trimmed to its pixels. Cells are at least ``radius`` wide (the blur's reach),
+    so the rows and columns a window reads beyond itself stay in proportion.
+    """
+    height, width = todo.shape
+    cell = max(MIN_WINDOW_CELL, radius)
+    occupied = np.logical_or.reduceat(
+        np.logical_or.reduceat(todo, np.arange(0, height, cell), axis=0), np.arange(0, width, cell), axis=1)
+    windows, growing = [], {}
+    for row, cells in enumerate([*occupied, np.zeros(occupied.shape[1], dtype=bool)]):
+        edges = np.flatnonzero(np.diff(np.concatenate(([False], cells, [False])).astype(np.int8)))
+        runs = set(zip(edges[::2].tolist(), edges[1::2].tolist()))
+        for run in [run for run in growing if run not in runs]:
+            windows.append((growing.pop(run) * cell, row * cell, run[0] * cell, run[1] * cell))
+        for run in runs:
+            growing.setdefault(run, row)
+    trimmed = []
+    for top, bottom, left, right in sorted(windows):
+        inside = todo[top:bottom, left:right]
+        rows, cols = np.flatnonzero(inside.any(axis=1)), np.flatnonzero(inside.any(axis=0))
+        trimmed.append((top + int(rows[0]), top + int(rows[-1]) + 1, left + int(cols[0]), left + int(cols[-1]) + 1))
+    return trimmed
 
 
 def smooth_fill(gray, mask, *, sigma=FILL_SIGMA, min_weight=FILL_MIN_WEIGHT, impl=None):
@@ -304,23 +359,22 @@ def _conv_fill(gray, mask, sigma, min_weight):
         active = todo.flatten(1).any(1).nonzero().flatten()
         if not len(active):
             return out
-        # Likewise only the window still holding unfilled pixels is blurred.
-        rows = todo[active].any(3).any(0).flatten().nonzero().flatten()
-        cols = todo[active].any(2).any(0).flatten().nonzero().flatten()
-        top, bottom = int(rows[0]), int(rows[-1]) + 1
-        left, right = int(cols[0]), int(cols[-1]) + 1
-        window = (slice(None), slice(None), slice(top, bottom), slice(left, right))
-        weight, smoothed = gaussian(source[active], sigma, (top, bottom, left, right)).split(1, dim=1)
         last = sigma >= limit
-        pending = todo[active][window]
-        ready = pending & (weight > 0 if last else weight >= min_weight)
-        filled = out[active]
-        filled[window] = torch.where(ready, smoothed / weight, filled[window])
-        out[active] = filled
-        pending &= ~ready
-        remaining = todo[active]
-        remaining[window] = pending
-        todo[active] = remaining
+        # With every frame active the batch itself is worked on; nothing is copied out and back.
+        whole = len(active) == len(todo)
+        support, remaining, filled = (source, todo, out) if whole else (source[active], todo[active], out[active])
+        # Likewise only the windows still holding unfilled pixels are blurred.
+        for top, bottom, left, right in todo_windows(remaining.any(0)[0].cpu().numpy(),
+                                                     int(TRUNCATE * sigma + 0.5)):
+            window = (slice(None), slice(None), slice(top, bottom), slice(left, right))
+            weight, smoothed = gaussian(support, sigma, (top, bottom, left, right)).split(1, dim=1)
+            pending = remaining[window]
+            ready = pending & (weight > 0 if last else weight >= min_weight)
+            filled[window] = torch.where(ready, smoothed / weight, filled[window])
+            pending &= ~ready
+        if not whole:
+            out[active] = filled
+            todo[active] = remaining
         if last:
             for index in todo.flatten(1).any(1).nonzero().flatten().tolist():
                 out[index][todo[index]] = gray[index][~mask[index]].mean()
@@ -386,8 +440,9 @@ def frame_batches(images, static_mask, *, device, chunk_size):
 
     ``gray`` is float32 [N,1,H,W] in 0-1 and ``ignore`` the bool edge, static
     overlay and cursor mask, both on ``device``; ``indices`` are the frames'
-    positions in ``images``. The ignore mask (connected cursor pieces) is
-    computed on the CPU exactly as the per-frame filters do.
+    positions in ``images``. The ignore mask (connected cursor pieces) equals
+    the per-frame filters' one. On a GPU both are worked out there
+    (``batch_preparation.scan_frames``), on the CPU with numpy and scipy.
     """
     from guidewire.data.wire_localization import (
         CURSOR, EDGE_MARGIN, _effective_margin, gray_array, ignore_mask,
@@ -395,6 +450,9 @@ def frame_batches(images, static_mask, *, device, chunk_size):
     if type(chunk_size) is not int or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
     device = torch.device(device)
+    if device.type != "cpu":
+        yield from _device_frame_batches(images, static_mask, device, chunk_size)
+        return
     grays = [gray_array(image) for image in images]
     sizes = {}
     for index, gray in enumerate(grays):
@@ -408,3 +466,20 @@ def frame_batches(images, static_mask, *, device, chunk_size):
             gray = torch.from_numpy(np.stack([grays[i] for i in group])[:, None]).to(device)
             ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
             yield group, gray, ignore
+
+
+def _device_frame_batches(images, static_mask, device, chunk_size):
+    """``frame_batches`` with the gray levels and ignore masks computed on ``device``."""
+    from guidewire.data.batch_preparation import scan_frames, worker_pool
+
+    table = torch.from_numpy(np.arange(256, dtype=np.float32) / 255.0).to(device)
+    sizes = {}
+    for index, image in enumerate(images):
+        sizes.setdefault(image.size, []).append(index)
+    for indices in sizes.values():
+        for start in range(0, len(indices), chunk_size):
+            group = indices[start:start + chunk_size]
+            levels, ignore, _ = scan_frames([images[i] for i in group], [static_mask],
+                                            [(row, 0) for row in range(len(group))], device, worker_pool())
+            # The 8-bit levels become floats through a numpy table, so they equal ``gray_array``.
+            yield group, table[levels.long()][:, None], ignore

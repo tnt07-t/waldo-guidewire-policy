@@ -4,6 +4,7 @@
 [Model architectures and data flow](MODEL_ARCHITECTURES.md) shows what each evaluated model sees, how it processes a case, and the corresponding validation results and timings.
 [Model components](MODEL_COMPONENTS.md) explains wire-tip estimates, vessel paths, missing routes and the saved ADVANCE diagnostics.
 [Vessel routing plan](VESSEL_ROUTING_PLAN.md) compares vessel visibility, short gap repair and branch or entry evidence in a proposed training-only gallery.
+[Benchmark progress](BENCHMARK_PROGRESS.md) covers completed team runs, current comparisons, and what each timing includes. [Sabrina Zheng's procedures and contributions](SABRINA_CONTRIBUTIONS.md) trace the annotation, geometry, and validation work.
 
 ## For people
 
@@ -19,8 +20,9 @@ Read only what you need, in this order:
 
 8. [Saved-result review](grp2/EXPERIMENT_REVIEW.md) — review permitted aggregates with the output-free notebook; no new training.
 9. [Wire-vessel geometry transformer](grp2/GEOMETRY_TRANSFORMER.md) - soft wire and vessel geometry on the DINOv2 patch grid, split-0 and split-1 recall comparisons, crop-latency notes, and the train-only threshold check in `guidewire/geometry/recall_balance.py`.
-10. [nnU-Net 2D wire-segmentation pilot](grp1/NNUNET_WIRE_PILOT.md) — completed Dataset 503 fold-0 wire-segmentation pilot. nnU-Net steering remains unmeasured.
-11. [Dual-detector ADVANCE/RETRACT pipeline](grp1/DETECTOR_PIPELINE.md) — the original split-0 heuristic crop + geometry benchmark and detector comparison setup. The benchmark progress log covers the subsequent split-1 replication and Andrew's split-0 rerun.
+10. [nnU-Net 2D wire-segmentation pilot](grp1/NNUNET_WIRE_PILOT.md) — completed Dataset 503 fold-0 wire-segmentation pilot. See the [matched steering comparison](https://github.com/tnt07-t/waldo-guidewire-policy/blob/2befd91/docs/grp1/DETECTOR_PIPELINE.md#split-0-matched-steering-comparison) for downstream results.
+11. [Dual-detector ADVANCE/RETRACT pipeline](grp1/DETECTOR_PIPELINE.md) — Split 0 heuristic crop + geometry led at 70.16% mean balanced accuracy. The document also covers the geometry-only vote and five-fold evaluation.
+12. [Latency pipeline](LATENCY.md) - how to time one decision with `guidewire.pipeline.profile_latency`, and run every model on the test split with `scripts/benchmark_all/run.sh`.
 
 ## Working together
 
