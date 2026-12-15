@@ -1,17 +1,64 @@
 # Vessel routing plan · Vessel visibility, gaps and branch choice
 
-**Decision for the next implementation.** Review C, P1, P2 and P3 together on 12 split 0 training cases. Keep the detected tip, wire heading and goal fixed within each case. Inspect the X-rays and count failures before any classifier training.
+**Next experiment.** Open the updated gallery on Perlmutter and review the [closest-reachable P1 fallback](#closest-reachable-p1-fallback) alongside strict P1 on the same split 0 training cases.
 
-**Start here for the next build.** Read the [training-case viewer](#training-case-viewer) for the intended experience and [implementation order](#implementation-order-for-the-next-chat) for the code changes. Sections 1–5 specify the shared inputs and algorithms. Sections 6–7 document later classifier work.
+The [training-case viewer](#training-case-viewer) describes the gallery, and the [original implementation order](#original-gallery-implementation-order) records how it was built.
 
 | Variant | Vessel evidence | Route from tip to goal | Question |
 |---|---|---|---|
 | C baseline | Standard Frangi on the latest frame, f6 | Existing strict connected path | Where does today's model lose a route? |
 | **P1 · Layered map** | Flatten background, attenuate narrow lines, reinforce with one clearer aligned earlier frame when available | Same strict path algorithm | Does the map reveal real vessels and reduce shortcuts along the wire? |
+| **P1 · Keep thin lines** | Layered map with narrow-line attenuation disabled | Same strict path algorithm | Does preserving narrow vessel detail improve routes or introduce wire shortcuts? |
+| **P1 · Closest reachable** | Same layered map as strict P1 | Keep strict successes and trace a supported partial route for an unmatched or disconnected goal when the tip snaps | Does the partial path follow a plausible vessel toward the goal? |
 | **P2 · Layered map with gap tolerance** | Exactly the same map as P1 | Keep P1 successes. For disconnected endpoints, try one short bridge supported by nearby vessel evidence | Can we recover a plausible path without jumping to an adjacent vessel? |
 | **P3 · Branch and entry check** | Same layered map, tip and wire heading | Preserve P2’s path or failure. Check the current branch first. Only look for nearby entry when the tip lacks local support. | Is the route ahead, does it lead back toward a fork, or is the map inconclusive? |
 
-**Status.** The first gallery is implemented and exercised with invented cases. The thresholds below are starting choices. Real route quality and timing are unmeasured for P1–P3.
+**Status.** Tran reported completing the gallery on 12 real split 0 training cases. P1 looked best in the informal review, P2’s bridge did not appear to help, and some goals appeared off-vessel. Scored counts, real timing, run revision and resolved settings remain unverified. No new classifier results were reported.
+
+## Closest-reachable P1 fallback
+
+If strict P1 snaps the tip but the goal is unmatched or disconnected, select the supported point on the snapped tip’s connected component closest to the original goal in Euclidean distance. Trace to it using P1’s supported cells. Record an explicit partial-route status, the supported route length and initial heading angle when defined, and the remaining Euclidean distance from the endpoint to the original goal as a separate value. If the closest point is the snapped tip itself, record zero progress and leave the route angle unavailable. Keep the original goal visible and use zero bridges. An unmatched tip still yields no route.
+
+First, compare strict P1 and the fallback visually on the same training cases, with the original goal, reachable endpoint and remaining distance marked. Check whether the partial route follows a plausible vessel toward the goal or ends on a nearby wrong branch. If the visual review supports it, run a paired ablation of strict P1 versus P1 with the fallback, holding the map, detector and cases fixed.
+
+## Next-session implementation and training plan
+
+**Current state.** The worktree has an updated five-column gallery and a companion paired training command. The existing six-frame geometry classifier uses a baseline Frangi trace and reduces it to four numbers among 38 inputs. The 11 history summaries come from a separate calculation. Treat the 12-case visual preference as a reason to try P1. Select the model using paired validation results.
+
+### Route and feature definitions
+
+1. Start with the strict P1 result. For an unmatched goal or disconnected endpoints with a valid snapped tip, use the existing weighted graph search from the tip. Among finite-cost cells minimize distance to the **original goal**; break exact ties by path cost then stable cell index. Reconstruct the supported path from predecessors. Record the original strict failure reason privately. Draw the reachable endpoint and label the residual distance to the pink goal. A residual segment is a measurement and contributes zero route length. Preserve strict successes and existing same-cell handling. Missing or unmatched tips have no fallback. A one-cell partial result has zero route length, a valid residual and missing angle.
+2. Fit the original 38-input baseline and strict P1 first as a parity and map comparison. For the factorial comparison use the same **40-column basic schema** for both routers. Preserve the strict-success flag at position 12. Positions 13–15 contain the selected path length and entrance angle using the existing scaling, followed by the existing flag for a missing angle. Append a partial-result flag and endpoint-to-original-goal distance divided by the image diagonal. Use the residual for both complete and partial paths. When neither flag is set, fill residual with zero. The status bits distinguish this fill from a real zero. All non-route columns retain their original definition and order.
+3. For the **44-column richer schema**, append four values to those 40. Measure (a) distance from original goal to route start minus distance to the point 24 px along the path, divided by image diagonal, and (b) angle between the first and second 24 px path segments divided by 180. Interpolate points at arc lengths 0, 24 and 48 px on the ordered polyline. Append a validity bit per measurement and fill unavailable values with zero. A negative first value means following the vessel initially takes the wire farther from the goal. The second measures an upcoming turn. The existing wire-to-route angle already expresses whether following this route starts back along the shaft. Keep heading out of endpoint selection so this evidence survives. These quantities describe one proposed path; identifying a competing anatomical branch would require a separately validated junction detector.
+4. For the **50-column vessel-response schema**, append the routing grid’s cell response at the actual detected tip, the response at the original goal, and the 10th percentile response of the selected path's cells when it contains at least two cells. Each value has its own validity bit. An endpoint is invalid if missing or in a blocked grid cell. An open weak cell may have a valid response of zero. Read all three values from the same map the arm uses for routing.
+
+### Comparisons to run together
+
+| Router | Original 38 | Basic 40 | Richer 44 | Vessel response 50 |
+|---|---|---|---|---|
+| Existing f6 Frangi | Refitted model C control | | | |
+| Strict layered P1, keep thin lines | `keep38`, same strict map and route as the gallery control | | `keep44` | `keep50` |
+| Strict layered P1, attenuate thin lines | `strict38`, map change only | Strict endpoint and residual | Same strict routes with early progress and bend | |
+| Closest-reachable layered P1, attenuate thin lines | | Partial routes and residual | `closest44`, partial routes with early progress and bend | `closest50` |
+
+Compare `keep38` with `strict38` to isolate thin-line attenuation and compare each with the baseline to measure the effect of the layered map. Compare the two attenuated routers within the same schema for the endpoint change. Compare `keep38` → `keep44` → `keep50` and `closest44` → `closest50` to measure the effect of added information while holding each route fixed. Compare strict 38 to strict 40 to measure the residual/schema change. Defer P2 bridging and P3 entry guesses for this round. If the fallback repeatedly picks an adjacent projected branch, retain strict results and examine the failed cases before expanding it.
+
+### Review and train
+
+- The gallery and trainer share the closest-reachable trace in `guidewire/diagnostics/vessel_routes.py`. The companion `guidewire.pipeline.train_p1` command uses the named feature schemas in `guidewire/pipeline/p1.py`, with the original model C extraction for the refitted control. Application integration and deployment timing remain follow-up work if validation supports a P1 arm.
+- Verify a straight path, a Y with the wire facing away from the selected branch, a disconnected closer vessel, an off-map-support goal, an unmatched tip, same-cell and stationary fallbacks, ties, and short paths around 24 and 48 px. Check strict feature parity and cached versus fresh inference. Reopen the same 12 training examples in the extended viewer, retaining case order. Score tip credibility, plausible partial routes, wrong branches, unreadable cases and how often the fallback stays at the tip. If these 12 contain too few eligible cases, inspect additional training failures and report their counts separately.
+- Once the paired overlays are credible, freeze the definitions. The trainer extracts all ten recipes in one pass per partition, sharing detection and layered map construction across arms. The closest-reachable trace reuses the attenuated strict P1 search, and the three Keep recipes share one strict trace on the keep-thin-lines map. The trainer saves ordered feature names, training and validation vectors and case order, per-seed weights and validation probabilities, and aggregate validation metrics in a fresh private directory per split. Use paired case order when comparing predictions and verify baseline parity against the recorded model C run.
+- Run split 0 and split 1 independently on Tran's allocated compute. Each split fits ten arms on seeds 0–2, for 30 fits per split and 60 total, including six refitted baseline heads. Keep outputs private and reserve test partitions.
+- Compare per-seed and mean validation balanced accuracy, ADVANCE and RETRACT recalls, and paired prediction changes, including gains and losses in the same baseline-no-route cases. Report subgroup denominators, partial-route frequency, residual distributions, angle/bend availability and per-split tradeoffs. Prefer the simplest arm with consistent gains across splits and seeds. Time the candidate against baseline using the paired decision-latency protocol below, including map construction.
+
+From the repository root on a Perlmutter compute node with the project environment active, use the [gallery command](#original-gallery-implementation-order) for the training-only review. Then run the trainer for both splits. It defaults to CPU. Add `--device cuda` on a GPU allocation to use CUDA. Set `DATA_DIR` if the dataset is outside `$PSCRATCH/CS5470_FinalProject/shorthorizon2`.
+
+```bash
+python -m guidewire.pipeline.train_p1 --split-position 0
+python -m guidewire.pipeline.train_p1 --split-position 1
+```
+
+Each invocation prints its `$PSCRATCH/waldo-p1-split*` output directory and the mean validation balanced accuracy by arm. Real review of the new gallery column and real classifier results are pending.
 
 ## Why start here?
 
@@ -162,7 +209,7 @@ Keep these **outside the 38 inputs** in the first comparison. Compute cheap meas
 
 Test reliability as one small group first, then bends only if path quality supports them. Keep the map and router fixed during each feature comparison. Branch extraction and tip tracking are separate experiments.
 
-## Implementation order for the next chat
+## Original gallery implementation order
 
 ### First deliverable · training-only visual comparison
 
@@ -172,7 +219,7 @@ Test reliability as one small group first, then bends only if path quality suppo
 4. **Build the review command and viewer.** Add `guidewire/diagnostics/review_vessels.py` using the current dataset and detector. Restrict selection to split 0 training. Prefer episodes also in split 1 training to reduce overlap with later validation. Use a fixed seed and one case per distinct episode where possible. Choose cases without looking at actions or successes. Preserve selection order privately. Report later targeted failure samples separately.
 5. **Verify with a few invented examples.** Check strict parity against `geometry_from_detection` including the four encoded values. A clean path must be unchanged by P2. A supported short break should bridge. A blocked, long, cross-branch or second break must not. Check no tip, no snap, same-cell and missing-angle outputs. Check that a Y with a backward route suppresses entry, while an unsupported tip facing a ridge 18 px away can show a candidate without changing P2. If only fading removes the tip match, expect uncertainty. One synthetic panel should verify identical tip/goal across columns and layered-map sharing. Run relevant existing detector tests only if shared code changes.
 
-**Run the gallery.** From the updated source root on a Perlmutter compute node with the project environment active, run the CPU comparison. Tran manages allocations. The command reads `DATA_DIR` when set and otherwise uses `$PSCRATCH/CS5470_FinalProject/shorthorizon2`.
+**Run the gallery.** From the updated source root on a Perlmutter compute node with the project environment active, run the five-column CPU comparison. Tran manages allocations. The command reads `DATA_DIR` when set and otherwise uses `$PSCRATCH/CS5470_FinalProject/shorthorizon2`.
 
 ```bash
 python -m guidewire.diagnostics.review_vessels --count 12 --seed 0 --workers 8
@@ -219,7 +266,7 @@ On navigation   Filter index → load selected case → redraw all columns toget
 
 Parallelize across cases with CPU workers bounded by allocated CPUs. The launcher defaults to eight workers with one Torch thread each. The P3 local check can run alongside tracing. Combine it with P2 when ready. Avoid nested worker pools. Cache the optional P1 control separately. Keep display order independent of completion order. Use a thin output-free notebook template with a private copy in the run directory. If widgets are unavailable, use one page-selection cell with the same saved panels. Avoid a separate web service.
 
-**Done when** Tran can open one file, flip through 12 cases, compare all four columns at full view and close range, inspect the P1 control and reopen the gallery without running the detector. Check with invented examples first. Stop for visual review. Interactive annotation tools, full-dataset extraction and classifier training are outside this build.
+**Done when** Tran can open one file, flip through 12 cases, compare all five columns at full view and close range, inspect the strict and closest-reachable P1 results, toggle the P1 control and reopen the gallery without running the detector. The gallery workflow stops for visual review before using the separate training command.
 
 The gallery uses CPU float32 throughout. The reverse overlay highlights the initial backward section; the fork is left for visual inspection. The entry check uses local direction spread as a conservative ambiguity signal. Projected crossings and genuine branches can look alike, so inspect the original X-rays before judging either signal.
 
@@ -243,4 +290,4 @@ Once the visual review supports a candidate, freeze its settings and compare aga
 - For timing, select the trained seed by validation BA. Use [the existing protocol](grp1/DETECTOR_PIPELINE.md#paired-architecture-experiments-on-trans-branch) with two warmups, 16 evenly spaced validation cases, one GPU and fresh processing from decoded inputs to action. Include candidate map construction and routing, plus any P3 checks actually used for the decision. Verify zero differences from the corresponding saved decisions. Record median and p95, with separate map and routing times. Shared gallery runtime cannot establish decision latency.
 - Prefer a candidate that improves plausible path coverage and ADVANCE recall while preserving RETRACT recall, balanced accuracy and feasible latency. Report tradeoffs per split and keep the baseline if gains are inconclusive. These are development comparisons on small, potentially overlapping sets.
 
-**End of the next implementation task.** Deliver the review command, focused verification and a way to open the gallery. Report what ran locally and what still needs Perlmutter. Keep images, overlays, private records, predictions and weights on Perlmutter. Share aggregate evidence only.
+**Original gallery handoff.** Deliver the review command, focused verification and a way to open the gallery. Report what ran locally and what still needs Perlmutter. Keep images, overlays, private records, predictions and weights on Perlmutter. Share aggregate evidence only.
