@@ -2,6 +2,8 @@
 
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from pathlib import Path
+import tempfile
 import unittest
 
 import numpy as np
@@ -14,8 +16,9 @@ from guidewire.data.image_filters import torch_ops, vessel_enhancement
 from guidewire.data.preprocessing import DINOv2Preprocessor
 from guidewire.diagnostics.single_frame_geometry import _prepare_frame
 from guidewire.pipeline import _filters, _wire
-from guidewire.pipeline.inference import Inference, reference
-from guidewire.pipeline.latency import benchmark_decisions
+from guidewire.pipeline.evaluate import extract_heuristic_geometry
+from guidewire.pipeline.inference import Inference, Timeline, _download, _staged, reference
+from guidewire.pipeline.latency import benchmark_decisions, stage_table
 from guidewire.pipeline.profile_latency import differences, measure, Mismatch
 
 
@@ -97,6 +100,54 @@ class InferenceTests(unittest.TestCase):
         self.assertIn("route_filter", result["stages"])
         for before, param in zip(initial, head.parameters()):
             self.assertTrue(torch.equal(before, param))
+
+    def test_geometry_cache_from_engine_matches_reference(self):
+        cases = []
+        for i, case in enumerate([fixture(6), fixture(6, True), fixture(6)]):
+            cases.append(dict(case, case_id=f"invented-{i}", label=i % 2, episode="invented"))
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            serial = extract_heuristic_geometry(cases, self.prepare.static_mask, "cpu", root / "serial.npz")
+            engine = extract_heuristic_geometry(cases, self.prepare.static_mask, "cpu", root / "engine.npz",
+                                                prepare=self.prepare, workers=2, verify=len(cases))
+        for key in ("geometry", "missing_tip", "tip_xy", "centroid_xy", "case_id"):
+            np.testing.assert_array_equal(serial[key], engine[key])
+        self.assertTrue(engine["missing_tip"][1])
+        head = nn.Linear(38, 2).eval()
+        expected = reference(cases[0], self.prepare, None, head, "cpu", 6)
+        with Inference(self.prepare, None, None, "cpu", workers=1) as runner:
+            features = runner.decide(cases[0])
+        self.assertIsNone(features.action)
+        self.assertTrue(torch.equal(features.inputs, expected.inputs))
+        np.testing.assert_array_equal(features.numeric, expected.numeric)
+
+    def test_stage_table_groups_and_cpu_timeline(self):
+        stages, groups = stage_table([{"total": 9, "wire_refill": 1, "vessel_refill": 2},
+                                      {"total": 8, "wire_refill": 3, "encoder": 4}])
+        self.assertEqual(stages["vessel_refill"]["milliseconds_median"], 1)
+        self.assertEqual(groups["refill"]["milliseconds_median"], 3)
+        self.assertNotIn("total", stages)
+        self.assertNotIn("route_filter", groups)
+        self.assertIsNone(Timeline(True, sync="cpu").sync)
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA required")
+    def test_cuda_engine_matches_reference(self):
+        cases = [fixture(6), fixture(6, True), fixture(4)]
+        self.prepare.filter_device = "cuda"  # As build_crop_preprocessor on a GPU run.
+        for case in cases:
+            n = len(case["history"])
+            head = nn.Linear(32 + 2 * n, 2).to("cuda").eval()
+            encoder = self.encoder.to("cuda")
+            expected = reference(case, self.prepare, encoder, head, "cuda", n)
+            for conservative in (True, False):
+                with Inference(self.prepare, encoder, head, "cuda", workers=3,
+                               conservative=conservative) as runner:
+                    for timeline in (None, Timeline(True, sync="cuda")):
+                        self.assertEqual(differences(expected, runner.decide(case, timeline)), [])
+        levels = np.arange(12, dtype=np.uint8).reshape(3, 4)
+        uploaded, host = _staged([levels, levels + 1], "cuda")
+        self.assertTrue(uploaded.is_cuda)
+        np.testing.assert_array_equal(_download([uploaded])[0], host)
 
     def test_sparse_cleanup_matches_original_for_multiple_widths(self):
         rng = np.random.default_rng(9)

@@ -5,6 +5,7 @@ is not required for this initial reader.
 """
 
 import argparse
+from concurrent.futures import ThreadPoolExecutor
 import json
 import operator
 import os
@@ -93,8 +94,8 @@ class GuidewireDataset:
     def __getitem__(self, index):
         return self.read_window(index, 6)
 
-    def read_window(self, index, frames, *, marked_goal=True):
-        """Decode only the newest aligned history and the required goal views."""
+    def _window_paths(self, index, frames, marked_goal):
+        """Validated record fields and (goal, goal_raw, history) relative paths."""
         if not 1 <= frames <= 6:
             raise ValueError("Expected one to six history frames")
         row_index, record = self._image_record(index)
@@ -106,20 +107,69 @@ class GuidewireDataset:
         if len(clean_paths) != 7:
             raise ValueError("Expected goal plus six history clean paths")
         # paths[0] is the marked goal; paths[1:] are oldest-to-newest history.
+        # clean_paths[0] is the same goal frame without the target marking.
         paths = record["paths"]
+        return row_index, record, (paths[0] if marked_goal else None, clean_paths[0], paths[-frames:])
+
+    @staticmethod
+    def _window(row_index, record, frames, images, goal, goal_raw, history):
         return {
-            "goal": self._read_image(paths[0], row_index) if marked_goal else None,
-            # clean_paths[0] is the same goal frame without the target marking.
-            "goal_raw": self._read_image(clean_paths[0], row_index),
+            "goal": None if goal is None else images[goal],
+            "goal_raw": images[goal_raw],
             "goal_xy": list(record["goal_xy"]),
-            "history": [self._read_image(path, row_index) for path in paths[-frames:]],
-            "depth_relative_mm": list(depth[-frames:]),
-            "history_offsets_s": list(time[-frames:]),
+            "history": [images[path] for path in history],
+            "depth_relative_mm": list(record["depth_relative_mm"][-frames:]),
+            "history_offsets_s": list(record["history_offsets_s"][-frames:]),
             "label": record["label"],
             "case_id": record["case_id"],
             "episode": record["episode"],
             "row_index": row_index,
         }
+
+    def read_window(self, index, frames, *, marked_goal=True, pool=None):
+        """Decode only the newest aligned history and the required goal views.
+
+        ``pool`` optionally decodes the frames concurrently. Pillow releases
+        the GIL while decoding.
+        """
+        return self.read_windows([index], frames, marked_goal=marked_goal, pool=pool)[0]
+
+    def read_windows(self, indices, frames, *, marked_goal=True, pool=None, workers=None):
+        """``read_window`` for many cases. Each distinct file is decoded once.
+
+        Overlapping windows of one episode share history frames, so a frame
+        held by several cases is the same Image object. Pillow operations
+        used downstream return new images and never modify a shared frame.
+        Pixels, modes and sizes equal separate ``read_window`` calls.
+        """
+        plans = [(frames,) + self._window_paths(i, frames, marked_goal) for i in indices]
+        first_row = {}
+        for _, row_index, _, (goal, goal_raw, history) in plans:
+            for path in (goal, goal_raw, *history):
+                if path is not None:
+                    first_row.setdefault(path, row_index)
+        jobs = list(first_row.items())
+
+        def read(job):
+            return self._read_image(*job)
+
+        if pool is not None and len(jobs) > 1:
+            decoded = list(pool.map(read, jobs))
+        elif (workers or 1) > 1 and len(jobs) > 1:
+            with ThreadPoolExecutor(min(workers, len(jobs)), thread_name_prefix="decode") as own:
+                decoded = list(own.map(read, jobs))
+        else:
+            decoded = list(map(read, jobs))
+        images = dict(zip(first_row, decoded))
+        return [self._window(row_index, record, n, images, *paths)
+                for n, row_index, record, paths in plans]
+
+
+def decode_workers():
+    """Usable CPUs for image decoding, bounded by the Slurm allocation."""
+    available = len(os.sched_getaffinity(0)) if hasattr(os, "sched_getaffinity") else os.cpu_count() or 1
+    return max(1, min(available, int(os.environ.get("SLURM_CPUS_PER_TASK", available))))
+
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)

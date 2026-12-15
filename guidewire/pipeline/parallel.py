@@ -8,6 +8,7 @@ from pathlib import Path
 
 import torch
 
+from guidewire.data.dataset import decode_workers
 from guidewire.pipeline.evaluate import _require_scratch, _scratch_root, main as evaluate
 
 
@@ -32,11 +33,13 @@ def check_replay(source, split):
 def run_window(rank, split, root, source=None):
     torch.cuda.set_device(rank)
     frames = (6, 4)[rank]
-    print(f"GPU {rank}: split {split}, {frames} frames", flush=True)
+    # Both windows share the allocation, so each decodes and prefetches with half the CPUs.
+    workers = max(1, decode_workers() // 2)
+    print(f"GPU {rank}: split {split}, {frames} frames, {workers} CPU workers", flush=True)
     evaluate([
         "--split-position", str(split), "--history-frames", str(frames),
         "--also-no-encoder", "--output-dir", str(root / f"frames{frames}"),
-        "--cache-dir", str((source or root) / "cache"),
+        "--cache-dir", str((source or root) / "cache"), "--workers", str(workers),
     ], replay=source)
 
 
