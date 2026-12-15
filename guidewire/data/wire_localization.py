@@ -11,9 +11,12 @@ PyTorch batch (``wire_codes``), so it can use the GPU: refilling ignored
 pixels, the blur, the top-hat, its 99.9th percentile and the hysteresis
 thresholds. It mirrors the scipy.ndimage arithmetic of the numpy functions
 here, which stay as the reference (tests/test_wire_localization.py).
-Connected pieces, their shapes, the recurrence of the newest frame's pieces
-and the geodesics of the chosen piece stay on the CPU with scipy
-(``thin_pieces``, ``wire_crop_box``); they release the interpreter lock, so
+On a GPU the connected pieces, their shapes, their recurrence and the
+strongest piece are found there too (``guidewire.data.device_pieces``, by
+way of ``coded_stages`` and ``device_crop_box``); only the geodesics of the
+one chosen piece, a few thousand pixels, run on the host. On the CPU the
+numpy functions here do that work with scipy (``thin_pieces``,
+``wire_crop_box``); they release the interpreter lock, so
 ``guidewire.data.batch_preparation`` runs them on worker threads for whole
 batches of cases.
 """
@@ -994,16 +997,19 @@ def clean_stages(clean, ignore, options=None, *, faint=True, pool=None):
 
 
 def dense_stages(clean, ignore, options=None, *, faint=True):
-    """Device half of ``clean_stages``: numpy (responses [N,H,W], codes [N,K,H,W], crests [N,K,H,W]).
+    """Device half of ``clean_stages``: (responses [N,H,W], codes [N,K,H,W], crests [N,K,H,W]).
 
     ``piece_stages`` turns them into the stages. A caller with other device
     work for the same frames can run that while the pieces are extracted.
+    The responses are numpy; on a GPU the codes and crests stay there as
+    tensors, for ``coded_stages`` to find the pieces on it, and are numpy otherwise.
     """
     o = merged_options(RELATIVE_WIRE, options)
     with torch.inference_mode(), torch_ops.exact_float32():
         response, codes = wire_codes(clean, ignore, o, faint=faint)
-        crests = code_crests(codes).cpu().numpy()
-        codes = codes.cpu().numpy()
+        crests = code_crests(codes)
+        if codes.device.type == "cpu":
+            crests, codes = crests.numpy(), codes.numpy()
         responses = response[:, 0].cpu().numpy()
     return responses, codes, crests
 
@@ -1029,9 +1035,14 @@ def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=
 
     A caller can extract them while the responses are still on their way from the device.
     ``lap`` is called once the pieces are extracted, before their recurrence is counted.
+    Codes and crests given as GPU tensors are worked on there (``device_pieces``).
     """
     o = merged_options(RELATIVE_WIRE, options)
     kinds = _piece_kinds(o, faint)
+    if torch.is_tensor(codes):
+        if codes.device.type != "cpu":
+            return _device_stages(codes, crests, o, kinds, lap)
+        codes, crests = codes.numpy(), crests.numpy()
 
     def pieces(job):
         marks, crest, (_, _, _, length, elongation) = job
@@ -1064,6 +1075,59 @@ def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=
     for stage, mask, thin, pixels in zip(stages, recurring, thin_pixels, kept):
         stage["recurring"], stage["thin_pixels"], stage["recurring_pixels"] = mask, thin, pixels
     return stages
+
+
+def _device_stages(codes, crests, o, kinds, lap):
+    """``coded_stages`` of GPU codes and crests [N,K,H,W]: the pieces are found on the device.
+
+    The stages hold the same numpy masks and piece pixels as on the host.
+    """
+    from guidewire.data import device_pieces
+
+    stages = [{} for _ in range(len(codes))]
+    with torch.inference_mode():
+        for channel, (name, _, _, length, elongation) in enumerate(kinds):
+            kept = device_pieces.coded_pieces(codes[:, channel], crests[:, channel], width_range=o["width_range"],
+                                              min_length=length, min_elongation=elongation)
+            if name == "thin":
+                thin = kept
+            for stage, mask in zip(stages, kept.cpu().numpy()):
+                stage[name] = mask
+        if lap is not None:
+            lap()
+        recurring, labels, offsets = device_pieces.recurring(
+            thin, radius=o["recur_radius"], min_support=o["min_support"] if len(codes) > 1 else 0)
+        thin_pixels = device_pieces.piece_pixels(thin, labels, offsets)
+        recurring_pixels = device_pieces.piece_pixels(recurring, labels, offsets)
+        for stage, mask, pixels, kept_pixels in zip(stages, recurring.cpu().numpy(), thin_pixels, recurring_pixels):
+            stage["recurring"], stage["thin_pixels"], stage["recurring_pixels"] = mask, pixels, kept_pixels
+    return stages
+
+
+def device_crop_box(thin, response, *, crop_size=CROP_SIZE):
+    """``wire_crop_box`` of one case from GPU tensors: its frames' ``thin`` pieces [T,H,W] and newest response [H,W].
+
+    The recurrence and the strongest recurring piece of the newest frame are
+    found on the device; only that piece's bounding box comes to the host
+    for its geodesic midpoint.
+    """
+    from guidewire.data import device_pieces
+
+    o = RELATIVE_WIRE
+    height, width = thin.shape[-2:]
+    center = (width // 2, height // 2)
+    with torch.inference_mode():
+        recurring, labels, offsets = device_pieces.recurring(
+            thin, radius=o["recur_radius"], min_support=o["min_support"] if len(thin) > 1 else 0)
+        responses = torch.zeros(thin.shape, dtype=response.dtype, device=response.device)
+        responses[-1] = response
+        piece = device_pieces.strongest(recurring, responses, labels, offsets)[-1]
+        rows, cols = piece.any(1).nonzero().flatten(), piece.any(0).nonzero().flatten()
+        if len(rows):
+            top, bottom, left, right = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+            x, y = piece_midpoint(piece[top:bottom, left:right].cpu().numpy())
+            center = (x + left, y + top)
+    return clamped_crop_box(center, width, height, size=crop_size)
 
 
 def crop_box_from_wire_mask(mask, *, crop_size=CROP_SIZE):

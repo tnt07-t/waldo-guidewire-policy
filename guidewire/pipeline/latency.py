@@ -203,6 +203,8 @@ def main(argv=None):
     head = GeometryHead(extra_dim=len(GEOMETRY_NAMES) + len(METADATA_NAMES)).to(args.device).eval()
     timing = time_inference(cases, prepare, encoder, head, args.device,
                             repeats=args.repeats, warmups=args.warmups)
+    # The head is untrained, so its per-case actions mean nothing.
+    timing.pop("case_actions")
     timing["overlap_matches_sequential"] = all(
         overlap_matches_sequential(case, prepare, encoder, args.device) for case in cases)
     timing["frames"] = "synthetic" if args.synthetic else f"split {args.split_position} validation"

@@ -18,7 +18,7 @@ Read only what you need, in this order:
 9. [Wire-vessel geometry transformer](grp2/GEOMETRY_TRANSFORMER.md) - soft wire and vessel geometry on the DINOv2 patch grid, split-0 and split-1 recall comparisons, crop-latency notes, and the train-only threshold check in `guidewire/geometry/recall_balance.py`.
 10. [nnU-Net 2D wire-segmentation pilot](grp1/NNUNET_WIRE_PILOT.md) — completed Dataset 503 fold-0 wire-segmentation pilot. See the [matched steering comparison](https://github.com/tnt07-t/waldo-guidewire-policy/blob/2befd91/docs/grp1/DETECTOR_PIPELINE.md#split-0-matched-steering-comparison) for downstream results.
 11. [Dual-detector ADVANCE/RETRACT pipeline](grp1/DETECTOR_PIPELINE.md) — Split 0 heuristic crop + geometry led at 70.16% mean balanced accuracy. The document also covers the geometry-only vote and five-fold evaluation.
-12. [Latency pipeline](LATENCY.md) — how to allocate a 32-CPU GPU node, set up the environment, and run `guidewire.pipeline.latency`.
+12. [Latency pipeline](LATENCY.md) - how to allocate a 32-CPU GPU node, set up the environment, run `guidewire.pipeline.latency`, and run every model on the test split with `scripts/benchmark_all/run.sh`.
 
 ## Working together
 

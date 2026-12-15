@@ -11,9 +11,9 @@ import torch
 
 from guidewire.data.image_filters import vessel_enhancement, wire_enhancement
 from guidewire.data.image_filters.torch_ops import exact_float32, frame_batches, smooth_fill
-from guidewire.data.wire_localization import batched_stages, mask_pixels
+from guidewire.data.wire_localization import clean_stages, mask_pixels
 from guidewire.geometry.fields import (
-    GRID, along_vessel, coarse_node, line_orientation, log_distance, patch_centers, patch_index,
+    GRID, along_vessel, along_vessel_tensor, coarse_node, line_orientation, log_distance, patch_centers, patch_index,
     pool_max, pool_mean, sample_coarse, structure_tensor,
 )
 
@@ -56,9 +56,9 @@ def frame_maps(images, static_mask, device, wire_masks=None, *, preserve_wire_re
         wire = None if binary else wire_enhancement.respond(clean, ignore).float() / 255
         vessel = vessel_enhancement.respond(clean, ignore).float() / 255
     if wire_masks is None:
-        grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
-        recurring = np.zeros(grays.shape, dtype=bool)
-        stages = batched_stages(list(grays[1:]), list(ignores[1:]), device=device, faint=False)
+        recurring = np.zeros(tuple(gray[:, 0].shape), dtype=bool)
+        # The history frames are refilled already; their pieces are found where they are.
+        stages = clean_stages(clean[1:], ignore[1:], faint=False)
         for frame, stage in enumerate(stages, start=1):
             recurring[frame] = stage["recurring"]
     else:
@@ -141,11 +141,13 @@ def select_tokens(score, goal_patch, count):
 
 
 def pairwise(roadmap, points):
-    """[K, K, 2] log distances between patch centers: along vessels, then straight."""
-    fields = along_vessel(roadmap, points, PAIR_FACTOR)
-    flat = fields.reshape(len(points), -1)
-    nodes = coarse_node(points, PAIR_FACTOR, fields.shape[1:])
-    vessel = flat[:, nodes]
+    """[K, K, 2] log distances between patch centers: along vessels, then straight.
+
+    The K searches run together on the roadmap's device; only the [K, K] distances come back.
+    """
+    fields = along_vessel_tensor(roadmap, points, PAIR_FACTOR)
+    nodes = coarse_node(points, PAIR_FACTOR, tuple(fields.shape[1:]))
+    vessel = fields.reshape(len(points), -1)[:, torch.as_tensor(nodes, device=fields.device)].cpu().numpy()
     vessel = np.minimum(vessel, vessel.T)
     straight = np.hypot(*(points[:, None, :] - points[None, :, :]).transpose(2, 0, 1))
     return np.stack((log_distance(vessel), log_distance(straight)), -1).astype(np.float32)

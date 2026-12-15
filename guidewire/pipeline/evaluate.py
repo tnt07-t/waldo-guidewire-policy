@@ -5,6 +5,9 @@ latest+goal embeddings. Geometry arms keep that crop, the feature
 definitions, and metadata fixed; only the wire detector changes.
 Validation balanced accuracy is the selection metric. Latency is recorded
 separately and is not used to drop nnU-Net.
+
+``--evaluate-test`` scores each validation-selected model once on the test
+partition, and ``--benchmark`` then times each trained model on test cases.
 """
 
 import argparse
@@ -20,12 +23,12 @@ import numpy as np
 import torch
 from torch import nn
 
-from guidewire.data.batch_preparation import worker_count
+from guidewire.data.batch_preparation import prepare_images, worker_count
 from guidewire.data.dataset import GuidewireDataset
 from guidewire.evaluation.probes import check_partitions, episode_interval, metrics
 from guidewire.nnunet.export import read_wire_marks
 from guidewire.geometry.extract import summarize
-from guidewire.geometry.model import build_model, model_config
+from guidewire.geometry.model import build_model, load_checkpoint, model_config
 from guidewire.geometry.train import run_arm
 from guidewire.pipeline.detect import (
     TIP_RULE,
@@ -56,6 +59,7 @@ from guidewire.pipeline.nnunet_infer import (
     fold_for_episode,
     load_splits,
     map_segmenter_cases,
+    predict_masks,
     resolve_model_folder,
     segmenter_episodes,
 )
@@ -370,7 +374,11 @@ def _probabilities(head, data):
         return head(*data[:-1]).softmax(-1)[:, 1].cpu().numpy()
 
 
-def fit_arm(train, validation, *, extra_dim, seed, epochs, patience, device):
+# Run entries that are kept in memory for later stages but not written to the report.
+_PRIVATE_RUN_KEYS = ("validation_probability", "test_probability", "head")
+
+
+def fit_arm(train, validation, *, extra_dim, seed, epochs, patience, device, test=None):
     torch.manual_seed(seed)
     np.random.seed(seed)
     head = GeometryHead(extra_dim=extra_dim).to(device)
@@ -380,14 +388,19 @@ def fit_arm(train, validation, *, extra_dim, seed, epochs, patience, device):
     train_probability = _probabilities(head, train)
     y_val = validation[-1].cpu().numpy()
     y_train = train[-1].cpu().numpy()
-    return {
+    run = {
         "seed": seed,
         "best_epoch": result["best_epoch"],
         "epochs_run": result["epochs_run"],
         "train": metrics(y_train, train_probability),
         "validation": metrics(y_val, probability),
         "validation_probability": probability,
+        "head": head.eval(),
     }
+    if test is not None:
+        run["test_probability"] = _probabilities(head, test)
+        run["test"] = metrics(test[-1].cpu().numpy(), run["test_probability"])
+    return run
 
 
 def _localization_report(detections, cases, marks):
@@ -428,24 +441,32 @@ def _filter_validation(crop, geometry, keep):
     return crop_f, geo_f
 
 
-def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epochs, patience, device):
+def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epochs, patience, device,
+                 test_crop=None, test_geo=None):
+    """``(report, selected)``: the arm's metrics, and the run of the seed with the best validation BA.
+
+    With ``test_crop`` every seed is also scored on the test partition; only
+    validation selects the seed. ``selected`` keeps the head and its
+    probabilities for timing; they are not part of the report.
+    """
     use_geometry = name != "crop_only"
     extra_dim = 0 if not use_geometry else train_geo["geometry"].shape[1] + train_crop["metadata"].shape[1]
     train = _tensors(train_crop, train_geo, device, use_geometry)
     validation = _tensors(val_crop, val_geo, device, use_geometry)
+    test = None if test_crop is None else _tensors(test_crop, test_geo, device, use_geometry)
     runs = []
     for seed in seeds:
         runs.append(fit_arm(train, validation, extra_dim=extra_dim, seed=seed,
-                            epochs=epochs, patience=patience, device=device))
+                            epochs=epochs, patience=patience, device=device, test=test))
     scores = [run["validation"]["balanced_accuracy"] for run in runs]
     best = max(runs, key=lambda run: run["validation"]["balanced_accuracy"])
-    return {
+    report = {
         "arm": name,
         "seeds": list(seeds),
         "validation_balanced_accuracy_mean": float(np.mean(scores)),
         "validation_balanced_accuracy_std": float(np.std(scores)),
         "runs": [
-            {key: value for key, value in run.items() if key != "validation_probability"}
+            {key: value for key, value in run.items() if key not in _PRIVATE_RUN_KEYS}
             for run in runs
         ],
         "selected_seed": best["seed"],
@@ -454,27 +475,49 @@ def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epoch
             val_crop["y"], best["validation_probability"], val_crop["episode"], seed=best["seed"]
         ),
     }
+    if test is not None:
+        test_scores = [run["test"]["balanced_accuracy"] for run in runs]
+        report.update(
+            test_balanced_accuracy_mean=float(np.mean(test_scores)),
+            test_balanced_accuracy_std=float(np.std(test_scores)),
+            test=best["test"],
+            test_episode_interval=episode_interval(
+                test_crop["y"], best["test_probability"], test_crop["episode"], seed=best["seed"]
+            ),
+        )
+    return report, best
 
 
-def decide(case, prepare, encoder, head, device, *, wire_detector=None, clock=None):
-    """One batch-one decision from an in-memory case: ``(action, features)``, action 1 for ADVANCE."""
-    features = decision_features(case, prepare, encoder, device, wire_detector=wire_detector, clock=clock)
+def _head_action(head, case, goal, latest, vector, device):
+    """The head's action for one case's crop embeddings and geometry ``vector``; 1 for ADVANCE."""
     metadata_values = metadata_vector(case)
-    history = torch.tensor(features["latest"], dtype=torch.float32, device=device).view(1, 1, -1).expand(1, 6, -1)
-    goal = torch.tensor(features["goal"], dtype=torch.float32, device=device).view(1, -1)
+    history = torch.tensor(latest, dtype=torch.float32, device=device).view(1, 1, -1).expand(1, 6, -1)
+    goal = torch.tensor(goal, dtype=torch.float32, device=device).view(1, -1)
     meta = torch.tensor(metadata_values, dtype=torch.float32, device=device)
     metadata = torch.stack((meta[:6], meta[6:]), -1).view(1, 6, 2)
     extra = None
     if head.extra_dim:
         extra = torch.tensor(
-            np.concatenate([features["vector"], metadata_values]),
+            np.concatenate([vector, metadata_values]),
             dtype=torch.float32, device=device,
         ).view(1, -1)
     with torch.inference_mode():
-        action = int(head(history, goal, metadata, extra).argmax(-1).item())
+        return int(head(history, goal, metadata, extra).argmax(-1).item())
+
+
+def decide(case, prepare, encoder, head, device, *, wire_detector=None, clock=None):
+    """One batch-one decision from an in-memory case: ``(action, features)``, action 1 for ADVANCE."""
+    features = decision_features(case, prepare, encoder, device, wire_detector=wire_detector, clock=clock)
+    action = _head_action(head, case, features["goal"], features["latest"], features["vector"], device)
     if clock is not None:
         clock.lap("head")
     return action, features
+
+
+def decide_crop_only(case, prepare, encoder, head, device):
+    """One crop-only decision: the wire crop, two encoder calls and the head; no geometry is computed."""
+    goal, latest = encode_crop_batch([case], prepare, encoder, device)
+    return _head_action(head, case, goal[0], latest[0], None, device)
 
 
 def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None, repeats=3, warmups=2):
@@ -502,7 +545,8 @@ def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None,
 
     for _ in range(warmups):
         once(cases[0])
-    values = np.asarray([[once(case)[0] for _ in range(repeats)] for case in cases])
+    runs = [[once(case) for _ in range(repeats)] for case in cases]
+    values = np.asarray([[run[0] for run in case_runs] for case_runs in runs])
     slowest = int(values.max(1).argmax())
     clock = StageClock(device)
     clock.start()
@@ -530,13 +574,66 @@ def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None,
             name: round(float(np.median([stages[name] for stages in finished])), 2) for name in finished[0]},
         "action": "ADVANCE" if action == 1 else "RETRACT",
         "missing_tip": bool(features["geometry"]["missing_tip"]),
+        # Each case's first timed action, 1 for ADVANCE; callers compare and drop it.
+        "case_actions": [case_runs[0][1] for case_runs in runs],
         "note": "Latency is contextual only; no one-second cutoff is applied",
     }
 
 
+def time_decisions(cases, decide_one, device, *, repeats=3, warmups=2):
+    """Batch-one latency of ``decide_one(case) -> action`` over in-memory cases; disk IO excluded.
+
+    The same protocol as ``time_inference`` without its stage splits, for
+    models whose decision is not ``decide``.
+    """
+    def once(case):
+        if device == "cuda":
+            torch.cuda.synchronize()
+        start = time.perf_counter()
+        action = decide_one(case)
+        if device == "cuda":
+            torch.cuda.synchronize()
+        return (time.perf_counter() - start) * 1000.0, action
+
+    for _ in range(warmups):
+        once(cases[0])
+    runs = [[once(case) for _ in range(repeats)] for case in cases]
+    values = np.asarray([[run[0] for run in case_runs] for case_runs in runs])
+    return {
+        "cases": len(cases),
+        "repeats": repeats,
+        "warmups": warmups,
+        "milliseconds_median": float(np.median(values)),
+        "milliseconds_p95": float(np.percentile(values, 95)),
+        "milliseconds_max": float(values.max()),
+        "case_milliseconds_median": [float(value) for value in np.median(values, 1)],
+        "case_actions": [case_runs[0][1] for case_runs in runs],
+    }
+
+
+def benchmark_positions(length, count=16):
+    """Up to ``count`` positions spread evenly over ``range(length)``, the first one included."""
+    return np.linspace(0, length - 1, min(count, length), dtype=int)
+
+
 def benchmark_cases(cases, count=16):
     """Up to ``count`` cases spread evenly over ``cases``, the first one included."""
-    return [cases[int(index)] for index in np.linspace(0, len(cases) - 1, min(count, len(cases)), dtype=int)]
+    return [cases[int(index)] for index in benchmark_positions(len(cases), count)]
+
+
+def matched_timing(timing, probability, positions, partition):
+    """``timing`` with its per-case actions replaced by how many equal the scored predictions."""
+    expected = np.asarray(probability)[positions] >= 0.5
+    actions = timing.pop("case_actions")
+    timing["partition"] = partition
+    timing["decisions_matching_scored_predictions"] = int(sum(
+        bool(action) == bool(want) for action, want in zip(actions, expected)))
+    return timing
+
+
+def fresh_nnunet_masks(case, model_folder, fold, static_mask):
+    """All six history masks of one case, predicted now by the kept predictor; no mask cache is read."""
+    return predict_masks(case["history"], model_folder, fold, static_mask)
 
 
 def _transformer_cache(cases, history_masks, prepare, encoder, static_mask, device):
@@ -545,8 +642,7 @@ def _transformer_cache(cases, history_masks, prepare, encoder, static_mask, devi
     for case, masks in zip(cases, history_masks):
         images = [case["goal_raw"], *case["history"]]
         entry = transformer_inputs(case, masks, static_mask, device)
-        pixels = torch.stack([prepare.prepare_image(image)["tensor"] for image in images])
-        patches = encoder.encode_patches(pixels)
+        patches = encoder.encode_patches(prepare_images(prepare, images, device=encoder.device))
         positions = entry["positions"].to(patches.device)
         entry["visual"] = patches[:, positions].half().cpu()
         entries.append(entry)
@@ -560,39 +656,67 @@ def _transformer_cache(cases, history_masks, prepare, encoder, static_mask, devi
 
 
 def train_geometry_transformer(name, train_cases, val_cases, train_masks, val_masks, *,
-                               static_mask, device, seeds, epochs, patience, cache_dir):
+                               static_mask, device, seeds, epochs, patience, cache_dir,
+                               test_cases=None, test_masks=None):
+    """``(report, selected)`` for the two geometry-transformer arms on one detector's masks.
+
+    ``selected`` maps each arm to its seed with the best validation BA: the
+    loaded model in eval mode and its probabilities on the scored partition
+    (test when ``test_cases`` are given, else validation).
+    """
     from guidewire.data.preprocessing import DINOv2Preprocessor
     from guidewire.encoders.vit import DINOv2Encoder
     from guidewire.geometry.train import load
+    from guidewire.temporal.evaluation import assess, probabilities
 
     cache_dir = Path(cache_dir)
     cache_dir.mkdir(parents=True, exist_ok=True)
-    train_path, val_path = cache_dir / "train.pt", cache_dir / "validation.pt"
-    if not train_path.is_file() or not val_path.is_file():
+    partitions = {"train": (train_cases, train_masks), "validation": (val_cases, val_masks)}
+    if test_cases is not None:
+        partitions["test"] = (test_cases, test_masks)
+    missing = {part: value for part, value in partitions.items() if not (cache_dir / f"{part}.pt").is_file()}
+    if missing:
         encoder = DINOv2Encoder(device=device)
         prepare = DINOv2Preprocessor()
-        torch.save(_transformer_cache(train_cases, train_masks, prepare, encoder, static_mask, device), train_path)
-        torch.save(_transformer_cache(val_cases, val_masks, prepare, encoder, static_mask, device), val_path)
-    train = load(train_path, device)
-    validation = load(val_path, device)
+        for part, (cases, masks) in missing.items():
+            torch.save(_transformer_cache(cases, masks, prepare, encoder, static_mask, device),
+                       cache_dir / f"{part}.pt")
+    train = load(cache_dir / "train.pt", device)
+    validation = load(cache_dir / "validation.pt", device)
+    test = None if test_cases is None else load(cache_dir / "test.pt", device)
     training = dict(epochs=epochs, patience=patience, batch_size=32, lr=1e-3, weight_decay=1e-2)
     arms = {
         "geometry": model_config("geometry"),
         "geometry_metadata_series": model_config("geometry", series="metadata"),
     }
-    results = {}
+    results, selected = {}, {}
     for arm_name, config in arms.items():
         build_model(config)
-        runs = [
-            run_arm(config, train, validation, seed=seed, training=training)
-            for seed in seeds
-        ]
+        runs, models = [], []
+        for seed in seeds:
+            checkpoint = cache_dir / f"{arm_name}_seed{seed}.pt"
+            runs.append(run_arm(config, train, validation, seed=seed, training=training, checkpoint=checkpoint))
+            models.append(load_checkpoint(checkpoint, device)[0])
+            if test is not None:
+                runs[-1]["test"] = assess(models[-1], test)
         scores = [run["validation"]["balanced_accuracy"] for run in runs]
+        best = int(np.argmax(scores))
         results[arm_name] = {
             "validation_balanced_accuracy_mean": float(np.mean(scores)),
             "validation_balanced_accuracy_std": float(np.std(scores)),
+            "selected_seed": runs[best]["seed"],
+            "validation": runs[best]["validation"],
             "runs": runs,
         }
+        if test is not None:
+            test_scores = [run["test"]["balanced_accuracy"] for run in runs]
+            results[arm_name].update(
+                test_balanced_accuracy_mean=float(np.mean(test_scores)),
+                test_balanced_accuracy_std=float(np.std(test_scores)),
+                test=runs[best]["test"],
+            )
+        selected[arm_name] = {"model": models[best],
+                              "probability": probabilities(models[best], validation if test is None else test)}
     return {
         "detector": name,
         "cache": summarize({
@@ -602,7 +726,21 @@ def train_geometry_transformer(name, train_cases, val_cases, train_masks, val_ma
             "pair": train[2].cpu(),
         }),
         "arms": results,
-    }
+    }, selected
+
+
+def decide_transformer(case, model, masks_for, static_mask, device):
+    """One geometry-transformer decision from an in-memory case: wire masks, geometry, model.
+
+    These arms read no DINOv2 tokens, so no image is encoded.
+    """
+    from guidewire.pipeline.geometry_vote import batch_inputs
+
+    if model.use_visual:
+        raise ValueError("Timing covers the geometry-only transformer arms")
+    row = transformer_inputs(case, masks_for(case), static_mask, device)
+    with torch.inference_mode():
+        return int(model(*batch_inputs([row], device)).argmax(-1).item())
 
 
 def parse_args(argv=None):
@@ -611,7 +749,8 @@ def parse_args(argv=None):
     parser.add_argument("--split-position", type=int, default=0)
     parser.add_argument("--wire-detector", choices=("heuristic", "nnunet"), default="heuristic")
     parser.add_argument("--compare", action="store_true",
-                        help="Fit crop-only, heuristic crop+geometry, and nnU-Net crop+geometry")
+                        help="Fit crop-only and heuristic crop+geometry, plus nnU-Net crop+geometry "
+                             "when --nnunet-model is given")
     parser.add_argument("--nnunet-model", type=Path, default=None,
                         help="Dataset 503 trainer folder containing fold_*/checkpoint_best.pth")
     parser.add_argument("--nnunet-splits", type=Path, default=None,
@@ -626,9 +765,12 @@ def parse_args(argv=None):
     parser.add_argument("--limit", type=int, default=None, help="Debug only; not a reported comparison")
     parser.add_argument("--workers", type=int, default=8,
                         help="Processes for per-case heuristic geometry; 1 runs it in this process")
-    parser.add_argument("--benchmark", action="store_true")
+    parser.add_argument("--benchmark", action="store_true",
+                        help="Time each trained model on up to 16 cases of the scored partition")
     parser.add_argument("--geometry-transformer", action="store_true",
                         help="Also train the geometry-transformer arms on detector wire masks")
+    parser.add_argument("--evaluate-test", action="store_true",
+                        help="Score each validation-selected model once on the test partition")
     return parser.parse_args(argv)
 
 
@@ -659,15 +801,20 @@ def main(argv=None):
     check_partitions(datasets)
     _train_ds, train_cases = _load_partition(data_dir, args.split_position, "train", args.limit)
     _val_ds, val_cases = _load_partition(data_dir, args.split_position, "validation", args.limit)
+    test_cases = None
+    if args.evaluate_test:
+        _test_ds, test_cases = _load_partition(data_dir, args.split_position, "test", args.limit)
+        if len({case["label"] for case in test_cases}) < 2:
+            raise SystemExit("Both action classes are required in the test partition")
 
-    need_nnunet = args.compare or args.wire_detector == "nnunet"
+    need_nnunet = args.wire_detector == "nnunet" or (args.compare and args.nnunet_model is not None)
     model_folder = None
     splits = None
     case_episodes = {}
     segmenter_eps = set()
     if need_nnunet:
         if args.nnunet_model is None:
-            raise SystemExit("--nnunet-model is required for nnunet or --compare")
+            raise SystemExit("--nnunet-model is required for --wire-detector nnunet")
         model_folder = resolve_model_folder(_require_scratch(args.nnunet_model, root, "--nnunet-model"))
         split_path = args.nnunet_splits or model_folder
         if args.nnunet_splits is not None:
@@ -685,6 +832,9 @@ def main(argv=None):
             val_cases = [case for case in val_cases if str(case["episode"]) not in segmenter_eps]
         if len({case["label"] for case in val_cases}) < 2 or len({case["label"] for case in train_cases}) < 2:
             raise SystemExit("Both action classes are required after leakage filtering")
+        if test_cases and any(str(case["episode"]) in segmenter_eps for case in test_cases):
+            # The segmenter trains on steering-training episodes only, so this means the splits disagree.
+            raise SystemExit("A test episode was used to train the segmenter")
 
     prepare = build_crop_preprocessor(datasets["train"], device=args.device)
     from guidewire.encoders.cnn import FrameEncoder
@@ -692,131 +842,147 @@ def main(argv=None):
     encoder = FrameEncoder().to(args.device).eval()
     cache_dir.mkdir(parents=True, exist_ok=True)
 
-    train_crop = extract_crop_features(
-        train_cases, prepare, encoder, args.device, _cache_path(cache_dir, "crop_train.npz")
-    )
-    val_crop = extract_crop_features(
-        val_cases, prepare, encoder, args.device, _cache_path(cache_dir, "crop_validation.npz")
-    )
+    partitions = {"train": train_cases, "validation": val_cases}
+    if test_cases is not None:
+        partitions["test"] = test_cases
+    crop = {
+        part: extract_crop_features(cases, prepare, encoder, args.device, _cache_path(cache_dir, f"crop_{part}.npz"))
+        for part, cases in partitions.items()
+    }
+    heur = {
+        part: extract_heuristic_geometry(
+            cases, prepare.static_mask, args.device, _cache_path(cache_dir, f"heuristic_{part}_v2.npz"),
+            workers=args.workers,
+        )
+        for part, cases in partitions.items()
+    }
+    train_crop, val_crop, test_crop = crop["train"], crop["validation"], crop.get("test")
+    train_heur, val_heur, test_heur = heur["train"], heur["validation"], heur.get("test")
 
-    train_heur = extract_heuristic_geometry(
-        train_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_train_v2.npz"),
-        workers=args.workers,
-    )
-    val_heur = extract_heuristic_geometry(
-        val_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_validation_v2.npz"),
-        workers=args.workers,
-    )
-
-    train_nn = val_nn = None
-    train_nn_crop = val_nn_crop = None
+    nn_geo = nn_crop = None
     nn_prepare = prepare
     if need_nnunet:
-        train_nn = extract_nnunet_geometry(
-            train_cases, model_folder, splits, case_episodes, cache_dir / "train",
-            prepare.static_mask, args.device,
-        )
-        val_nn = extract_nnunet_geometry(
-            val_cases, model_folder, splits, case_episodes, cache_dir / "validation",
-            prepare.static_mask, args.device,
-        )
-        nn_prepare = nnunet_crop_preprocessor(
-            datasets["train"], {**train_nn["_latest_masks"], **val_nn["_latest_masks"]},
-            device=args.device,
-        )
-        train_nn_crop = extract_crop_features(
-            train_cases, nn_prepare, encoder, args.device,
-            _cache_path(cache_dir, "nnunet_crop_train.npz"),
-        )
-        val_nn_crop = extract_crop_features(
-            val_cases, nn_prepare, encoder, args.device,
-            _cache_path(cache_dir, "nnunet_crop_validation.npz"),
-        )
+        nn_geo = {
+            part: extract_nnunet_geometry(
+                cases, model_folder, splits, case_episodes, cache_dir / part, prepare.static_mask, args.device,
+            )
+            for part, cases in partitions.items()
+        }
+        latest_masks = {}
+        for payload in nn_geo.values():
+            latest_masks.update(payload["_latest_masks"])
+        nn_prepare = nnunet_crop_preprocessor(datasets["train"], latest_masks, device=args.device)
+        nn_crop = {
+            part: extract_crop_features(
+                cases, nn_prepare, encoder, args.device, _cache_path(cache_dir, f"nnunet_crop_{part}.npz"),
+            )
+            for part, cases in partitions.items()
+        }
 
     marks_train = _marks_by_case(args.marks_csv, datasets["train"]) if args.marks_csv else {}
     marks_val = _marks_by_case(args.marks_csv, datasets["validation"]) if args.marks_csv else {}
 
-    arms = {}
+    # Each arm: (crop features, geometry features) per partition; crop-only reads no geometry.
     if args.compare:
-        arms["crop_only"] = evaluate_arm(
-            "crop_only", train_crop, val_crop, None, None,
-            seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
-        )
-        arms["heuristic_crop_geometry"] = evaluate_arm(
-            "heuristic_crop_geometry", train_crop, val_crop, train_heur, val_heur,
-            seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
-        )
-        arms["nnunet_crop_geometry"] = evaluate_arm(
-            "nnunet_crop_geometry", train_nn_crop, val_nn_crop, train_nn, val_nn,
-            seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
-        )
+        arm_inputs = {"crop_only": (crop, None), "heuristic_crop_geometry": (crop, heur)}
+        if need_nnunet:
+            arm_inputs["nnunet_crop_geometry"] = (nn_crop, nn_geo)
+    elif args.wire_detector == "heuristic":
+        arm_inputs = {"heuristic_crop_geometry": (crop, heur)}
     else:
-        geometry_train = train_heur if args.wire_detector == "heuristic" else train_nn
-        geometry_val = val_heur if args.wire_detector == "heuristic" else val_nn
-        crop_train = train_crop if args.wire_detector == "heuristic" else train_nn_crop
-        crop_val = val_crop if args.wire_detector == "heuristic" else val_nn_crop
-        arm_name = f"{args.wire_detector}_crop_geometry"
-        arms[arm_name] = evaluate_arm(
-            arm_name, crop_train, crop_val, geometry_train, geometry_val,
+        arm_inputs = {"nnunet_crop_geometry": (nn_crop, nn_geo)}
+    arms, selected = {}, {}
+    for name, (arm_crop, arm_geo) in arm_inputs.items():
+        arms[name], selected[name] = evaluate_arm(
+            name, arm_crop["train"], arm_crop["validation"],
+            None if arm_geo is None else arm_geo["train"], None if arm_geo is None else arm_geo["validation"],
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
+            test_crop=arm_crop.get("test"), test_geo=None if arm_geo is None else arm_geo.get("test"),
         )
 
-    timing = None
-    if args.benchmark and val_cases:
-        head = GeometryHead(extra_dim=len(GEOMETRY_NAMES) + len(METADATA_NAMES)).to(args.device).eval()
-        timed_cases = benchmark_cases(val_cases)
-        if args.wire_detector == "nnunet" or args.compare:
-            folds = available_folds(model_folder)
-            fold = folds[0]
-            def detect_nn(case):
-                masks = cached_or_predict(
-                    [case], model_folder, fold, cache_dir / "benchmark", prepare.static_mask,
-                    history=True,
-                )
-                history_masks = masks[case_stem(case["case_id"])]
-                return nnunet_detection(history_masks[-1]), history_masks
-            timing = {"nnunet": time_inference(timed_cases, nn_prepare, encoder, head, args.device,
-                                               wire_detector=detect_nn)}
-        if args.wire_detector == "heuristic" or args.compare:
-            timing = timing or {}
-            timing["heuristic"] = time_inference(timed_cases, prepare, encoder, head, args.device)
+    def heuristic_masks(cases):
+        return map_cases(_heuristic_masks_case, cases, static_mask=prepare.static_mask,
+                         device=args.device, workers=args.workers)
+
+    def nnunet_masks(cases, partition_cache):
+        folds = available_folds(model_folder)
+        plan, _unseen = _nnunet_fold_plan(cases, splits, case_episodes, folds)
+        loaded = {}
+        for fold, fold_cases in plan.items():
+            masks = cached_or_predict(
+                fold_cases, model_folder, fold, partition_cache / "nnunet_masks",
+                prepare.static_mask, history=True,
+            )
+            loaded.update(masks)
+        return [loaded[case_stem(case["case_id"])] for case in cases]
 
     transformer = None
+    transformer_selected = {}
     if args.geometry_transformer:
-        def heuristic_masks(cases):
-            return map_cases(_heuristic_masks_case, cases, static_mask=prepare.static_mask,
-                             device=args.device, workers=args.workers)
-
-        def nnunet_masks(cases, partition_cache):
-            folds = available_folds(model_folder)
-            plan, _unseen = _nnunet_fold_plan(cases, splits, case_episodes, folds)
-            loaded = {}
-            for fold, fold_cases in plan.items():
-                masks = cached_or_predict(
-                    fold_cases, model_folder, fold, partition_cache / "nnunet_masks",
-                    prepare.static_mask, history=True,
-                )
-                loaded.update(masks)
-            return [loaded[case_stem(case["case_id"])] for case in cases]
-
-        transformer = {
-            "heuristic": train_geometry_transformer(
-                "heuristic", train_cases, val_cases,
-                heuristic_masks(train_cases), heuristic_masks(val_cases),
-                static_mask=prepare.static_mask, device=args.device, seeds=args.seeds,
-                epochs=args.epochs, patience=args.patience,
-                cache_dir=cache_dir / "geometry_transformer" / "heuristic",
-            )
-        }
+        transformer = {}
+        detectors = {"heuristic": heuristic_masks}
         if need_nnunet:
-            transformer["nnunet"] = train_geometry_transformer(
-                "nnunet", train_cases, val_cases,
-                nnunet_masks(train_cases, cache_dir / "train"),
-                nnunet_masks(val_cases, cache_dir / "validation"),
+            detectors["nnunet"] = lambda cases, part: nnunet_masks(cases, cache_dir / part)
+        for detector, masks_of in detectors.items():
+            def masks(part, masks_of=masks_of, detector=detector):
+                cases = partitions[part]
+                return masks_of(cases) if detector == "heuristic" else masks_of(cases, part)
+
+            transformer[detector], transformer_selected[detector] = train_geometry_transformer(
+                detector, train_cases, val_cases, masks("train"), masks("validation"),
                 static_mask=prepare.static_mask, device=args.device, seeds=args.seeds,
                 epochs=args.epochs, patience=args.patience,
-                cache_dir=cache_dir / "geometry_transformer" / "nnunet",
+                cache_dir=cache_dir / "geometry_transformer" / detector,
+                test_cases=test_cases, test_masks=None if test_cases is None else masks("test"),
             )
+
+    timing = None
+    scored_part = "test" if test_cases is not None else "validation"
+    scored_cases = partitions[scored_part]
+    if args.benchmark and scored_cases:
+        positions = benchmark_positions(len(scored_cases))
+        timed_cases = [scored_cases[int(position)] for position in positions]
+        # Every timed nnU-Net decision predicts its masks afresh; this one fold serves every test case.
+        fold = available_folds(model_folder)[0] if need_nnunet else None
+
+        def nnunet_now(case):
+            return fresh_nnunet_masks(case, model_folder, fold, prepare.static_mask)
+
+        def detect_nn(case):
+            history_masks = nnunet_now(case)
+            return nnunet_detection(history_masks[-1]), history_masks
+
+        def heuristic_now(case):
+            return heuristic_history_masks(case["history"], static_mask=prepare.static_mask, device=args.device)
+
+        timing = {}
+        for name, run in selected.items():
+            probability = run[f"{scored_part}_probability"]
+            if name == "crop_only":
+                result = time_decisions(
+                    timed_cases, lambda case: decide_crop_only(case, prepare, encoder, run["head"], args.device),
+                    args.device)
+                result["scope"] = "decoded frames; heuristic wire crop, two encoder calls and the trained head"
+            elif name == "heuristic_crop_geometry":
+                result = time_inference(timed_cases, prepare, encoder, run["head"], args.device)
+                result["scope"] = "decoded frames; heuristic wire, geometry, crop, encoder and the trained head"
+            else:
+                result = time_inference(timed_cases, nn_prepare, encoder, run["head"], args.device,
+                                        wire_detector=detect_nn)
+                result["scope"] = ("decoded frames; nnU-Net history masks predicted per decision, geometry, "
+                                   "crop, encoder and the trained head")
+            timing[name] = matched_timing(result, probability, positions, scored_part)
+        for detector, arm_models in transformer_selected.items():
+            masks_for = heuristic_now if detector == "heuristic" else nnunet_now
+            for arm_name, chosen in arm_models.items():
+                result = time_decisions(
+                    timed_cases,
+                    lambda case: decide_transformer(case, chosen["model"], masks_for, prepare.static_mask, args.device),
+                    args.device)
+                result["scope"] = (f"decoded frames; {detector} history masks, geometry and the selected "
+                                   f"{arm_name} transformer")
+                timing[f"{detector}_transformer_{arm_name}"] = matched_timing(
+                    result, chosen["probability"], positions, scored_part)
 
     validation_marks = marks_val or marks_train
     validation_detections = val_heur.get("_detections")
@@ -827,7 +993,9 @@ def main(argv=None):
             device=args.device, workers=args.workers,
         ) if validation_marks else []
     report = {
-        "purpose": "development validation; no test predictions; no measured gain until a Perlmutter run",
+        "purpose": ("validation-selected models, each scored once on the test partition"
+                    if test_cases is not None else
+                    "development validation; no test predictions"),
         "split_position": args.split_position,
         "wire_detector_default": "heuristic",
         "requested_wire_detector": args.wire_detector,
@@ -841,10 +1009,10 @@ def main(argv=None):
         "metadata_features": list(METADATA_NAMES),
         "train_cases": len(train_cases),
         "validation_cases": len(val_cases),
+        "test_cases": None if test_cases is None else len(test_cases),
         "segmenter_episodes_excluded_from_validation": sorted(segmenter_eps),
         "missing_tip_rate": {
-            "heuristic_train": float(train_heur["missing_tip"].mean()),
-            "heuristic_validation": float(val_heur["missing_tip"].mean()),
+            f"heuristic_{part}": float(payload["missing_tip"].mean()) for part, payload in heur.items()
         },
         "localization": {
             "heuristic_validation": _localization_report(validation_detections, val_cases, validation_marks)
@@ -854,15 +1022,16 @@ def main(argv=None):
         "timing": timing,
         "limitations": [
             "65.1% to 69.0% is not recorded in git; this run does not recreate that unpublished recipe",
-            "No measured improvement is claimed until this command finishes on Perlmutter",
             "Latency is reported separately and is not a rejection rule",
         ],
     }
-    if train_nn is not None:
-        report["missing_tip_rate"]["nnunet_train"] = float(train_nn["missing_tip"].mean())
-        report["missing_tip_rate"]["nnunet_validation"] = float(val_nn["missing_tip"].mean())
+    if test_cases is None:
+        report["limitations"].insert(1, "No measured improvement is claimed until this command finishes on Perlmutter")
+    if nn_geo is not None:
+        for part, payload in nn_geo.items():
+            report["missing_tip_rate"][f"nnunet_{part}"] = float(payload["missing_tip"].mean())
         report["localization"]["nnunet_validation"] = _localization_report(
-            val_nn.get("_detections") or [], val_cases, marks_val or marks_train
+            nn_geo["validation"].get("_detections") or [], val_cases, marks_val or marks_train
         )
         report["nnunet_folds"] = available_folds(model_folder)
         if len(report["nnunet_folds"]) < 2:
@@ -875,25 +1044,40 @@ def main(argv=None):
     (output_dir / "metrics.json").write_text(
         json.dumps(report, indent=2, allow_nan=False, default=float) + "\n"
     )
-    lines = [
-        "# Detector pipeline validation",
-        "",
-        "Development validation only. Test cases stay reserved.",
-        "",
-        "| Arm | Mean val BA | Std | Retract recall | Advance recall |",
-        "|---|---:|---:|---:|---:|",
-    ]
-    for name, arm in arms.items():
-        lines.append(
-            "| {} | {:.3f} | {:.3f} | {:.3f} | {:.3f} |".format(
-                name,
-                arm["validation_balanced_accuracy_mean"],
-                arm["validation_balanced_accuracy_std"],
-                arm["validation"]["retract_recall"],
-                arm["validation"]["advance_recall"],
-            )
-        )
-    (output_dir / "summary.md").write_text("\n".join(lines) + "\n")
+    (output_dir / "summary.md").write_text("\n".join(summary_lines(report)) + "\n")
     print(json.dumps({name: arm["validation_balanced_accuracy_mean"] for name, arm in arms.items()}))
     if timing:
         print(json.dumps({"timing": timing}))
+
+
+def summary_lines(report):
+    """Markdown table of every arm: selected-seed scores and, when timed, decision latency."""
+    timing = report["timing"] or {}
+    scored = report["test_cases"] is not None
+    rows = [(name, arm) for name, arm in report["arms"].items()]
+    for detector, block in (report["geometry_transformer"] or {}).items():
+        rows += [(f"{detector}_transformer_{name}", arm) for name, arm in block["arms"].items()]
+    lines = [
+        "# Detector pipeline " + ("test scores" if scored else "validation"),
+        "",
+        ("Seeds are selected on validation; the selected seed is then scored once on test. "
+         "Recalls are of the scored partition." if scored else
+         "Development validation only. Test cases stay reserved."),
+        "",
+        "| Arm | Mean val BA | Selected val BA | " + ("Mean test BA | Test BA | Test accuracy | " if scored else "")
+        + "Retract recall | Advance recall | Median ms | p95 ms |",
+        "|---|" + "---:|" * (8 if scored else 5),
+    ]
+    for name, arm in rows:
+        scores = arm["test"] if scored else arm["validation"]
+        time = timing.get(name)
+        cells = [name, "{:.3f}".format(arm["validation_balanced_accuracy_mean"]),
+                 "{:.3f}".format(arm["validation"]["balanced_accuracy"])]
+        if scored:
+            cells += ["{:.3f}".format(arm["test_balanced_accuracy_mean"]),
+                      "{:.3f}".format(scores["balanced_accuracy"]), "{:.3f}".format(scores["accuracy"])]
+        cells += ["{:.3f}".format(scores["retract_recall"]), "{:.3f}".format(scores["advance_recall"])]
+        cells += ["—", "—"] if time is None else [
+            "{:.1f}".format(time["milliseconds_median"]), "{:.1f}".format(time["milliseconds_p95"])]
+        lines.append("| " + " | ".join(cells) + " |")
+    return lines

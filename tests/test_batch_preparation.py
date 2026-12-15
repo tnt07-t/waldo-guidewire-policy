@@ -238,6 +238,26 @@ class BatchPreparationTests(unittest.TestCase):
         self.assertIn(True, cursors)
         self.assertFalse(cursors[0])
 
+    def test_device_gray_levels_match_pillow(self):
+        rng = np.random.default_rng(8)
+        rgb = Image.fromarray(rng.integers(0, 256, (37, 41, 3), dtype=np.uint8))
+        for image in (rgb, rgb.convert("L"), rgb.convert("RGBA")):
+            with self.subTest(mode=image.mode):
+                np.testing.assert_array_equal(batch_preparation.gray_levels(image, "cpu").numpy(),
+                                              np.asarray(image.convert("L")))
+
+    def test_device_prepared_images_match_prepare_image(self):
+        rng = np.random.default_rng(9)
+        prepare = DINOv2Preprocessor(size=56)
+        images = [Image.fromarray(rng.integers(0, 256, (61, 47, 3), dtype=np.uint8)),
+                  Image.fromarray(rng.integers(0, 256, (61, 47), dtype=np.uint8)),
+                  Image.fromarray(rng.integers(0, 256, (30, 90, 3), dtype=np.uint8))]
+        boxes = [(3, 5, 40, 42), None, (0, 0, 90, 30)]
+        prepared = batch_preparation.prepare_images(prepare, images, boxes, device="cpu")
+        for image, box, tensor in zip(images, boxes, prepared):
+            expected = prepare.prepare_image(image if box is None else image.crop(box))["tensor"]
+            torch.testing.assert_close(tensor, expected, rtol=0, atol=0)
+
     def test_worker_count_is_bounded(self):
         self.assertTrue(1 <= worker_count() <= batch_preparation.MAX_WORKERS)
 

@@ -130,8 +130,9 @@ class AlongVesselTests(unittest.TestCase):
             expected = dijkstra(grid_graph(cost, factor), directed=False,
                                 indices=coarse_node(points, factor, cost.shape))
             with self.subTest(height=height, width=width, factor=factor):
-                self.assertTrue(np.array_equal(along_vessel(roadmap, points, factor),
-                                               expected.reshape(3, *cost.shape)))
+                # The device search adds a path's edge costs in another order than Dijkstra.
+                np.testing.assert_allclose(along_vessel(roadmap, points, factor),
+                                           expected.reshape(3, *cost.shape), rtol=1e-9, atol=1e-6)
 
 
 class SeriesTests(unittest.TestCase):

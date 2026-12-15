@@ -29,7 +29,8 @@ from guidewire.pipeline.features import BASE_GEOMETRY_NAMES, GEOMETRY_NAMES, cas
 from guidewire.pipeline.features import GEOMETRY_NAMES, geometry_vector
 from guidewire.pipeline.features import METADATA_NAMES, decision_features, encode_crop_case
 from guidewire.pipeline.evaluate import (
-    GeometryHead, _heuristic_case, benchmark_cases, map_cases, stop_case_workers, time_inference,
+    GeometryHead, _heuristic_case, benchmark_cases, benchmark_positions, decide_crop_only, evaluate_arm,
+    map_cases, matched_timing, stop_case_workers, time_decisions, time_inference,
 )
 from guidewire.pipeline.latency import main as latency_main
 from guidewire.pipeline.latency import overlap_matches_sequential, synthetic_case, synthetic_static_mask
@@ -234,6 +235,24 @@ class DetectorPipelineTests(unittest.TestCase):
             with self.assertRaises(ValueError):
                 check_dataset_503_channels(model)
 
+    def test_in_process_nnunet_inputs_match_the_written_channels(self):
+        from guidewire.pipeline.nnunet_infer import dataset_503_inputs
+
+        case = _vessel_case()
+        static = np.zeros((360, 420), dtype=bool)
+        static[300:340, 20:90] = True
+        inputs = dataset_503_inputs(case["history"][:3], static, "cpu")
+        self.assertEqual(inputs.shape, (3, 2, 1, 360, 420))
+        with tempfile.TemporaryDirectory() as tmp:
+            for index, frame in enumerate(case["history"][:3]):
+                write_image_channels(frame, static, tmp, f"f{index}", extra_tophat=True)
+                for channel in range(2):
+                    written = np.asarray(Image.open(Path(tmp) / f"f{index}_000{channel}.png"), dtype=np.float32)
+                    # Float32 filter rounding can move a level by one.
+                    difference = np.abs(inputs[index, channel, 0] - written)
+                    self.assertLessEqual(float(difference.max()), 1.0)
+                    self.assertLess(float((difference > 0).mean()), 0.001)
+
     def test_out_of_fold_assignment(self):
         splits = [
             {"train": ["case_2"], "val": ["case_1"]},
@@ -314,6 +333,55 @@ class DetectorPipelineTests(unittest.TestCase):
         self.assertTrue(detection.missing_tip)
         self.assertIn(detection.fallback, ("centroid", "frame_center"))
         self.assertEqual(len(detection.resolved_xy), 2)
+
+    def test_selected_arm_is_scored_on_test_without_choosing_by_it(self):
+        rng = np.random.default_rng(0)
+
+        def part(count, offset):
+            labels = np.arange(count) % 2
+            return ({"goal": rng.normal(size=(count, 512)).astype(np.float32),
+                     "latest": (rng.normal(size=(count, 512)) + labels[:, None]).astype(np.float32),
+                     "metadata": rng.normal(size=(count, 12)).astype(np.float32),
+                     "y": labels, "episode": np.asarray([f"e{offset + i}" for i in range(count)])},
+                    {"geometry": rng.normal(size=(count, len(GEOMETRY_NAMES))).astype(np.float32)})
+
+        (train_crop, train_geo), (val_crop, val_geo), (test_crop, test_geo) = part(24, 0), part(8, 100), part(6, 200)
+        report, selected = evaluate_arm("heuristic_crop_geometry", train_crop, val_crop, train_geo, val_geo,
+                                        seeds=[0, 1], epochs=2, patience=1, device="cpu",
+                                        test_crop=test_crop, test_geo=test_geo)
+        best = max(report["runs"], key=lambda run: run["validation"]["balanced_accuracy"])
+        self.assertEqual(report["selected_seed"], best["seed"])
+        self.assertEqual(report["test"], best["test"])
+        self.assertEqual(report["test"]["n"], 6)
+        self.assertAlmostEqual(report["test_balanced_accuracy_mean"],
+                               np.mean([run["test"]["balanced_accuracy"] for run in report["runs"]]))
+        self.assertTrue(all("head" not in run and "test_probability" not in run for run in report["runs"]))
+        self.assertEqual(selected["test_probability"].shape, (6,))
+        json.dumps(report, allow_nan=False, default=float)
+
+    def test_timed_decisions_are_checked_against_the_scored_predictions(self):
+        actions = iter([1, 1, 0, 0, 1, 1])
+        timing = time_decisions(["a", "b"], lambda case: next(actions), "cpu", repeats=2, warmups=2)
+        self.assertEqual((timing["cases"], len(timing["case_milliseconds_median"])), (2, 2))
+        self.assertEqual(timing["case_actions"], [0, 1])
+        matched = matched_timing(timing, np.array([0.9, 0.2, 0.8]), np.array([1, 2]), "test")
+        self.assertEqual((matched["decisions_matching_scored_predictions"], matched["partition"]), (2, "test"))
+        self.assertNotIn("case_actions", matched)
+        np.testing.assert_array_equal(benchmark_positions(40), np.linspace(0, 39, 16, dtype=int))
+
+    def test_crop_only_decision_matches_the_cached_crop_features(self):
+        torch.manual_seed(0)
+        encoder = FrameEncoder(pretrained=False).eval()
+        prepare = DINOv2Preprocessor(size=518, wire_localization=True, crop_size=256)
+        prepare.static_mask = np.zeros((360, 420), dtype=bool)
+        head = GeometryHead().eval()
+        case = _vessel_case()
+        goal, latest = encode_crop_case(case, prepare, encoder, "cpu")
+        metadata = torch.tensor(np.stack((case["depth_relative_mm"], case["history_offsets_s"]), -1),
+                                dtype=torch.float32)[None]
+        with torch.no_grad():
+            expected = int(head(torch.tensor(latest).expand(1, 6, -1), torch.tensor(goal)[None], metadata).argmax(-1))
+        self.assertEqual(decide_crop_only(case, prepare, encoder, head, "cpu"), expected)
 
 
 if __name__ == "__main__":

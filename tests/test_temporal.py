@@ -170,6 +170,50 @@ class TemporalTests(unittest.TestCase):
             self.assertEqual(private['row_index'], [8, 9, 10, 11])
             self.assertEqual(json.loads((output / 'status.json').read_text())['status'], 'completed')
 
+    def test_full_runner_scores_and_times_test_cases(self):
+        from PIL import Image
+        import os
+
+        class Encoder(nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.backbone = nn.Linear(3, 512)
+            def forward(self, x):
+                return self.backbone(x.mean((-1, -2)))
+
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            data = root / "data"; data.mkdir()
+            rows = []
+            for i in range(16):
+                name = str(i) + '.png'
+                Image.new('RGB', (8, 8), (i * 12, 40, 70)).save(data / name)
+                rows.append({"paths": [name] * 7, "clean_paths": [name] * 7, "goal_xy": [4, 4], "depth_relative_mm": [-5, -4, -3, -2, -1, 0],
+                             "history_offsets_s": [-5, -4, -3, -2, -1, 0], "label": i % 2,
+                             "case_id": 'invented-' + str(i), "episode": 'invented-' + str(i)})
+            (data / 'cases.jsonl').write_text('\n'.join(json.dumps(r) for r in rows))
+            (data / 'splits.json').write_text(json.dumps([{"fold": 0, "train": list(range(8)),
+                                                         "validation": list(range(8, 12)), "test": list(range(12, 16))}]))
+            output = root / 'run'
+            with patch.dict(os.environ, {"PSCRATCH": str(root)}), patch.dict(
+                    'sys.modules', {"guidewire.encoders.cnn": SimpleNamespace(FrameEncoder=Encoder)}):
+                main(['--data-dir', str(data), '--output-dir', str(output), '--split-position', '0',
+                      '--device', 'cpu', '--epochs', '2', '--patience', '1', '--models', 'latest_goal_mlp',
+                      'attention', '--seeds', '0', '--benchmark', '--evaluate-test'])
+            report = json.loads((output / 'metrics.json').read_text())
+            self.assertIn('test partition', report['purpose'])
+            for key, images in (('latest_goal_mlp:seed=0', 2), ('attention:seed=0', 7)):
+                result = report['results'][key]
+                self.assertEqual(result['test']['n'], 4)
+                latency = result['latency']
+                self.assertEqual((latency['cases'], latency['images']), (4, images))
+                self.assertNotIn('case_actions', latency)
+                # The timed path is the scored model, so its decisions equal the scored predictions.
+                self.assertEqual(latency['decisions_matching_scored_predictions'], 4)
+            private = json.loads((output / 'test_predictions.private.json').read_text())
+            self.assertEqual(private['row_index'], [12, 13, 14, 15])
+            self.assertIn('Test BA', (output / 'summary.md').read_text())
+
     def test_benchmark_counts_images_for_static_and_attention(self):
         from PIL import Image
         class Encoder(nn.Module):

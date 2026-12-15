@@ -247,7 +247,7 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
     import torch
 
     from guidewire.data import wire_localization as wire
-    from guidewire.data.batch_preparation import scan_frames, stage_pool, worker_pool
+    from guidewire.data.batch_preparation import prepare_images, scan_frames, stage_pool, worker_pool
     from guidewire.data.image_filters import torch_ops, vessel_enhancement
     from guidewire.diagnostics.single_frame_geometry import _fixed_overlays
     from guidewire.geometry import descriptors
@@ -275,9 +275,13 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         else:
             box = wire.chosen_crop_box(chosen, crop_size=prepare.crop_size) if prepare.wire_localization else None
         images = prepare.filter_images([case["goal"], history[-1]])
-        if box is not None:
-            images = [image.crop(box) for image in images]
-        pixels = torch.stack(list(pool.map(lambda image: prepare.prepare_image(image)["tensor"], images)))
+        if torch.device(device).type != "cpu":
+            # Cropped on the host, resized and normalized on the device with Pillow's arithmetic.
+            pixels = prepare_images(prepare, images, [box] * len(images), device=device)
+        else:
+            if box is not None:
+                images = [image.crop(box) for image in images]
+            pixels = torch.stack(list(pool.map(lambda image: prepare.prepare_image(image)["tensor"], images)))
         lap("crop_resize")
         return pixels
 
@@ -287,7 +291,7 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         return masks
 
     def wire_pieces(codes, crests, responses):
-        # Recurrence is counted on the host: a device lookup would queue behind the vessel filters.
+        # On a GPU the pieces and their recurrence are found there, else on the host with scipy.
         stages = wire.coded_stages(codes, crests, faint=False, pool=pool, lap=lambda: lap("wire_pieces"))
         lap("wire_recurrence")
         # The crop centers on the heuristic wire piece whichever detector steers the geometry.
@@ -307,10 +311,11 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
     with torch.inference_mode(), torch_ops.exact_float32():
         # Frames: goal, f1 to f6, then f6 again under the route mask. The single-frame route masks
         # the newest frame by the hand-marked boxes, not the fitted overlays.
-        levels, ignore, host_ignore = scan_frames(
+        levels, ignore, _host_ignore = scan_frames(
             frames, [prepare.static_mask, _fixed_overlays(history[-1].size)],
             [(frame, 0) for frame in range(7)] + [(6, 1)], device, pool)
-        route_ignore = host_ignore(7)
+        # The route reads its mask and response on the device, where it is searched.
+        route_ignore = ignore[7, 0]
         lap("scan")
         # The 8-bit levels become floats through a numpy table, so they equal ``gray_array``.
         table = torch.from_numpy(np.arange(256, dtype=np.float32) / 255.0).to(device)
@@ -318,9 +323,11 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         clean = torch_ops.smooth_fill(torch.cat((gray, gray[-1:])), ignore)
         lap("refill")
         response, codes = wire.wire_codes(clean[1:7], ignore[1:7])
-        crests = wire.code_crests(codes).cpu().numpy()
-        codes = codes.cpu().numpy()
-        # The pieces need no response, so they are extracted while it comes off the device.
+        crests = wire.code_crests(codes)
+        if codes.device.type == "cpu":
+            crests, codes = crests.numpy(), codes.numpy()
+        # The pieces need no response, so they are extracted while it comes off the device;
+        # on a GPU they are found there (``wire.coded_stages``).
         responses = Future()
         if not in_turn:
             pieces = start(wire_pieces, codes, crests, responses)
@@ -330,7 +337,7 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
             pieces = start(wire_pieces, codes, crests, responses)
         response = vessel_enhancement.cleaned_vesselness(clean, ignore)
         vessel = vessel_enhancement.levels(response[:7]).float() / 255
-        route_response = response[7, 0].cpu().numpy()
+        route_response = response[7, 0]
         lap("vessels")
 
     # The search from the goal reads the vessels alone, so it does not wait for the wire.
@@ -343,7 +350,7 @@ def decision_features(case, prepare, encoder, device="cpu", *, wire_detector=Non
         lap("detection")
 
     def route_geometry():
-        geometry = geometry_from_detection(history[-1], case["goal_xy"], detection,
+        geometry = geometry_from_detection(history[-1], case["goal_xy"], detection, device=device,
                                            vessel=(route_ignore, route_response), end_distances=end_distances,
                                            pool=pool)
         lap("route")

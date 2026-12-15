@@ -1,4 +1,8 @@
-"""Validate the three-seed geometry vote with the heuristic pipeline."""
+"""Validate the three-seed geometry vote with the heuristic pipeline.
+
+``--evaluate-test`` also scores the vote once on the test partition and
+times it on test cases instead of validation cases.
+"""
 import argparse
 import json
 from pathlib import Path
@@ -57,12 +61,19 @@ def vote(models, data):
     return votes.sum(0) >= 2
 
 
+def predict(models, data, batch_size=8):
+    """Hard three-seed votes over a whole partition, as a numpy bool array."""
+    return torch.cat([vote(models, tuple(value[start:start + batch_size] for value in data[:-1]))
+                      for start in range(0, len(data[-1]), batch_size)]).cpu().numpy()
+
+
 def benchmark(dataset, static_mask, device, models, expected, wire_input):
     indices = np.linspace(0, len(dataset) - 1, min(16, len(dataset)), dtype=int)
     milliseconds = []
     file_milliseconds = []
     load_milliseconds = []
     head_milliseconds = []
+    matches = []
     for index in [*indices[:2], *indices]:
         if device == "cuda":
             torch.cuda.synchronize()
@@ -75,15 +86,17 @@ def benchmark(dataset, static_mask, device, models, expected, wire_input):
         head_start = time.perf_counter()
         prediction = vote(models, features).item()
         stop = time.perf_counter()
-        if prediction != expected[index]:
-            raise RuntimeError("Raw-frame and cached validation votes differ")
+        matches.append(prediction == expected[index])
         milliseconds.append((stop - start) * 1000)
         load_milliseconds.append((start - read_start) * 1000)
         file_milliseconds.append((stop - read_start) * 1000)
         head_milliseconds.append((stop - head_start) * 1000)
     return {
+        "partition": dataset.partition,
         "cases": len(indices),
         "warmup_cases": 2,
+        # Raw-frame votes should equal the scored cached votes; a float flip on a borderline case can differ.
+        "decisions_matching_scored_predictions": int(sum(matches[2:])),
         "scope": "decoded frames through fresh wire extraction, geometry, and three model votes",
         "milliseconds_median": float(np.median(milliseconds[2:])),
         "milliseconds_p95": float(np.percentile(milliseconds[2:], 95)),
@@ -92,7 +105,7 @@ def benchmark(dataset, static_mask, device, models, expected, wire_input):
         "load_and_decode_milliseconds_p95": float(np.percentile(load_milliseconds[2:], 95)),
         "file_to_decision_milliseconds_median": float(np.median(file_milliseconds[2:])),
         "file_to_decision_milliseconds_p95": float(np.percentile(file_milliseconds[2:], 95)),
-        "file_timing_note": "Includes dataset loading and decoding after validation; filesystem caches may be warm.",
+        "file_timing_note": "Includes dataset loading and decoding after scoring; filesystem caches may be warm.",
     }
 
 
@@ -107,6 +120,8 @@ def main(argv=None):
         default="strongest-binary",
         help="Change wire evidence while holding training and voting fixed",
     )
+    parser.add_argument("--evaluate-test", action="store_true",
+                        help="Also score the vote once on the test partition and time it on test cases")
     args = parser.parse_args(argv)
     root = _scratch_root()
     data_dir = _require_scratch(args.data_dir, root, "--data-dir")
@@ -130,10 +145,19 @@ def main(argv=None):
         runs.append(run_arm(config, train, validation, seed=seed, training=TRAINING, checkpoint=checkpoint))
         models.append(load_checkpoint(checkpoint, args.device)[0])
         print(f"Finished seed {seed}", flush=True)
-    predictions = torch.cat([vote(models, tuple(value[start:start + 8] for value in validation[:-1]))
-                             for start in range(0, len(val_ds), 8)]).cpu().numpy()
+    predictions = predict(models, validation)
     labels = validation[-1].cpu().numpy()
     scores = metrics(labels, predictions.astype(float))
+    test_vote = None
+    timed, expected = val_ds, predictions
+    if args.evaluate_test:
+        test_ds = datasets["test"]
+        test = load_partition(test_ds, static_mask, args.device, args.wire_input)
+        test_predictions = predict(models, test)
+        test_scores = metrics(test[-1].cpu().numpy(), test_predictions.astype(float))
+        test_vote = {key: test_scores[key] for key in
+                     ("balanced_accuracy", "accuracy", "retract_recall", "advance_recall", "confusion_matrix")}
+        timed, expected = test_ds, test_predictions
     # Hard votes encode a decision rather than a probability.
     report = {
         "split_position": args.split_position,
@@ -142,15 +166,17 @@ def main(argv=None):
         "wire_input": args.wire_input,
         "train_cases": len(train_ds),
         "validation_cases": len(val_ds),
+        "test_cases": len(datasets["test"]) if args.evaluate_test else None,
         "seeds": list(SEEDS),
         "training": TRAINING,
         "runs": runs,
         "vote": {key: scores[key] for key in ("balanced_accuracy", "accuracy", "retract_recall", "advance_recall")},
-        "timing": benchmark(val_ds, static_mask, args.device, models, predictions, args.wire_input),
+        "test_vote": test_vote,
+        "timing": benchmark(timed, static_mask, args.device, models, expected, args.wire_input),
     }
     result = json.dumps(report, indent=2, allow_nan=False)
     (output / "metrics.json").write_text(result + "\n", encoding="utf-8")
-    print(json.dumps({"vote": report["vote"], "timing": report["timing"]}), flush=True)
+    print(json.dumps({"vote": report["vote"], "test_vote": test_vote, "timing": report["timing"]}), flush=True)
 
 
 if __name__ == "__main__":

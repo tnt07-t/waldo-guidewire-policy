@@ -256,20 +256,31 @@ def write_learning_reports(directory, results):
     (directory/'learning_summary.md').write_text('\n'.join(lines)+'\n',encoding='utf-8')
 
 
-def benchmark(case, prepare, encoder, head, scale, device, *, warmup=5, repeats=20):
-    """Batch-one raw in-memory case -> logits; disk IO excluded, no feature reuse."""
+def _model_history(kind):
+    return ('none' if kind == 'goal_metadata_mlp' else
+            'latest' if kind in ('latest_mlp', 'latest_goal_mlp') else 'all')
+
+
+def _decision_timer(prepare, encoder, head, scale, device):
+    """``once(case)``: one batch-one decision from a raw in-memory case.
+
+    Returns preparation, model and total milliseconds and whether the head
+    chose ADVANCE. Only the frames the head or the wire crop reads are prepared.
+    """
     def sync():
         if device == "cuda":
             torch.cuda.synchronize()
 
-    model_history = ('none' if head.kind == 'goal_metadata_mlp' else
-                     'latest' if head.kind in ('latest_mlp','latest_goal_mlp') else 'all')
+    model_history = _model_history(head.kind)
+    every_frame = model_history == 'all' or getattr(prepare, 'wire_localization', False)
 
-    def once():
+    def once(case):
+        history = (case["history"] if every_frame else
+                   case["history"][-1:] if model_history == 'latest' else [])
         sync()
         start = time.perf_counter()
         prepared = prepare.prepare_batch(
-            [case["goal"]], [case["history"]], model_history=model_history,
+            [case["goal"]], [history], model_history=model_history,
             case_ids=[case.get("case_id")],
         )
         goal = prepared["goal"][0]
@@ -289,23 +300,60 @@ def benchmark(case, prepare, encoder, head, scale, device, *, warmup=5, repeats=
             if head.kind in ("latest_mlp",'latest_goal_mlp'):
                 # Only the final entry is consumed by this head.
                 h = h.expand(-1, 6, -1)
-            head(h, g, meta)
+            advance = bool(head(h, g, meta).softmax(-1)[0, 1] >= .5)
         sync()
         end = time.perf_counter()
-        return ((boundary - start) * 1000, (end - boundary) * 1000, (end - start) * 1000)
+        return (boundary - start) * 1000, (end - boundary) * 1000, (end - start) * 1000, advance
 
+    return once
+
+
+def _image_count(kind):
+    return 1 if kind == 'goal_metadata_mlp' else 2 if kind in ('latest_mlp','latest_goal_mlp') else 7
+
+
+def benchmark(case, prepare, encoder, head, scale, device, *, warmup=5, repeats=20):
+    """Batch-one raw in-memory case -> logits; disk IO excluded, no feature reuse."""
+    once = _decision_timer(prepare, encoder, head, scale, device)
     head.eval()
     for _ in range(warmup):
-        once()
+        once(case)
     if device == "cuda":
         torch.cuda.reset_peak_memory_stats()
-    values = np.asarray([once() for _ in range(repeats)])
+    values = np.asarray([once(case)[:3] for _ in range(repeats)])
     return {"scope": "same in-memory training case; batch one; preparation + transfer + encoder + head; excludes disk IO; no feature reuse",
-            "images": 1 if head.kind == 'goal_metadata_mlp' else 2 if head.kind in ('latest_mlp','latest_goal_mlp') else 7,
+            "images": _image_count(head.kind),
             "warmup": warmup, "repeats": repeats,
             "milliseconds": {k: {"median": float(np.median(values[:, i])),
                                   "p95": float(np.percentile(values[:, i], 95))}
                              for i, k in enumerate(("preprocessing", "model", "total"))},
+            "peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated() if device == "cuda" else None}
+
+
+def benchmark_cases(cases, prepare, encoder, head, scale, device, *, warmup=2, repeats=3):
+    """Batch-one latency of the trained head over several raw in-memory cases.
+
+    Each case is decided ``repeats`` times after ``warmup`` untimed decisions
+    of the first case. ``case_actions`` holds each case's first decision, 1 for
+    ADVANCE, so the caller can check it against the scored predictions.
+    """
+    once = _decision_timer(prepare, encoder, head, scale, device)
+    head.eval()
+    for _ in range(warmup):
+        once(cases[0])
+    if device == "cuda":
+        torch.cuda.reset_peak_memory_stats()
+    runs = [[once(case) for _ in range(repeats)] for case in cases]
+    values = np.asarray([[run[:3] for run in case_runs] for case_runs in runs]).reshape(-1, 3)
+    return {"scope": "decoded in-memory cases; batch one; preparation + transfer + encoder + trained head; "
+                     "excludes disk IO; no feature reuse",
+            "cases": len(cases), "images": _image_count(head.kind),
+            "warmup": warmup, "repeats": repeats,
+            "milliseconds": {k: {"median": float(np.median(values[:, i])),
+                                  "p95": float(np.percentile(values[:, i], 95)),
+                                  "max": float(values[:, i].max())}
+                             for i, k in enumerate(("preprocessing", "model", "total"))},
+            "case_actions": [int(case_runs[0][3]) for case_runs in runs],
             "peak_cuda_allocated_bytes": torch.cuda.max_memory_allocated() if device == "cuda" else None}
 
 
@@ -363,6 +411,9 @@ def main(argv=None):
     parser.add_argument("--extraction-batch-size", type=int, default=32,
                         help="Cases per feature-extraction batch (wire crop, filters, resize and encoder)")
     parser.add_argument("--benchmark", action="store_true", help="Also time raw-case preparation + encoder + head")
+    parser.add_argument("--evaluate-test", action="store_true",
+                        help="Also score every validation-selected checkpoint once on the test partition; "
+                             "with --benchmark, time each trained head on up to 16 test cases")
     args = parser.parse_args(argv)
     if args.feature_normalization == 'standard' and (args.attention_sweep or set(args.models) != {'latest_goal_mlp'}):
         parser.error('Standardization experiment supports latest_goal_mlp only, without attention sweep')
@@ -428,7 +479,7 @@ def main(argv=None):
             parser.error("Segmenter split case IDs were not found in the steering training partition")
         mask_cache = args.output_dir / "nnunet_masks"
         latest_masks = {}
-        for partition in ("train", "validation"):
+        for partition in ("train", "validation", "test") if args.evaluate_test else ("train", "validation"):
             cases = [datasets[partition][index] for index in range(len(datasets[partition]))]
             latest_masks.update(latest_masks_for_cases(
                 cases, model_folder, splits, case_episodes, mask_cache / partition,
@@ -446,12 +497,21 @@ def main(argv=None):
                               batch_size=args.extraction_batch_size)
     _, train_features = extract(datasets['train'])
     _, val_features = extract(datasets['validation'])
+    test_features = extract(datasets['test'])[1] if args.evaluate_test else None
     extraction_seconds = time.perf_counter() - start
     train = tensors(train_features[args.encoder], args.device)
     validation = tensors(val_features[args.encoder], args.device)
     scale = metadata_scale(train[2])
     train = (train[0], train[1], train[2] / scale, train[3])
     validation = (validation[0], validation[1], validation[2] / scale, validation[3])
+    test = timed_positions = timed_cases = None
+    if args.evaluate_test:
+        test = tensors(test_features[args.encoder], args.device)
+        test = (test[0], test[1], test[2] / scale, test[3])
+        if args.benchmark:
+            # Evenly spaced test cases, decoded once; partition order matches the extracted rows.
+            timed_positions = np.linspace(0, len(test[3]) - 1, min(16, len(test[3])), dtype=int)
+            timed_cases = [datasets['test'][int(position)] for position in timed_positions]
     config = {k: str(v) if isinstance(v, Path) else v for k, v in vars(args).items()}
     config.update(feature_dim=feature_dim, extraction_visual_roles=(('goal + latest' if include_latest else 'goal only')
                                                                 if static_controls else 'goal + six history images'),
@@ -476,7 +536,9 @@ def main(argv=None):
             versions[package] = importlib.metadata.version(package)
         except importlib.metadata.PackageNotFoundError:
             versions[package] = None
-    report = {"format_version": 2, "purpose": "development validation; no test predictions", "config": config,
+    purpose = ("validation-selected checkpoints, each scored once on the test partition" if args.evaluate_test
+               else "development validation; no test predictions")
+    report = {"format_version": 2, "purpose": purpose, "config": config,
               "git_commit": git.stdout.strip(), "git_dirty": bool(dirty.stdout.strip()),
               "python": platform.python_version(), "torch": torch.__version__,
               "versions": versions,
@@ -491,6 +553,10 @@ def main(argv=None):
               "extraction_seconds": extraction_seconds, "results": {}}
     predictions = {k: val_features[args.encoder][k].tolist() for k in ("case_id", "episode", "row_index", "y")}
     predictions["advance_probabilities"] = {}
+    test_predictions = None
+    if test is not None:
+        test_predictions = {k: test_features[args.encoder][k].tolist() for k in ("case_id", "episode", "row_index", "y")}
+        test_predictions["advance_probabilities"] = {}
     majority = int(train[3].float().mean() > .5)
     report["results"]["majority"] = {"validation": metrics(validation[3].cpu().numpy(),
                                                                    np.full(len(validation[3]), majority))}
@@ -523,17 +589,31 @@ def main(argv=None):
                               "seed": seed, "checkpoint_role": "final", "checkpoint_epoch": epoch},
                              args.output_dir / (variant["name"] + "-seed" + str(seed) + "-final.pt")))
             val_p = probabilities(head, validation)
-            key = variant["name"] + ":seed=" + str(seed)
             result.update(variant=variant, train=assess(head, train),
                           validation=assess(head, validation),
                           validation_balanced_accuracy_95pct=episode_interval(
                               validation[3].cpu().numpy(), val_p, val_features[args.encoder]["episode"]),
                           trainable_parameters=sum(p.numel() for p in head.parameters()))
+            key = variant["name"] + ":seed=" + str(seed)
             result['feature_roles'] = ('latest image + goal; no metadata' if kind == 'latest_goal_mlp' else
                                        'goal + six chronological depth/time pairs' if kind == 'goal_metadata_mlp' else
                                        'latest + goal + six depth/time pairs' if kind == 'latest_mlp' else
                                        'history + goal + six depth/time pairs')
-            if args.benchmark:
+            if test is not None:
+                test_p = probabilities(head, test)
+                result.update(test=assess(head, test),
+                              test_balanced_accuracy_95pct=episode_interval(
+                                  test[3].cpu().numpy(), test_p, test_features[args.encoder]["episode"]))
+                test_predictions["advance_probabilities"][key] = test_p.tolist()
+            if args.benchmark and timed_cases is not None:
+                latency = benchmark_cases(timed_cases, preprocessor, encoder, head, scale, args.device)
+                expected = test_p[timed_positions] >= .5
+                latency["decisions_matching_scored_predictions"] = int(
+                    sum(action == want for action, want in zip(latency.pop("case_actions"), expected)))
+                if args.wire_detector == "nnunet":
+                    latency["scope"] += "; nnU-Net masks were predicted before timing and are excluded"
+                result["latency"] = latency
+            elif args.benchmark:
                 if kind in ('latest_goal_mlp','goal_metadata_mlp','latest_mlp') and not args.wire_localization:
                     dataset = datasets['train']
                     row = dataset.indices[0]
@@ -553,21 +633,41 @@ def main(argv=None):
                        args.output_dir / (variant["name"] + "-seed" + str(seed) + ".pt"))
             write_json(args.output_dir / "metrics.json", report)
             write_json(args.output_dir / "validation_predictions.private.json", predictions)
+            if test_predictions is not None:
+                write_json(args.output_dir / "test_predictions.private.json", test_predictions)
             write_learning_reports(args.output_dir,report['results'])
-            print(key, "validation BA", result["validation"]["balanced_accuracy"], flush=True)
+            print(key, "validation BA", result["validation"]["balanced_accuracy"],
+                  *(("test BA", result["test"]["balanced_accuracy"]) if "test" in result else ()), flush=True)
     if backbone.training or any(p.requires_grad or p.grad is not None for p in backbone.parameters()) or any(
             not torch.equal(v.detach().cpu(), snapshot[k]) for k, v in backbone.state_dict().items()):
         raise RuntimeError("Frozen encoder changed")
     report["encoder_unchanged"] = True
     write_json(args.output_dir / "metrics.json", report)
-    lines = ["# Development comparison", "", "Validation-selected; not final test results.", "",
-             "| Model/seed | Train BA | Validation BA | Retract recall | Advance recall | Parameters |",
-             "|---|---:|---:|---:|---:|---:|"]
+    if test is None:
+        lines = ["# Development comparison", "", "Validation-selected; not final test results.", "",
+                 "| Model/seed | Train BA | Validation BA | Retract recall | Advance recall | Parameters |",
+                 "|---|---:|---:|---:|---:|---:|"]
+    else:
+        lines = ["# Test comparison", "", "Checkpoints selected on validation, then scored once on test. "
+                 "Recalls are test recalls.", "",
+                 "| Model/seed | Train BA | Validation BA | Test BA | Test accuracy | Retract recall | Advance recall "
+                 "| Median ms | p95 ms | Parameters |",
+                 "|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|"]
     for key, r in report["results"].items():
         v = r["validation"]
         train_ba = "{:.3f}".format(r["train"]["balanced_accuracy"]) if "train" in r else "—"
-        lines.append("| {} | {} | {:.3f} | {:.3f} | {:.3f} | {} |".format(
-            key, train_ba, v["balanced_accuracy"], v["retract_recall"], v["advance_recall"], r.get("trainable_parameters", 0)))
+        if test is None:
+            lines.append("| {} | {} | {:.3f} | {:.3f} | {:.3f} | {} |".format(
+                key, train_ba, v["balanced_accuracy"], v["retract_recall"], v["advance_recall"], r.get("trainable_parameters", 0)))
+            continue
+        t = r.get("test")
+        total = r.get("latency", {}).get("milliseconds", {}).get("total")
+        lines.append("| {} | {} | {:.3f} | {} | {} | {} | {} | {} | {} | {} |".format(
+            key, train_ba, v["balanced_accuracy"],
+            *(("{:.3f}".format(t[name]) if t else "—")
+              for name in ("balanced_accuracy", "accuracy", "retract_recall", "advance_recall")),
+            *(("{:.1f}".format(total[name]) if total else "—") for name in ("median", "p95")),
+            r.get("trainable_parameters", 0)))
     (args.output_dir / "summary.md").write_text("\n".join(lines) + "\n", encoding="utf-8")
     write_json(args.output_dir / "status.json", {"status": "completed"})
 

@@ -194,10 +194,12 @@ class DINOv2Preprocessor:
 
         Computes what the device stages read: the frame's grayscale and ignore
         mask, when a filter or (for history frames) the wire crop needs them.
+        With a GPU ``filter_device``, ``prepare_batch`` scans the frames there
+        instead, so this only wraps the image.
         """
         from guidewire.data.batch_preparation import scan
-        return scan(image, self.static_mask,
-                    masks=bool(self.image_filters) or (self.wire_localization and not goal))
+        needed = bool(self.image_filters) or (self.wire_localization and not goal)
+        return scan(image, self.static_mask, masks=needed and torch.device(self.filter_device).type == "cpu")
 
     def prepare_batch(self, goals, histories, *, model_history="all", case_ids=None):
         """Batched ``prepare_case`` on ``filter_device``; see ``batch_preparation.prepare_batch``.

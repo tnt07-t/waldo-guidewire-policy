@@ -266,8 +266,9 @@ def frame_batches(images, static_mask, *, device, chunk_size):
 
     ``gray`` is float32 [N,1,H,W] in 0-1 and ``ignore`` the bool edge, static
     overlay and cursor mask, both on ``device``; ``indices`` are the frames'
-    positions in ``images``. The ignore mask (connected cursor pieces) is
-    computed on the CPU exactly as the per-frame filters do.
+    positions in ``images``. The ignore mask (connected cursor pieces) equals
+    the per-frame filters' one. On a GPU both are worked out there
+    (``batch_preparation.scan_frames``), on the CPU with numpy and scipy.
     """
     from guidewire.data.wire_localization import (
         CURSOR, EDGE_MARGIN, _effective_margin, gray_array, ignore_mask,
@@ -275,6 +276,9 @@ def frame_batches(images, static_mask, *, device, chunk_size):
     if type(chunk_size) is not int or chunk_size <= 0:
         raise ValueError("chunk_size must be a positive integer")
     device = torch.device(device)
+    if device.type != "cpu":
+        yield from _device_frame_batches(images, static_mask, device, chunk_size)
+        return
     grays = [gray_array(image) for image in images]
     sizes = {}
     for index, gray in enumerate(grays):
@@ -288,3 +292,20 @@ def frame_batches(images, static_mask, *, device, chunk_size):
             gray = torch.from_numpy(np.stack([grays[i] for i in group])[:, None]).to(device)
             ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
             yield group, gray, ignore
+
+
+def _device_frame_batches(images, static_mask, device, chunk_size):
+    """``frame_batches`` with the gray levels and ignore masks computed on ``device``."""
+    from guidewire.data.batch_preparation import scan_frames, worker_pool
+
+    table = torch.from_numpy(np.arange(256, dtype=np.float32) / 255.0).to(device)
+    sizes = {}
+    for index, image in enumerate(images):
+        sizes.setdefault(image.size, []).append(index)
+    for indices in sizes.values():
+        for start in range(0, len(indices), chunk_size):
+            group = indices[start:start + chunk_size]
+            levels, ignore, _ = scan_frames([images[i] for i in group], [static_mask],
+                                            [(row, 0) for row in range(len(group))], device, worker_pool())
+            # The 8-bit levels become floats through a numpy table, so they equal ``gray_array``.
+            yield group, table[levels.long()][:, None], ignore

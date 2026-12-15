@@ -118,7 +118,17 @@ def _detection(detector, mask, *, flags=()):
 
 
 def history_stages(history, *, static_mask=None, device="cpu"):
-    """Thin, recurring and response stages of the six history frames, computed once."""
+    """Thin, recurring and response stages of the six history frames, computed once.
+
+    On a GPU the frames are scanned, refilled and their pieces found there.
+    """
+    if torch.device(device).type != "cpu":
+        indices, gray, ignore = next(torch_ops.frame_batches(history, static_mask, device=device,
+                                                             chunk_size=len(history)))
+        if len(indices) != len(history):
+            raise ValueError("The history frames of a case must share one size")
+        with torch.inference_mode(), torch_ops.exact_float32():
+            return wire.clean_stages(torch_ops.smooth_fill(gray, ignore), ignore, faint=False)
     grays, ignores = [], []
     for image in history:
         gray = wire.gray_array(image)
@@ -230,8 +240,15 @@ def route_vesselness(frame, *, device="cpu"):
 
     ``ignore`` is the frame edge, the hand-marked overlay boxes and the cursor;
     ``response`` is the continuous Frangi response of the frame refilled under
-    that mask. The refill and the filter run on ``device``.
+    that mask. The refill and the filter run on ``device``; on a GPU the scan
+    does too, and both maps are returned as tensors there, where the route reads them.
     """
+    if torch.device(device).type != "cpu":
+        _indices, gray, ignore = next(torch_ops.frame_batches([frame], geo._fixed_overlays(frame.size),
+                                                              device=device, chunk_size=1))
+        with torch.inference_mode(), torch_ops.exact_float32():
+            response = cleaned_vesselness(torch_ops.smooth_fill(gray, ignore), ignore)
+        return ignore[0, 0], response[0, 0]
     gray = wire.gray_array(frame)
     ignore, _margin = geo.frame_ignore(gray)
     with torch.inference_mode(), torch_ops.exact_float32():
@@ -247,7 +264,8 @@ def geometry_from_detection(frame, goal_xy, detection, *, device="cpu", vessel=N
     """Single-frame vessel route from the detector tip, native coordinates.
 
     ``vessel`` is the ``route_vesselness`` of ``frame`` when a caller computed
-    it already, for instance in one batch with the other frames of the case.
+    it already, for instance in one batch with the other frames of the case;
+    its two maps may be tensors on ``device``, where the route is searched.
     ``end_distances`` is ``wire.end_distances`` of the detection's one-piece
     mask when the caller holds it (``select_wire`` returns it). ``pool`` is an
     executor on whose thread the checking route is traced beside the first one.
@@ -278,7 +296,7 @@ def geometry_from_detection(frame, goal_xy, detection, *, device="cpu", vessel=N
                     wire_direction = geo._unit(np.asarray(tip) - middle)
             except ValueError:
                 wire_direction = None
-        route, route_direction = geo._find_route(response, ignore, tip, goal, flags, pool=pool)
+        route, route_direction = geo._find_route(response, ignore, tip, goal, flags, pool=pool, device=device)
         if wire_direction is not None and route_direction is not None:
             angle = geo._angle(wire_direction, route_direction)
     else:

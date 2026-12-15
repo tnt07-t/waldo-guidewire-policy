@@ -10,11 +10,14 @@ from scipy.sparse import csr_matrix
 from scipy.sparse.csgraph import dijkstra
 from scipy.spatial import cKDTree
 import torch
+import torch.nn.functional as F
 
 from guidewire.data import wire_localization as wire
 from guidewire.data.image_filters import torch_ops
 from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness, contrast_vesselness
 from guidewire.diagnostics.device_trace import follow_device
+from guidewire.geometry import grid_paths
+from guidewire.geometry.fields import _grid_ends
 
 
 GRID_STEP = 3
@@ -95,41 +98,76 @@ def _wire_geometry(clean, ignore, margin, flags, *, trace=False):
     return selected, tip, None
 
 
-def _cells(array, combine):
-    """``combine`` (a binary ufunc) over the GRID_STEP squares of [H, W] ``array``, short edge squares included."""
-    rows = array[::GRID_STEP].copy()
-    for offset in range(1, GRID_STEP):
-        part = array[offset::GRID_STEP]
-        combine(rows[:len(part)], part, out=rows[:len(part)])
-    cells = rows[:, ::GRID_STEP].copy()
-    for offset in range(1, GRID_STEP):
-        part = rows[:, offset::GRID_STEP]
-        combine(cells[:, :part.shape[1]], part, out=cells[:, :part.shape[1]])
-    return cells
+def _route_grid(response, ignore, device="cpu"):
+    """(strength, blocked, centers) of the GRID_STEP cells: response maximum, any ignored pixel, cell center.
 
-
-def _route_grid(response, ignore):
-    rows = np.arange(0, response.shape[0], GRID_STEP)
-    cols = np.arange(0, response.shape[1], GRID_STEP)
-    strength = _cells(response, np.maximum)
-    blocked = _cells(ignore, np.logical_or)
-    center_y = (rows + np.minimum(rows + GRID_STEP - 1, response.shape[0] - 1)) / 2
-    center_x = (cols + np.minimum(cols + GRID_STEP - 1, response.shape[1] - 1)) / 2
+    ``strength`` and ``blocked`` are [h, w] tensors on ``device`` and
+    ``centers`` the numpy (x, y) [h, w, 2]; short edge cells are included.
+    """
+    if torch.device(device).type == "mps":
+        # MPS has no float64 for the route costs.
+        device = "cpu"
+    response = torch.as_tensor(response).to(device=device, dtype=torch.float32)
+    ignore = torch.as_tensor(ignore).to(device)
+    height, width = response.shape
+    strength = F.max_pool2d(response[None, None], GRID_STEP, ceil_mode=True)[0, 0]
+    blocked = F.max_pool2d(ignore[None, None].float(), GRID_STEP, ceil_mode=True)[0, 0] > 0
+    rows = np.arange(0, height, GRID_STEP)
+    cols = np.arange(0, width, GRID_STEP)
+    center_y = (rows + np.minimum(rows + GRID_STEP - 1, height - 1)) / 2
+    center_x = (cols + np.minimum(cols + GRID_STEP - 1, width - 1)) / 2
     xx, yy = np.meshgrid(center_x, center_y)
     return strength, blocked, np.stack((xx, yy), axis=-1)
 
 
 def _snap(point, nodes, centers):
-    eligible = np.flatnonzero(nodes)
-    if not len(eligible):
-        return None
-    distance = np.linalg.norm(centers.reshape(-1, 2)[eligible] - point, axis=1)
-    nearest = int(np.argmin(distance))
-    return int(eligible[nearest]) if distance[nearest] <= SNAP_LIMIT else None
+    """Flat id of the ``nodes`` cell whose center is nearest ``point``, if within SNAP_LIMIT; else None."""
+    where = torch.as_tensor(centers, dtype=torch.float64, device=nodes.device).reshape(-1, 2)
+    distance = torch.linalg.norm(where - torch.as_tensor(point, dtype=torch.float64, device=nodes.device), dim=1)
+    distance = torch.where(nodes.reshape(-1), distance, torch.full_like(distance, float("inf")))
+    nearest = int(distance.argmin())
+    return nearest if float(distance[nearest]) <= SNAP_LIMIT else None
+
+
+def _route_weights(strength, nodes, blocked, centers):
+    """``grid_paths`` edge costs of the route grid: the step length over the mean response of its ends.
+
+    An edge joins two ``nodes`` cells; a diagonal one may not pass between two blocked cells.
+    """
+    height, width = nodes.shape
+    where = torch.as_tensor(centers, dtype=torch.float64, device=nodes.device)
+    weights = []
+    for dy, dx in grid_paths.STEPS:
+        weight = torch.full((height, width), float("inf"), dtype=torch.float64, device=nodes.device)
+        a, b = _grid_ends(height, width, dy, dx)
+        usable = nodes[a] & nodes[b]
+        if dy and dx:
+            # The two cells the diagonal passes between: beside the first end, then below it.
+            beside = (a[0], slice(a[1].start + dx, a[1].stop + dx))
+            below = (b[0], a[1])
+            usable = usable & ~(blocked[beside] & blocked[below])
+        step = torch.linalg.norm(where[a] - where[b], dim=-1)
+        mean_strength = ((strength[a] + strength[b]) / 2).double()
+        weight[a] = torch.where(usable, step / mean_strength, weight[a])
+        weights.append(weight)
+    return weights
 
 
 def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
     """Shortest supported route, with inverse Frangi response as cost per pixel."""
+    if bend and source != target:
+        return _turn_path(centers.reshape(-1, 2), source, target, bend,
+                          *_route_edges(strength.cpu().numpy(), nodes.cpu().numpy(), blocked.cpu().numpy(), centers))
+    weights = _route_weights(strength, nodes, blocked, centers)
+    distance = grid_paths.shortest_distances(weights, [source])[0]
+    if not torch.isfinite(distance.reshape(-1)[target]):
+        return None
+    path = grid_paths.trace_path(grid_paths.predecessors(distance, weights).cpu().numpy(), source, target)
+    return None if path is None else centers.reshape(-1, 2)[path]
+
+
+def _route_edges(strength, nodes, blocked, centers):
+    """(starts, stops, costs) of the route grid's usable edges, as numpy, for ``_turn_path``."""
     height, width = nodes.shape
     ids = np.arange(nodes.size).reshape(nodes.shape)
     starts, stops, costs = [], [], []
@@ -147,20 +185,7 @@ def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
         step = np.linalg.norm(centers[first][usable] - centers[second][usable], axis=1)
         mean_strength = (strength[first][usable] + strength[second][usable]) / 2
         costs.append(step / mean_strength)
-    if bend and source != target:
-        return _turn_path(centers.reshape(-1, 2), source, target, bend,
-                          np.concatenate(starts), np.concatenate(stops), np.concatenate(costs))
-    graph = csr_matrix(
-        (np.concatenate(costs), (np.concatenate(starts), np.concatenate(stops))),
-        shape=(nodes.size, nodes.size),
-    )
-    distances, previous = dijkstra(graph, directed=False, indices=source, return_predecessors=True)
-    if not np.isfinite(distances[target]):
-        return None
-    path = [target]
-    while path[-1] != source:
-        path.append(int(previous[path[-1]]))
-    return centers.reshape(-1, 2)[path[::-1]]
+    return np.concatenate(starts), np.concatenate(stops), np.concatenate(costs)
 
 
 def _turn_path(points, source, target, bend, starts, stops, costs):
@@ -206,13 +231,14 @@ def _route_direction(route):
     return _unit(route[stop] - route[0])
 
 
-def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None):
+def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None, device="cpu"):
     """(route, entrance direction) from ``tip`` to ``goal`` along the vessel response; notes go to ``flags``.
 
-    With an executor ``pool`` the route at the stronger threshold, which only
-    checks the first one, is traced beside it on a pool thread.
+    The route grid and its searches run on ``device``. With an executor
+    ``pool`` the route at the stronger threshold, which only checks the first
+    one, is traced beside it on a pool thread.
     """
-    strength, blocked, centers = _route_grid(response, ignore)
+    strength, blocked, centers = _route_grid(response, ignore, device)
     nodes = ~blocked & (strength >= VESSEL_MIN)
     source = _snap(tip, nodes, centers)
     target = _snap(goal, nodes, centers)
@@ -317,7 +343,7 @@ def analyze_frame(f6, goal_xy, *, device="cpu", vessels="frangi", trace=False):
     mask, tip, wire_direction = _wire_geometry(clean, ignore, margin, flags, trace=trace)
     route, route_direction = np.empty((0, 2)), None
     if tip is not None:
-        route, route_direction = _find_route(response, ignore, tip, goal, flags)
+        route, route_direction = _find_route(response, ignore, tip, goal, flags, device=device)
         if route_direction is not None:
             distance = np.cumsum(np.linalg.norm(np.diff(route, axis=0), axis=1))
             entrance = np.rint(route[1:][(distance >= 5) & (distance <= DIRECTION_WINDOW)]).astype(int)
