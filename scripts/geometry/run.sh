@@ -12,6 +12,7 @@
 #   all      extract, then train
 #
 # CONFIG is a file in configs/geometry/ (default: configs/geometry/full.env).
+# WITH_TEST=1 in a config also caches and scores the held-out test split.
 # Run extract, train and all inside a GPU allocation (scripts/geometry/interactive.sh)
 # or as a batch job (scripts/geometry/submit.sh).
 
@@ -23,7 +24,7 @@ CONFIG="${2:-configs/geometry/full.env}"
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
 
 usage() {
-    sed -n '2,17p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
+    sed -n '2,18p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'
     exit "${1:-2}"
 }
 
@@ -46,6 +47,7 @@ RUN_NAME=full
 SPLITS=(0)
 TOKENS=128
 LIMIT=
+WITH_TEST=0
 DEVICE=cuda
 TRAIN_ARGS=()
 case "$CONFIG" in /*) ;; *) CONFIG="$REPO/$CONFIG" ;; esac
@@ -69,7 +71,9 @@ extraction_hash() {
 }
 
 cache_dir() {
-    echo "$GEOMETRY_ROOT/cache/split$1-k$TOKENS${LIMIT:+-limit$LIMIT}-$(extraction_hash)"
+    local test=
+    [ "$WITH_TEST" = 1 ] && test=-test
+    echo "$GEOMETRY_ROOT/cache/split$1-k$TOKENS${LIMIT:+-limit$LIMIT}$test-$(extraction_hash)"
 }
 
 write_manifest() {
@@ -100,7 +104,7 @@ do_setup() {
 
 do_check() {
     echo "repo:          $REPO ($(git_state))"
-    echo "config:        $CONFIG (run $RUN_NAME, splits ${SPLITS[*]}, tokens $TOKENS${LIMIT:+, limit $LIMIT})"
+    echo "config:        $CONFIG (run $RUN_NAME, splits ${SPLITS[*]}, tokens $TOKENS${LIMIT:+, limit $LIMIT}, test $WITH_TEST)"
     echo "conda env:     ${CONDA_DEFAULT_ENV:-none}"
     echo "data dir:      $DATA_DIR"
     echo "results root:  $GEOMETRY_ROOT"
@@ -129,7 +133,8 @@ do_extract() {
         partial="$cache.partial-${SLURM_JOB_ID:-$$}"
         echo "split $split: extracting into $cache"
         python -m guidewire.geometry extract --data-dir "$DATA_DIR" --split-position "$split" \
-            --tokens "$TOKENS" --device "$DEVICE" ${LIMIT:+--limit "$LIMIT"} --output-dir "$partial"
+            --tokens "$TOKENS" --device "$DEVICE" ${LIMIT:+--limit "$LIMIT"} \
+            $([ "$WITH_TEST" = 1 ] && echo --with-test) --output-dir "$partial"
         write_manifest "$partial"
         mv "$partial" "$cache"
     done
@@ -144,9 +149,11 @@ do_train() {
         run="$GEOMETRY_ROOT/runs/$RUN_NAME-split$split-$(date +%Y%m%d-%H%M%S)-${SLURM_JOB_ID:-local}"
         echo "split $split: training into $run"
         python -m guidewire.geometry train --cache-dir "$cache" --output-dir "$run" \
-            --device "$DEVICE" ${TRAIN_ARGS[@]+"${TRAIN_ARGS[@]}"}
+            --device "$DEVICE" $([ "$WITH_TEST" = 1 ] && echo --evaluate-test) \
+            ${TRAIN_ARGS[@]+"${TRAIN_ARGS[@]}"}
         write_manifest "$run"
         ln -sfn "$run" "$GEOMETRY_ROOT/runs/$RUN_NAME-split$split-latest"
+        echo "split $split: summary in $run/summary.md"
     done
 }
 

@@ -1,8 +1,8 @@
 """Build the wire-vessel geometry cache for one split. Real data stays on Perlmutter.
 
-Reads the train and validation partitions only; test membership is checked
-for leakage but no test image is opened. The static overlay mask is fitted on
-train. For each case this saves, at the K selected patch positions, frozen
+Reads the train and validation partitions; test membership is checked for
+leakage, and test images are opened only with ``--with-test``. The static
+overlay mask is fitted on train. For each case this saves, at the K selected patch positions, frozen
 DINOv2 patch tokens of the unmarked goal frame and f1-f6 (float16), the
 geometry descriptors, pairwise distances and per-frame series. Outputs go to
 a new private directory; nothing is written into the repository.
@@ -91,6 +91,8 @@ def main(argv=None):
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu")
     parser.add_argument("--limit", type=int, default=None,
                         help="Cases per partition, for a smoke run")
+    parser.add_argument("--with-test", action="store_true",
+                        help="Also cache the held-out test partition for final scoring")
     args = parser.parse_args(argv)
     if not args.data_dir:
         parser.error("set DATA_DIR or provide --data-dir")
@@ -107,7 +109,7 @@ def main(argv=None):
     static_mask = fit_static_mask(datasets["train"])
     report = {"checkpoint": CHECKPOINT, "split_position": args.split_position, "tokens": args.tokens,
               "limit": args.limit, "channels": CHANNELS, "series": SERIES, "partitions": {}}
-    for name in PARTITIONS:
+    for name in PARTITIONS + (("test",) if args.with_test else ()):
         cache = extract_partition(datasets[name], prepare, encoder, static_mask, tokens=args.tokens,
                                   device=args.device, limit=args.limit)
         cache.update(split_position=args.split_position, partition=name, channels=CHANNELS, series_names=SERIES)
