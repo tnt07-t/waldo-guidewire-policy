@@ -8,7 +8,10 @@ separately and is not used to drop nnU-Net.
 """
 
 import argparse
+from concurrent.futures import ProcessPoolExecutor
+from functools import partial
 import json
+import multiprocessing
 import os
 import time
 from pathlib import Path
@@ -17,6 +20,7 @@ import numpy as np
 import torch
 from torch import nn
 
+from guidewire.data.batch_preparation import worker_count
 from guidewire.data.dataset import GuidewireDataset
 from guidewire.evaluation.probes import check_partitions, episode_interval, metrics
 from guidewire.nnunet.export import read_wire_marks
@@ -27,16 +31,21 @@ from guidewire.pipeline.detect import (
     TIP_RULE,
     heuristic_detection,
     heuristic_history_masks,
+    history_stages,
     localization_against_marks,
     nnunet_detection,
 )
 from guidewire.pipeline.features import (
     GEOMETRY_NAMES,
     METADATA_NAMES,
+    StageClock,
+    StageTimeline,
     build_crop_preprocessor,
     case_geometry_features,
     nnunet_crop_preprocessor,
     encode_crop_case,
+    decision_features,
+    encode_crop_batch,
     metadata_vector,
     transformer_inputs,
 )
@@ -123,7 +132,81 @@ def _cache_path(cache_dir, name):
     return cache_dir / name
 
 
-def extract_crop_features(cases, prepare, encoder, device, cache_file):
+def _geometry_inputs(case):
+    """The fields geometry extraction reads; the marked goal image stays in this process."""
+    return {key: case[key] for key in
+            ("history", "goal_raw", "goal_xy", "depth_relative_mm", "history_offsets_s")}
+
+
+# Spawned case workers, shared by every partition until ``stop_case_workers``.
+_POOL = None
+
+
+def _warm_worker(device):
+    """Import this module and set up ``device`` in a worker, so its first case starts at once."""
+    torch.zeros(1, device=device)
+
+
+def start_case_workers(workers, device):
+    """Start ``workers`` spawned processes now and keep them for every later ``map_cases``.
+
+    A worker's start (importing torch and this package, then a CUDA context)
+    took about 45 s on Perlmutter, mostly file-system waits. Starting early
+    overlaps it with case loading and crop extraction; reuse pays it once.
+    Each worker gets an equal share of this process's CPUs for its threads.
+    """
+    global _POOL
+    if workers <= 1 or _POOL is not None:
+        return
+    _POOL = ProcessPoolExecutor(workers, mp_context=multiprocessing.get_context("spawn"),
+                                initializer=torch.set_num_threads,
+                                initargs=(max(1, worker_count() // workers),))
+    for _ in range(workers):
+        _POOL.submit(_warm_worker, device)
+
+
+def stop_case_workers():
+    global _POOL
+    if _POOL is not None:
+        _POOL.shutdown()
+        _POOL = None
+
+
+def map_cases(function, cases, *, static_mask, device, workers):
+    """``[function(case, static_mask=..., device=...) for case in cases]``, in case order.
+
+    With ``workers`` > 1 the cases are spread over the shared spawned workers,
+    started here if ``start_case_workers`` has not run. Cases are independent,
+    so the results equal the serial loop's.
+    """
+    inputs = [_geometry_inputs(case) for case in cases]
+    task = partial(function, static_mask=static_mask, device=device)
+    if workers <= 1 or len(inputs) <= 1:
+        return [task(case) for case in inputs]
+    start_case_workers(workers, device)
+    return list(_POOL.map(task, inputs))
+
+
+def _heuristic_case(case, *, static_mask, device):
+    """Detection and geometry vector of one case; the wire stages are computed once."""
+    stages = history_stages(case["history"], static_mask=static_mask, device=device)
+    detection = heuristic_detection(case["history"], case["depth_relative_mm"], stages=stages)
+    history_masks = heuristic_history_masks(case["history"], stages=stages)
+    _geometry, vector = case_geometry_features(
+        case, detection, history_masks=history_masks, static_mask=static_mask, device=device
+    )
+    return vector, detection
+
+
+def _heuristic_detection_case(case, *, static_mask, device):
+    return heuristic_detection(case["history"], case["depth_relative_mm"], static_mask=static_mask, device=device)
+
+
+def _heuristic_masks_case(case, *, static_mask, device):
+    return heuristic_history_masks(case["history"], static_mask=static_mask, device=device)
+
+
+def extract_crop_features(cases, prepare, encoder, device, cache_file, *, batch_size=16):
     expected = np.asarray([str(case["case_id"]) for case in cases])
     if cache_file.is_file():
         payload = np.load(cache_file, allow_pickle=False)
@@ -133,10 +216,11 @@ def extract_crop_features(cases, prepare, encoder, device, cache_file):
         return cached
     goals, latests, labels, episodes, case_ids, metadata = [], [], [], [], [], []
     start = time.perf_counter()
+    for first in range(0, len(cases), batch_size):
+        goal, latest = encode_crop_batch(cases[first:first + batch_size], prepare, encoder, device)
+        goals.extend(goal)
+        latests.extend(latest)
     for case in cases:
-        goal, latest = encode_crop_case(case, prepare, encoder, device)
-        goals.append(goal)
-        latests.append(latest)
         labels.append(case["label"])
         episodes.append(str(case["episode"]))
         case_ids.append(str(case["case_id"]))
@@ -154,7 +238,7 @@ def extract_crop_features(cases, prepare, encoder, device, cache_file):
     return payload
 
 
-def extract_heuristic_geometry(cases, static_mask, device, cache_file):
+def extract_heuristic_geometry(cases, static_mask, device, cache_file, *, workers=1):
     expected = [str(case["case_id"]) for case in cases]
     if cache_file.is_file():
         payload = np.load(cache_file, allow_pickle=False)
@@ -165,16 +249,8 @@ def extract_heuristic_geometry(cases, static_mask, device, cache_file):
     features, missing, tips, centroids = [], [], [], []
     start = time.perf_counter()
     detections = []
-    for case in cases:
-        detection = heuristic_detection(
-            case["history"], case["depth_relative_mm"], static_mask=static_mask, device=device
-        )
-        history_masks = heuristic_history_masks(
-            case["history"], static_mask=static_mask, device=device
-        )
-        _geometry, vector = case_geometry_features(
-            case, detection, history_masks=history_masks, static_mask=static_mask, device=device
-        )
+    results = map_cases(_heuristic_case, cases, static_mask=static_mask, device=device, workers=workers)
+    for vector, detection in results:
         features.append(vector)
         missing.append(detection.missing_tip)
         tips.append((-1, -1) if detection.tip_xy is None else detection.tip_xy)
@@ -380,48 +456,87 @@ def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epoch
     }
 
 
-def time_inference(case, prepare, encoder, detection_fn, head, device, repeats=5):
-    """Batch-one latency; disk IO excluded after the case is in memory."""
+def decide(case, prepare, encoder, head, device, *, wire_detector=None, clock=None):
+    """One batch-one decision from an in-memory case: ``(action, features)``, action 1 for ADVANCE."""
+    features = decision_features(case, prepare, encoder, device, wire_detector=wire_detector, clock=clock)
+    metadata_values = metadata_vector(case)
+    history = torch.tensor(features["latest"], dtype=torch.float32, device=device).view(1, 1, -1).expand(1, 6, -1)
+    goal = torch.tensor(features["goal"], dtype=torch.float32, device=device).view(1, -1)
+    meta = torch.tensor(metadata_values, dtype=torch.float32, device=device)
+    metadata = torch.stack((meta[:6], meta[6:]), -1).view(1, 6, 2)
+    extra = None
+    if head.extra_dim:
+        extra = torch.tensor(
+            np.concatenate([features["vector"], metadata_values]),
+            dtype=torch.float32, device=device,
+        ).view(1, -1)
+    with torch.inference_mode():
+        action = int(head(history, goal, metadata, extra).argmax(-1).item())
+    if clock is not None:
+        clock.lap("head")
+    return action, features
+
+
+def time_inference(cases, prepare, encoder, head, device, *, wire_detector=None, repeats=3, warmups=2):
+    """Batch-one latency over ``cases``; disk IO excluded, each case being in memory.
+
+    Every case is decided ``repeats`` times after ``warmups`` untimed
+    decisions. The slowest decision bounds what this run observed, and one
+    more clocked decision of that case splits its time by stage. The clocked
+    decision runs its stages in turn, while a timed one overlaps the host
+    stages with the device ones, so the stage times add up to more than it.
+    The case whose median is the median one is decided ``repeats`` more times
+    with a ``StageTimeline``; per stage, the median time it finished at shows
+    which chain the overlapped decision waits for.
+    """
     def sync():
         if device == "cuda":
             torch.cuda.synchronize()
 
-    def once():
+    def once(case):
         sync()
         start = time.perf_counter()
-        detection, history_masks = detection_fn(case)
-        geometry, vector = case_geometry_features(
-            case, detection, history_masks=history_masks, static_mask=prepare.static_mask, device=device
-        )
-        goal, latest = encode_crop_case(case, prepare, encoder, device)
-        history = torch.tensor(latest, dtype=torch.float32, device=device).view(1, 1, -1).expand(1, 6, -1)
-        goal_t = torch.tensor(goal, dtype=torch.float32, device=device).view(1, -1)
-        meta = torch.tensor(metadata_vector(case), dtype=torch.float32, device=device)
-        metadata = torch.stack((meta[:6], meta[6:]), -1).view(1, 6, 2)
-        extra = None
-        if head.extra_dim:
-            extra = torch.tensor(
-                np.concatenate([vector, metadata_vector(case)]),
-                dtype=torch.float32, device=device,
-            ).view(1, -1)
-        with torch.inference_mode():
-            logits = head(history, goal_t, metadata, extra)
-            action = int(logits.argmax(-1).item())
+        action, features = decide(case, prepare, encoder, head, device, wire_detector=wire_detector)
         sync()
-        return (time.perf_counter() - start) * 1000.0, action, geometry
+        return (time.perf_counter() - start) * 1000.0, action, features
 
-    for _ in range(2):
-        once()
-    values = [once()[0] for _ in range(repeats)]
-    _ms, action, geometry = once()
+    for _ in range(warmups):
+        once(cases[0])
+    values = np.asarray([[once(case)[0] for _ in range(repeats)] for case in cases])
+    slowest = int(values.max(1).argmax())
+    clock = StageClock(device)
+    clock.start()
+    decide(cases[slowest], prepare, encoder, head, device, wire_detector=wire_detector, clock=clock)
+    middle = int(np.argsort(np.median(values, 1))[len(cases) // 2])
+    finished = []
+    for _ in range(repeats):
+        timeline = StageTimeline(device)
+        timeline.start()
+        decide(cases[middle], prepare, encoder, head, device, wire_detector=wire_detector, clock=timeline)
+        finished.append(timeline.stages)
+    _ms, action, features = once(cases[0])
     return {
+        "cases": len(cases),
         "repeats": repeats,
+        "warmups": warmups,
         "milliseconds_median": float(np.median(values)),
         "milliseconds_p95": float(np.percentile(values, 95)),
+        "milliseconds_max": float(values.max()),
+        "case_milliseconds_median": [float(value) for value in np.median(values, 1)],
+        "slowest_case_position": slowest,
+        "slowest_case_stage_milliseconds": {name: round(value, 2) for name, value in clock.stages.items()},
+        "median_case_position": middle,
+        "median_case_finished_milliseconds": {
+            name: round(float(np.median([stages[name] for stages in finished])), 2) for name in finished[0]},
         "action": "ADVANCE" if action == 1 else "RETRACT",
-        "missing_tip": bool(geometry["missing_tip"]),
+        "missing_tip": bool(features["geometry"]["missing_tip"]),
         "note": "Latency is contextual only; no one-second cutoff is applied",
     }
+
+
+def benchmark_cases(cases, count=16):
+    """Up to ``count`` cases spread evenly over ``cases``, the first one included."""
+    return [cases[int(index)] for index in np.linspace(0, len(cases) - 1, min(count, len(cases)), dtype=int)]
 
 
 def _transformer_cache(cases, history_masks, prepare, encoder, static_mask, device):
@@ -509,6 +624,8 @@ def parse_args(argv=None):
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--limit", type=int, default=None, help="Debug only; not a reported comparison")
+    parser.add_argument("--workers", type=int, default=8,
+                        help="Processes for per-case heuristic geometry; 1 runs it in this process")
     parser.add_argument("--benchmark", action="store_true")
     parser.add_argument("--geometry-transformer", action="store_true",
                         help="Also train the geometry-transformer arms on detector wire masks")
@@ -530,6 +647,10 @@ def main(argv=None):
         raise SystemExit("Output directory already exists; choose a new run directory")
     if args.device == "cuda" and not torch.cuda.is_available():
         raise SystemExit("CUDA unavailable")
+    if args.workers < 1:
+        raise SystemExit("--workers must be at least 1")
+    # Worker start-up overlaps case loading and crop extraction.
+    start_case_workers(args.workers, args.device)
 
     datasets = {
         name: GuidewireDataset(data_dir, split_position=args.split_position, partition=name)
@@ -579,10 +700,12 @@ def main(argv=None):
     )
 
     train_heur = extract_heuristic_geometry(
-        train_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_train_v2.npz")
+        train_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_train_v2.npz"),
+        workers=args.workers,
     )
     val_heur = extract_heuristic_geometry(
-        val_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_validation_v2.npz")
+        val_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_validation_v2.npz"),
+        workers=args.workers,
     )
 
     train_nn = val_nn = None
@@ -641,6 +764,7 @@ def main(argv=None):
     timing = None
     if args.benchmark and val_cases:
         head = GeometryHead(extra_dim=len(GEOMETRY_NAMES) + len(METADATA_NAMES)).to(args.device).eval()
+        timed_cases = benchmark_cases(val_cases)
         if args.wire_detector == "nnunet" or args.compare:
             folds = available_folds(model_folder)
             fold = folds[0]
@@ -651,31 +775,17 @@ def main(argv=None):
                 )
                 history_masks = masks[case_stem(case["case_id"])]
                 return nnunet_detection(history_masks[-1]), history_masks
-            timing = {"nnunet": time_inference(val_cases[0], nn_prepare, encoder, detect_nn, head, args.device)}
+            timing = {"nnunet": time_inference(timed_cases, nn_prepare, encoder, head, args.device,
+                                               wire_detector=detect_nn)}
         if args.wire_detector == "heuristic" or args.compare:
-            def detect_h(case):
-                detection = heuristic_detection(
-                    case["history"], case["depth_relative_mm"],
-                    static_mask=prepare.static_mask, device=args.device,
-                )
-                history_masks = heuristic_history_masks(
-                    case["history"], static_mask=prepare.static_mask, device=args.device
-                )
-                return detection, history_masks
             timing = timing or {}
-            timing["heuristic"] = time_inference(
-                val_cases[0], prepare, encoder, detect_h, head, args.device
-            )
+            timing["heuristic"] = time_inference(timed_cases, prepare, encoder, head, args.device)
 
     transformer = None
     if args.geometry_transformer:
         def heuristic_masks(cases):
-            return [
-                heuristic_history_masks(
-                    case["history"], static_mask=prepare.static_mask, device=args.device
-                )
-                for case in cases
-            ]
+            return map_cases(_heuristic_masks_case, cases, static_mask=prepare.static_mask,
+                             device=args.device, workers=args.workers)
 
         def nnunet_masks(cases, partition_cache):
             folds = available_folds(model_folder)
@@ -708,6 +818,14 @@ def main(argv=None):
                 cache_dir=cache_dir / "geometry_transformer" / "nnunet",
             )
 
+    validation_marks = marks_val or marks_train
+    validation_detections = val_heur.get("_detections")
+    if validation_detections is None:
+        # A cached partition keeps no detections; recompute them only when hand marks can score them.
+        validation_detections = map_cases(
+            _heuristic_detection_case, val_cases, static_mask=prepare.static_mask,
+            device=args.device, workers=args.workers,
+        ) if validation_marks else []
     report = {
         "purpose": "development validation; no test predictions; no measured gain until a Perlmutter run",
         "split_position": args.split_position,
@@ -729,14 +847,7 @@ def main(argv=None):
             "heuristic_validation": float(val_heur["missing_tip"].mean()),
         },
         "localization": {
-            "heuristic_validation": _localization_report(
-                val_heur.get("_detections") or [
-                    heuristic_detection(case["history"], case["depth_relative_mm"],
-                                        static_mask=prepare.static_mask, device=args.device)
-                    for case in val_cases
-                ],
-                val_cases, marks_val or marks_train,
-            )
+            "heuristic_validation": _localization_report(validation_detections, val_cases, validation_marks)
         },
         "arms": arms,
         "geometry_transformer": transformer,
@@ -759,6 +870,7 @@ def main(argv=None):
                 "Only one segmenter fold is available; steering-training episodes seen by that fold cannot receive out-of-fold masks"
             )
 
+    stop_case_workers()
     output_dir.mkdir(parents=True, mode=0o700)
     (output_dir / "metrics.json").write_text(
         json.dumps(report, indent=2, allow_nan=False, default=float) + "\n"
@@ -783,3 +895,5 @@ def main(argv=None):
         )
     (output_dir / "summary.md").write_text("\n".join(lines) + "\n")
     print(json.dumps({name: arm["validation_balanced_accuracy_mean"] for name, arm in arms.items()}))
+    if timing:
+        print(json.dumps({"timing": timing}))

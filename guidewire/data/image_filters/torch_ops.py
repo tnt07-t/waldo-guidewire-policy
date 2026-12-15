@@ -9,6 +9,7 @@ use it too.
 
 from contextlib import contextmanager
 import threading
+from functools import lru_cache
 
 import numpy as np
 import torch
@@ -19,6 +20,8 @@ FILL_SIGMA = 3.0
 FILL_MIN_WEIGHT = 0.05
 # scipy.ndimage.gaussian_filter's default kernel half-width, in sigmas.
 TRUNCATE = 4.0
+# Smallest cell side, in pixels, when the unfilled pixels are grouped into windows.
+MIN_WINDOW_CELL = 32
 
 
 def gaussian_kernel(sigma, order):
@@ -74,12 +77,14 @@ def exact_float32():
 def correlate(x, kernels, axis, pad=None):
     """Correlate [N,C,H,W] along H (``axis=2``) or W (``axis=3``) with edge replication.
 
-    ``kernels`` holds one 1-D kernel per output channel. With one input
+    ``kernels`` holds one 1-D kernel per output channel, as numpy arrays or
+    as one float32 [K,S] tensor on the device of ``x``. With one input
     channel every kernel reads it; otherwise kernel ``k`` reads channel ``k``.
     ``pad`` is the (before, after) replication along ``axis``; the default
     keeps the size. Like scipy's per-axis passes, the result is float32.
     """
-    weights = torch.as_tensor(np.stack(kernels), dtype=torch.float32, device=x.device)
+    weights = kernels if torch.is_tensor(kernels) else torch.as_tensor(
+        np.stack(kernels), dtype=torch.float32, device=x.device)
     count, size = weights.shape
     before, after = (size // 2, size // 2) if pad is None else pad
     if axis == 2:
@@ -90,10 +95,21 @@ def correlate(x, kernels, axis, pad=None):
         weights = weights.view(count, 1, 1, size)
     else:
         raise ValueError("axis must be 2 (H) or 3 (W)")
-    if x.device.type == "cpu" and len(x) > 1:
+    if x.device.type in ("cpu", "mps") and len(x) > 1:
         # The CPU convolution is far slower on a batch of wide kernels than frame by frame.
+        # On MPS (PyTorch 2.15), batches of 3, 6 or 7 frames return wrong values for a
+        # 193-tap kernel along H with few output rows; single frames are correct.
         return torch.cat([F.conv2d(frame[None], weights, groups=x.shape[1]) for frame in padded])
     return F.conv2d(padded, weights, groups=x.shape[1])
+
+
+@lru_cache(maxsize=64)
+def _gaussian_weights(sigma, channels, device):
+    """The smoothing kernel of ``gaussian`` for every channel, kept on ``device`` between calls."""
+    # Built outside inference mode, so any later caller may use the kept tensor.
+    with torch.inference_mode(False):
+        kernel = torch.as_tensor(gaussian_kernel(sigma, 0), dtype=torch.float32, device=device)
+        return kernel.repeat(channels, 1)
 
 
 def gaussian(x, sigma, box=None):
@@ -102,11 +118,10 @@ def gaussian(x, sigma, box=None):
     ``box`` (top, bottom, left, right) returns only that window of the
     result, reading no more of ``x`` than the window needs.
     """
-    kernel = gaussian_kernel(sigma, 0)
-    kernels = [kernel] * x.shape[1]
+    kernels = _gaussian_weights(float(sigma), x.shape[1], x.device)
     if box is None:
         return correlate(correlate(x, kernels, 2), kernels, 3)
-    radius = len(kernel) // 2
+    radius = kernels.shape[1] // 2
     height, width = x.shape[-2:]
     top, bottom, left, right = box
     # Rows and columns the window reads; what falls outside the frame is replicated.
@@ -115,6 +130,36 @@ def gaussian(x, sigma, box=None):
     x = correlate(x[:, :, first:last, start:stop], kernels, 2,
                   (radius - (top - first), radius - (last - bottom)))
     return correlate(x, kernels, 3, (radius - (left - start), radius - (stop - right)))
+
+
+def todo_windows(todo, radius):
+    """Disjoint (top, bottom, left, right) windows that together hold every True pixel of ``todo`` [H,W].
+
+    The ignored pixels are a thin frame edge, a few overlay boxes and a cursor,
+    so their one bounding box is nearly the whole frame. Here the frame is cut
+    into square cells; occupied cells join into runs along each cell row, equal
+    runs of consecutive rows stack into one rectangle, and every rectangle is
+    trimmed to its pixels. Cells are at least ``radius`` wide (the blur's reach),
+    so the rows and columns a window reads beyond itself stay in proportion.
+    """
+    height, width = todo.shape
+    cell = max(MIN_WINDOW_CELL, radius)
+    occupied = np.logical_or.reduceat(
+        np.logical_or.reduceat(todo, np.arange(0, height, cell), axis=0), np.arange(0, width, cell), axis=1)
+    windows, growing = [], {}
+    for row, cells in enumerate([*occupied, np.zeros(occupied.shape[1], dtype=bool)]):
+        edges = np.flatnonzero(np.diff(np.concatenate(([False], cells, [False])).astype(np.int8)))
+        runs = set(zip(edges[::2].tolist(), edges[1::2].tolist()))
+        for run in [run for run in growing if run not in runs]:
+            windows.append((growing.pop(run) * cell, row * cell, run[0] * cell, run[1] * cell))
+        for run in runs:
+            growing.setdefault(run, row)
+    trimmed = []
+    for top, bottom, left, right in sorted(windows):
+        inside = todo[top:bottom, left:right]
+        rows, cols = np.flatnonzero(inside.any(axis=1)), np.flatnonzero(inside.any(axis=0))
+        trimmed.append((top + int(rows[0]), top + int(rows[-1]) + 1, left + int(cols[0]), left + int(cols[-1]) + 1))
+    return trimmed
 
 
 def smooth_fill(gray, mask, *, sigma=FILL_SIGMA, min_weight=FILL_MIN_WEIGHT):
@@ -140,23 +185,22 @@ def smooth_fill(gray, mask, *, sigma=FILL_SIGMA, min_weight=FILL_MIN_WEIGHT):
         active = todo.flatten(1).any(1).nonzero().flatten()
         if not len(active):
             return out
-        # Likewise only the window still holding unfilled pixels is blurred.
-        rows = todo[active].any(3).any(0).flatten().nonzero().flatten()
-        cols = todo[active].any(2).any(0).flatten().nonzero().flatten()
-        top, bottom = int(rows[0]), int(rows[-1]) + 1
-        left, right = int(cols[0]), int(cols[-1]) + 1
-        window = (slice(None), slice(None), slice(top, bottom), slice(left, right))
-        weight, smoothed = gaussian(source[active], sigma, (top, bottom, left, right)).split(1, dim=1)
         last = sigma >= limit
-        pending = todo[active][window]
-        ready = pending & (weight > 0 if last else weight >= min_weight)
-        filled = out[active]
-        filled[window] = torch.where(ready, smoothed / weight, filled[window])
-        out[active] = filled
-        pending &= ~ready
-        remaining = todo[active]
-        remaining[window] = pending
-        todo[active] = remaining
+        # With every frame active the batch itself is worked on; nothing is copied out and back.
+        whole = len(active) == len(todo)
+        support, remaining, filled = (source, todo, out) if whole else (source[active], todo[active], out[active])
+        # Likewise only the windows still holding unfilled pixels are blurred.
+        for top, bottom, left, right in todo_windows(remaining.any(0)[0].cpu().numpy(),
+                                                     int(TRUNCATE * sigma + 0.5)):
+            window = (slice(None), slice(None), slice(top, bottom), slice(left, right))
+            weight, smoothed = gaussian(support, sigma, (top, bottom, left, right)).split(1, dim=1)
+            pending = remaining[window]
+            ready = pending & (weight > 0 if last else weight >= min_weight)
+            filled[window] = torch.where(ready, smoothed / weight, filled[window])
+            pending &= ~ready
+        if not whole:
+            out[active] = filled
+            todo[active] = remaining
         if last:
             for index in todo.flatten(1).any(1).nonzero().flatten().tolist():
                 out[index][todo[index]] = gray[index][~mask[index]].mean()

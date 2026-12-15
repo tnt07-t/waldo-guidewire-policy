@@ -20,7 +20,265 @@ Preprocessing can select the same detectors. `python -m guidewire.temporal.evalu
 
 Balanced accuracy is the mean of RETRACT recall and ADVANCE recall at threshold 0.5. Checkpoints are selected by validation balanced accuracy, with the earliest epoch on a tie. Standard deviations below are NumPy population standard deviations across the three seeds.
 
-The `--benchmark` timer uses one in-memory validation case, two warmup passes, and five timed repeats, with CUDA synchronization. Disk IO is excluded. On the heuristic path it times detection, history masks, geometry features, the wire crop, frozen ResNet-18 encoding of the cropped goal and latest frame, and a newly constructed crop+geometry head. That head is not the selected training checkpoint, and the geometry-transformer models are outside the timer. The milliseconds below are batch-one timing for that crop+geometry path.
+The `--benchmark` timer decides up to 16 evenly spaced in-memory validation cases three times each, after two warmup decisions, with CUDA synchronization.
+Disk IO is excluded.
+On the heuristic path it times detection, history masks, geometry features, the wire crop, frozen ResNet-18 encoding of the cropped goal and latest frame, and a newly constructed crop+geometry head.
+That head is not the selected training checkpoint, and the geometry-transformer models are outside the timer.
+It reports the median, p95 and maximum over all timed decisions, each case's median, and a per-stage split of one more decision of the slowest case.
+That one decision runs its stages in turn, so its stage times add up to more than a timed decision, which overlaps them.
+`python -m guidewire.pipeline.latency` runs the same timer on the same cases without fitting anything.
+The timings recorded below predate this protocol: they are five repeats of one case.
+
+## Decision latency - December 14
+
+Status: commit `bbf3473` took 123.72 ms median, 138.91 ms p95 and 142.78 ms maximum per decision on Perlmutter.
+That run decided the 16 split 0 validation cases three times each after two warm-ups, on an A100, for the action ADVANCE with a tip found.
+`overlap_matches_sequential` was true.
+The 4,692 ms recorded below timed the path from before December 13, so the two changes together cut a decision to about one thirty-eighth.
+How much of that each change gave is unknown, because the December 13 path was never timed on its own.
+
+The slowest case, decided once more with its stages in turn, split as follows.
+The stage times add up to 196.24 ms, more than a timed decision, because a timed decision overlaps them.
+
+| Stage | ms |
+|---|---:|
+| scan | 10.86 |
+| refill | 24.20 |
+| wire_stages | 52.66 |
+| detection | 20.88 |
+| crop_resize | 17.52 |
+| vessels | 25.44 |
+| route | 18.27 |
+| series | 22.77 |
+| encoder | 3.06 |
+| head | 0.58 |
+
+In that run `wire_stages` held the wire filters, their download, the piece extraction and the recurrence, and `detection` held the history masks.
+The host work that follows the wire filters was the longest chain: the pieces, the detection, then the series.
+
+### Second round, commit `b763fc1`
+
+Timed on Perlmutter with the same command and protocol: 110.98 ms median, 126.15 ms p95 and 127.21 ms maximum per decision.
+`overlap_matches_sequential` was true.
+The slowest case, with its stages in turn, split as follows; the stage times add up to 171.79 ms.
+
+| Stage | ms |
+|---|---:|
+| scan | 8.63 |
+| refill | 25.06 |
+| wire_filters | 7.53 |
+| wire_stages | 49.86 |
+| detection | 3.62 |
+| crop_resize | 11.35 |
+| history_masks | 2.55 |
+| vessels | 25.46 |
+| goal_route | 16.49 |
+| route | 10.46 |
+| encoder | 3.08 |
+| series | 5.89 |
+| head | 1.81 |
+
+The wire filters and their download take 7.53 ms, so the device is not what the wire stage waits for.
+Extracting the pieces and counting their recurrence on the host takes 49.86 ms, more than any other stage and about two and a half times the laptop's time for noisier synthetic frames.
+Whether that is few CPUs for the worker threads or many marked pixels in the real frames is not known yet.
+The next run reports both: `host` holds the CPU and thread counts, `slowest_case_wire_counts` the pixel and piece counts per frame, and the stage is split into `wire_pieces` and `wire_recurrence`.
+The pieces are now also labelled inside the bounding box of the marked pixels when that is under half the frame.
+
+### Fifth round, the scan labelled side by side
+
+Timed on Perlmutter with 32 CPUs: 98.30 ms median, 108.04 ms p95 and 111.30 ms maximum per decision.
+`overlap_matches_sequential` was true.
+The p95 fell by 13.83 ms and the maximum by 14.41 ms, but the median stayed where it was.
+The slowest case, position 0, split into scan 9.24, refill 24.04, wire_filters 7.43, wire_pieces 10.06, wire_recurrence 8.68, detection 5.54, crop_resize 15.32, history_masks 1.88, vessels 25.45, goal_route 17.55, route 9.11, wire_series 4.33, encoder 2.95, series 1.44 and head 0.57 ms.
+
+So the scan is back near 9 ms.
+In that split the device chain adds up to 85.15 ms and the wire chain, from the scan through the encoder, to 83.26 ms, yet the case took 104.12 ms overlapped.
+The overlapped decision therefore waits on something the split, which runs its stages in turn, does not show.
+Host threads holding the interpreter lock could delay the main thread as it issues device work, for example.
+
+The next run reports `median_case_finished_milliseconds`: for the case with the median time, decided three more times with its stages overlapped, the median time each stage finished at (`StageTimeline`).
+The device is drained only at the start, so the gaps between those times show which chain the decision waits for.
+
+### Fourth round, commit `91421aa`, and what followed
+
+Timed on Perlmutter with 32 CPUs: 97.49 ms median, 121.87 ms p95 and 125.71 ms maximum per decision.
+`overlap_matches_sequential` was true.
+The slowest case, position 5, split into scan 39.16, refill 26.87, wire_filters 7.89, wire_pieces 13.72, wire_recurrence 9.16, detection 5.32, crop_resize 11.22, history_masks 1.86, vessels 26.80, goal_route 17.64, route 10.01, wire_series 4.24, encoder 3.02, series 1.18 and head 0.58 ms.
+Its history frames held 52,827 to 146,981 marked pixels and 11,156 to 28,215 thin pixels.
+
+The recurrence fell from 32.42 to 9.16 ms and the series after the search from the goal from 6.69 to 1.18 ms.
+The scan rose from 9.41 to 39.16 ms.
+`scan_frames` labelled the cursor candidates of its eight rows one after another on the calling thread, where `scan` had labelled each frame on its own worker thread.
+The device chain, scan, refill, wire filters, vessels, the search from the goal and the series, adds up to 118.74 ms, close to the case's 125.31 ms median, so the scan sits on the longest chain.
+
+Change that followed, not timed on Perlmutter yet: `scan_frames` labels the rows on the worker threads, side by side.
+The masks are the same, since each row reads only its own frame and static overlay.
+
+### Third round, commit `c3718c7`, and what followed
+
+Timed on Perlmutter with 32 CPUs: 113.21 ms median, 130.79 ms p95 and 134.45 ms maximum, the same as the second round within run-to-run spread.
+That commit only added the counts and the finer split.
+The slowest case split into scan 9.41, refill 25.72, wire_filters 7.53, wire_pieces 12.75, wire_recurrence 32.42, detection 3.21, crop_resize 7.63, history_masks 2.09, vessels 25.40, goal_route 15.88, route 2.59, encoder 3.00, series 6.69 and head 2.02 ms.
+
+Its history frames held 154,541 to 188,646 marked pixels in 10,766 to 11,180 pieces, of which 31,532 to 50,472 pixels per frame were kept as thin pieces, spread over 87% to 94% of the frame.
+So the recurrence, at 32.42 ms, read about 240,000 pixels in each of six frame-sized tables, and the worker threads were not short of CPUs.
+The frame scans took 9.41 ms on 32 CPUs, about what they take one after another: their many short numpy calls hand the interpreter lock back and forth.
+
+Changes that followed, not timed on Perlmutter yet.
+Their features equal commit `c3718c7` bit for bit on six synthetic native-size cases on the CPU.
+
+- The recurrence dilates each frame's thin pieces by OR-ing four shifted copies along each axis (`_dilated`), and each frame reads the other frames' dilations at its own pixels, frame by frame on the worker threads.
+  The summed-area tables and their four lookups per pixel are gone.
+- The frame scan runs its pixel passes on the device (`scan_frames`).
+  The edge and the static overlays stay on the device between decisions, and the device reports where each frame holds near-white pixels, so the host labels cursor candidates only inside that window.
+  The worker threads now only convert the frames to gray, one call each.
+- What the series reads of the wire alone (`wire_series`) is worked out while the search from the goal is still running, so little is left after it.
+
+Laptop CPU, one synthetic case: recurrence 10.1 to 4.0 ms, and the series work left after the search from the goal 4.2 to 0.8 ms.
+The scan cannot be judged on the laptop, where its device passes run on the CPU.
+
+After these, the longest chain should be the device one: scan, refill, wire filters, vessel filters, then the search from the goal.
+
+### Second round, in detail
+
+These changes follow from the first split.
+Their features equal commit `bbf3473` bit for bit on five synthetic native-size cases on the CPU.
+
+- Each host stage starts as soon as what it reads exists, where before it waited for a whole earlier stage.
+  The pieces are extracted while the wire response is still coming off the device.
+  The crop, the route and the history masks start once the wire piece is chosen.
+  The along-vessel search from the goal reads the vessels alone, so it starts when they are filtered and no longer waits for the wire.
+- The strongest piece of a frame is picked from the pixel lists the piece extraction already holds (`strongest_piece` with `pixels`).
+  Before, each mask was labelled again, seven times per decision.
+- The route at the stronger vessel threshold, which only checks the first route, is traced beside it on a pool thread.
+  The tip direction is searched inside the wire mask's bounding box.
+- The along-vessel search stores every grid edge from both ends in a layout kept per grid size.
+  scipy then builds no transposed graph, and the distances are the same sums.
+- The two crops are resized side by side.
+- The frame scan compares the 8-bit levels with the cursor level and makes no float copy of the frame.
+
+The clocked stages of that commit are `scan`, `refill`, `wire_filters`, `wire_stages`, `detection`, `crop_resize`, `history_masks`, `vessels`, `goal_route`, `route`, `encoder`, `series` and `head`.
+`wire_filters` is the device work and its download, `wire_stages` the pieces and their recurrence, `detection` the chosen piece, and `series` what remains after `goal_route`.
+
+Laptop CPU, one synthetic case, host stages before and after this round: scan 5.2 to 3.4 ms, detection with history masks 8.1 to 2.5 ms, the search from the goal 15.5 to 12.3 ms, crop 8.2 to 4.6 ms.
+The route, timed on its own, went from 9.5 to 6.0 ms.
+
+Device work that could still be cut, none of it tried, because it only runs on CUDA and cannot be checked on the laptop:
+
+- The device idles while the wire codes, crests and response are copied to the host, about 40 MB.
+  Copies into pinned memory would let the vessel filters start at once.
+- The refill issues several hundred small device calls over about 37 windows.
+
+### First round, commit `bbf3473`
+
+The laptop numbers below show which host work was removed, not what a decision costs on an A100.
+
+To time the current code on a GPU node, with nothing fitted:
+
+```sh
+python -m guidewire.pipeline.latency --split-position 0
+python -m guidewire.pipeline.latency --synthetic
+```
+
+The first command times the 16 validation cases that `--benchmark` times, with the same protocol, and prints the same `timing` line.
+It reads the training frames once for the static overlay mask and decodes only those 16 cases.
+The second command times invented native-size frames and needs no dataset.
+Both print `overlap_matches_sequential`, which is true when every timed case gave the same features with its stages overlapped as with them run in turn.
+
+What changed in `decision_features`:
+
+- The host stages overlap the device ones on `stage_pool` threads.
+  The wire pieces, the detection, the history masks and the crop are worked out while the device filters the vessels.
+  The route and the frame series are worked out side by side while the device encodes the two crops.
+  The mask the route reads is built beside the frame scans.
+- The recurrence of the wire pieces is counted on the host from a summed-area table of each frame's pieces (`_near_pixels`).
+  The device lookup would have queued behind the vessel filters, and on a CPU it dilated six whole frames.
+- Frangi's `c` selects the upper tail of all eight frames in one `topk` call.
+  Before, each frame's usable pixels were gathered and sorted whole in float64.
+  The two order statistics are interpolated with `torch.quantile`'s own arithmetic, so `c` is bit for bit the same.
+- Only the wire pieces that reach the high threshold have their ridge pixels sorted, with one integer key per pixel.
+  No other piece can be kept, so the kept pieces are the same.
+- The cursor search stops when no blob has a fitting size and grows the outline only around the blobs it keeps.
+- The refill no longer copies the batch out and back while every frame is still being filled.
+- The Hessian kernels stay on the device between decisions.
+
+Nothing that a decision computes changed.
+On four synthetic native-size cases the embeddings, geometry vector, route, tip and mask equal the December 13 code bit for bit on the CPU.
+The cached `heuristic_*_v2.npz` and crop features stay valid.
+
+Laptop CPU, the same four cases: 1,930 ms median before, 1,693 ms after.
+The clocked wire stage fell from about 240 ms to about 135 ms and Frangi's `c` from 152 ms to 34 ms for eight frames.
+A case whose frames hold many near-white specks scanned in about 16 ms, down from 34 ms.
+
+Not done, because each changes what a decision computes or what the timer measures:
+
+- Reusing per-frame work across decisions of one episode.
+  Five of six history frames and the goal frame repeat between consecutive decisions, so the refill, the wire filters and the vessel filters could run on two frames in place of eight.
+  The timer decides independent cases, so it would not show this, and batches of other sizes can differ in the last float digits on a GPU.
+- Half precision, TF32, a smaller frame, or a compiled encoder.
+  Each changes the features the classifier was fitted on.
+
+## Decision latency - December 13
+
+The December 12 timer ran detection, geometry and the crop as separate calls, at 4,345 ms per decision on Perlmutter before this change.
+`decision_features` in `guidewire/pipeline/features.py` now computes one decision in a single pass.
+The numbers in this section are from a laptop CPU and only show where the time went.
+The December 14 section above holds the first Perlmutter timing of the new path, together with the changes that followed it.
+The rerun recorded below still timed the old path, at 4,692 ms.
+
+What was removed:
+
+- The newest frame was refilled on the CPU with scipy for the single-frame route. It now joins the other frames in one device batch.
+- The history frames were scanned and refilled three times (detection, geometry series, crop) and are now scanned and refilled once. The wire stages serve the detection, the history masks and the crop box.
+- The geometry vector reads only the frame series, so the patch descriptors and the 128-source pairwise vessel search are skipped (`case_series`).
+- The wire response is not filtered when binary detector masks replace it.
+- Piece widths came from a full-frame distance transform per frame. A thresholded 7 px top-hat cannot hold a 7 x 7 square, so no piece pixel is farther than 3 * sqrt(2) px from the background, and a 9 x 9 window search on the device gives the same distances (`code_crests`). A frame that breaks this bound falls back to scipy.
+- The chosen wire piece was measured with twelve geodesic searches and is now measured with three on one pixel graph.
+
+On synthetic native-size cases the features, tips, masks and embeddings equal the previous code bit for bit on the CPU.
+On a GPU the single batch can differ from the separate batches in the last float digits, as the batched crop preparation already does.
+The cached `heuristic_*_v2.npz` features stay valid.
+
+Laptop CPU, one synthetic 1065 x 1050 case: 6.6 s before, 2.1 s after.
+About 1.9 s of the remainder is dense filtering that runs on the GPU on Perlmutter (refill, top-hat, Frangi, encoder).
+The CPU-bound remainder (scans, piece labelling, geodesics, route and goal searches, crop resize) fell from about 0.45 s to about 0.07 s.
+
+Why the time is bounded per decision: every stage works on fixed-size arrays (seven frames, a 1/3 route grid, a 1/4 goal grid), the refill doubles its width at most nine times, and no stage loops in Python per wire piece any longer.
+Heavy-noise and no-wire synthetic cases stayed within about 1.2 times the ordinary case.
+The benchmark's `milliseconds_max` and `slowest_case_stage_milliseconds` give the measured bound and its stage split on real cases.
+
+## Split 0 heuristic crop + geometry rerun - December 13
+
+Run on Perlmutter with the heuristic detector, seeds 0 to 2, and the cached split 0 features.
+nnU-Net and the geometry transformer were unused.
+The test partition remains reserved.
+
+```sh
+python -m guidewire.pipeline --split-position 0 --seeds 0 1 2 --benchmark \
+  --cache-dir "$PSCRATCH/waldo-pipeline-cache/split0-parallel" \
+  --output-dir "$PSCRATCH/waldo-pipeline/heuristic-split0-seeds012-$(date +%H%M%S)"
+```
+
+BA, accuracy and recalls are percentages.
+The best epoch is the checkpoint selected by validation BA, out of the epochs run before early stopping.
+
+| Seed | Best epoch | Epochs run | Val BA | Val accuracy | RETRACT recall | ADVANCE recall | Train BA |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| 0 | 51 | 66 | 73.08 | 71.25 | 85.29 | 60.87 | 91.25 |
+| 1 | 9 | 24 | 70.91 | 68.75 | 85.29 | 56.52 | 76.90 |
+| 2 | 45 | 60 | 73.08 | 71.25 | 85.29 | 60.87 | 86.91 |
+
+Mean validation BA was 72.36% with a population standard deviation of 1.02 points.
+The selected seed was 0.
+Mean validation accuracy was 70.42%, mean RETRACT recall 85.29%, and mean ADVANCE recall 59.42%.
+Mean training BA was 85.02%, a 12.66-point gap from the validation mean.
+ADVANCE recall stayed below RETRACT recall in every seed.
+The missing-tip rate was 0% on both the training and the validation cases.
+
+The benchmark reported 4,692.45 ms median and 4,737.39 ms p95 per decision, for the action ADVANCE with a tip found.
+That report has the old shape, five repeats of one case with no stage split, so this run timed the path from before the December 13 single-pass change.
+The December 14 section above holds the first Perlmutter timing of the single-pass path.
+A run on commit `77d381b` or later prints a `timing` line with `cases`, `milliseconds_max` and `slowest_case_stage_milliseconds`.
 
 ## Split 0 heuristic steering benchmark — December 12
 
@@ -96,6 +354,12 @@ Aggregate reports are `$PSCRATCH/waldo-pipeline/compare-geometry-split0-63131357
 3. If class recalls are reported for the matched comparison, average the per-seed validation recalls in `metrics.json` before quoting `summary.md`.
 
 ## Perlmutter commands
+
+Heuristic geometry extraction runs over `--workers` spawned processes (default 8), each with an equal share of the allocated CPUs and its own CUDA context on the shared GPU.
+The workers start when the run starts and serve every partition. Starting one took about 45 s on Perlmutter, mostly import file-system waits, so that start overlaps case loading and crop extraction and is paid once.
+Cases are independent, so the features equal those of `--workers 1`, which keeps everything in one process.
+Crop features are prepared 16 cases at a time with `prepare_batch`; batched encoder calls can differ from one-case calls in the last float digits.
+Detection and the history masks share one wire-stage pass per case.
 
 ```sh
 source scripts/nnunet/env.sh

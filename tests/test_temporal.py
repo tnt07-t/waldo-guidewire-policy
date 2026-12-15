@@ -180,10 +180,10 @@ class TemporalTests(unittest.TestCase):
                 self.seen += len(x)
                 return x.mean((-1, -2)).repeat(1, 3)[:, :8]
         class Prepare:
-            def filter_images(self, images):
-                return list(images)
-            def prepare_image(self, image):
-                return {'tensor': torch.ones(3, 8, 8)}
+            def prepare_batch(self, goals, histories, *, model_history, case_ids=None):
+                frames = {'none': 0, 'latest': 1, 'all': len(histories[0])}[model_history]
+                return {'goal': torch.ones(1, 3, 8, 8), 'crop_boxes': None,
+                        'history': torch.ones(1, frames, 3, 8, 8) if frames else None}
         case = {'goal': Image.new('RGB', (8, 8)), 'history': [Image.new('RGB', (8, 8))] * 6,
                 'depth_relative_mm': [0] * 6, 'history_offsets_s': [-5, -4, -3, -2, -1, 0]}
         for kind, images in [('latest_goal_mlp',2),('goal_metadata_mlp',1),('latest_mlp', 2), ('attention', 7)]:
