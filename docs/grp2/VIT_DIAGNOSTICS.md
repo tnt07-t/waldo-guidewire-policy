@@ -22,6 +22,4 @@ Covering the tip changed the summary less than covering any comparison region. T
 
 The check confirmed that image edits affect the features, but was limited for our task: it examined one frame, while ADVANCE/RETRACT prediction uses a sequence. Region selection and background content also affect the distances. The result does not establish whether the features retain useful wire information, and does not justify rejecting or fine-tuning the ViT.
 
-Tran chose to stop further manual masking. The [frozen ViT–GRU trial](GRU_TRIAL.md) now has a locally tested implementation: next check that it can learn eight training examples on Perlmutter, then separately scope full training and validation. Once it works, compare with a latest-frame model to test whether history helps. These tests address learning and temporal usefulness more directly.
-
-The workflow was shared in `0c4cbee`; execution and environment evidence are summarized in [Group 2 progress](PROGRESS.md). GRU debugging code now exists in the separate worktree; real-data GRU training results remain pending.
+See the [follow-up training results](PROGRESS.md).

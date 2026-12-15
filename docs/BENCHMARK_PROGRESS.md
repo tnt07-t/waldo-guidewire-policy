@@ -66,3 +66,14 @@ The split-1 result above 70% did not repeat. Mean BA across splits 1–4 was **6
 ## Episode-grouped geometry results
 
 The original-soft and strongest-soft votes scored 57.14% and 57.03% pooled BA on 347 cases from 95 development episodes. See the [completed five-fold comparison](grp1/DETECTOR_PIPELINE.md#completed-five-fold-geometry-comparison) for per-fold scores, the paired interval, and latency. The [contribution record](SABRINA_CONTRIBUTIONS.md) links Sabrina's procedures and results.
+
+## Feature variants
+
+Three-seed means on 80 examples (34 RETRACT and 46 ADVANCE), from the historical `summary.json` comparisons.
+
+| Variant | Accuracy | Balanced accuracy | RETRACT recall | ADVANCE recall |
+|---|---:|---:|---:|---:|
+| baseline | 68.75% | 68.22% | 64.71% | 71.74% |
+| closest38 | 69.58% | 69.97% | 72.55% | 67.39% |
+| keep40 | 68.33% | 68.37% | 68.63% | 68.12% |
+| closest44 | 69.58% | 68.31% | 59.80% | 76.81% |

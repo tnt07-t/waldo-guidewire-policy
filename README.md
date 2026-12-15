@@ -246,4 +246,4 @@ docs/                   experiment notes
 tests/                  automated tests
 ```
 
-Further notes: [benchmark progress](docs/BENCHMARK_PROGRESS.md), [crop and geometry pipeline](docs/grp1/DETECTOR_PIPELINE.md), [geometry transformer](docs/grp2/GEOMETRY_TRANSFORMER.md), [latency](docs/LATENCY.md), and [dataset](docs/DATASET.md).
+The [documentation guide](docs/README.md) links to the [benchmark progress](docs/BENCHMARK_PROGRESS.md), [crop and geometry pipeline](docs/grp1/DETECTOR_PIPELINE.md), [geometry transformer](docs/grp2/GEOMETRY_TRANSFORMER.md), [latency](docs/LATENCY.md), and [dataset](docs/DATASET.md).

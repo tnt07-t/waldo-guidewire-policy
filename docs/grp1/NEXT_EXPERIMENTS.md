@@ -27,6 +27,16 @@ It is now named `legacy-baseline`. The existing `moderate`, `strict` and
 They are excluded from this experiment. Historical baseline results must not be
 relabeled as the new unregularized control.
 
+## Split 0, seed 0
+
+These means cover epochs 181–200. The saved trial lacks a matched baseline, so it cannot establish whether weight decay helped. The full logs are in Git at `27a381c:results/regularization/trial1-seed0/`.
+
+| Preset | Train BA | Validation BA | Validation accuracy | RETRACT recall | ADVANCE recall |
+|---|---:|---:|---:|---:|---:|
+| light | 100.00% | 48.08% | 50.00% | 35.29% | 60.87% |
+| medium | 100.00% | 47.14% | 48.88% | 35.59% | 58.70% |
+| heavy | 99.88% | 43.61% | 46.31% | 25.59% | 61.63% |
+
 ## Hypotheses and comparison rules
 
 For each severity, the null hypothesis is that regularization does not improve

@@ -27,3 +27,8 @@ docs/sabrina
 # Local experiment artifacts are not part of the incremental training setup.
 docs/grp1/results/
 docs/grp1/analysis/
+
+# Local agent checkouts and raster copies of the tracked charts
+/.claude/worktrees/
+/tran/figures/*.png
+!/tran/figures/architectures.png

@@ -17,7 +17,7 @@ Use the four paired bars from Andrew’s reported seed-0 `latest_goal_mlp` compa
 
 Tran confirmed the training column. The validation column was interpreted as balanced accuracy. Exact metric headers and epoch meanings remain unverified, and loss values were unavailable. Three single-filter validation results were 55.1%, 55.2%, and 55.6%. In this comparison, the wire-localized crop had the highest reported validation score, 9.3 percentage points above the full-frame baseline. Adding either filter raised the training score while reducing the validation score relative to the crop alone.
 
-The baseline uses standard full-view resizing for the marked goal and latest image. The crop centers a shared window on the strongest recurring wire-segment midpoint across six frames. Masked-pixel filling fills border, overlay, and cursor regions in the full image before cropping. Wire enhancement applies a 7-pixel black top-hat response before cropping. The [progress log](../docs/grp2/PROGRESS.md) records the verified branch tips and the independent localization audit.
+The baseline uses standard full-view resizing for the marked goal and latest image. The crop centers a shared window on the strongest recurring wire-segment midpoint across six frames. Masked-pixel filling fills border, overlay, and cursor regions in the full image before cropping. Wire enhancement applies a 7-pixel black top-hat response before cropping.
 
 Tran’s screened logo-free crop pilot is a separate split-0 comparison. It selected 229 of 267 training cases and automatically passed all 80 validation cases, leaving 38 training flags for manual review. Validation balanced accuracy was 60.10%. The historical marked full-frame run scored about 61.1% using all 267 training cases. A marked full-frame run on the same 229 cases remains open. Sabrina’s separate manual audit of 20 split-0 training tuning cases at 518 × 518 found the latest-frame tip and marker retained in all 20 and the tip retained across both frames in 17. The automatic screening totals measure geometric eligibility. Use aggregate results only and keep the held-out test split reserved.
 
@@ -207,19 +207,19 @@ A preliminary one-frame masking check also did not show greater embedding sensit
 
 ### Validation performance across iterations
 
-![Validation balanced accuracy](figures/validation_balanced_accuracy.png)
+![Validation balanced accuracy](figures/validation_balanced_accuracy.svg)
 
-[Vector figure](figures/validation_balanced_accuracy.svg). **Caption:** Five frozen-encoder models reach 57.48–61.13% selected validation BA. Last-block adaptation reaches 57.03% at its best saved checkpoint before the time limit. These are individual development runs with different architectures and training budgets.
+**Caption:** Five frozen-encoder models reach 57.48–61.13% selected validation BA. Last-block adaptation reaches 57.03% at its best saved checkpoint before the time limit. These are individual development runs with different architectures and training budgets.
 
 ### Class-level trade-offs
 
-![Validation class recalls](figures/validation_class_recalls.png)
+![Validation class recalls](figures/validation_class_recalls.svg)
 
-[Vector figure](figures/validation_class_recalls.svg). **Caption:** Similar balanced accuracy can conceal different action preferences. The original GRU recovers more RETRACT cases; the static and adapted models strongly favor ADVANCE.
+**Caption:** Similar balanced accuracy can conceal different action preferences. The original GRU recovers more RETRACT cases; the static and adapted models strongly favor ADVANCE.
 
 ### Training versus validation
 
-[Training/validation comparison](figures/selected_train_validation.png) · [Vector version](figures/selected_train_validation.svg).
+[Training/validation comparison](figures/selected_train_validation.svg).
 
 Selected training measurements have now been filled from the supplied saved-epoch CSV, and this figure has been regenerated. The individual Google Sheets learning curves show **ordinary training and validation accuracy and loss against epoch**; balanced accuracy is not substituted.
 
@@ -242,12 +242,12 @@ Each graph shows training and validation accuracy and loss, with a dashed line a
 
 Each figure shows true versus predicted actions at the selected checkpoint. All use the same count scale for comparison; the adaptation figure is labeled time-limited.
 
-- [Original GRU / Adam](figures/confusion_gru-adam.png) · [SVG](figures/confusion_gru-adam.svg)
-- [GRU / AdamW](figures/confusion_gru-adamw.png) · [SVG](figures/confusion_gru-adamw.svg)
-- [Early-goal GRU](figures/confusion_gru-early-goal.png) · [SVG](figures/confusion_gru-early-goal.svg)
-- [Summary-static](figures/confusion_static-latest.png) · [SVG](figures/confusion_static-latest.svg)
-- [Spatial-grid static](figures/confusion_static-grid.png) · [SVG](figures/confusion_static-grid.svg)
-- [Last-block adaptation](figures/confusion_lastblock-static.png) · [SVG](figures/confusion_lastblock-static.svg)
+- [Original GRU / Adam](figures/confusion_gru-adam.svg)
+- [GRU / AdamW](figures/confusion_gru-adamw.svg)
+- [Early-goal GRU](figures/confusion_gru-early-goal.svg)
+- [Summary-static](figures/confusion_static-latest.svg)
+- [Spatial-grid static](figures/confusion_static-grid.svg)
+- [Last-block adaptation](figures/confusion_lastblock-static.svg)
 
 ### Shared data log
 
