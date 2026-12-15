@@ -24,6 +24,7 @@ from guidewire.data.wire_localization import fit_static_mask
 from guidewire.diagnostics import single_frame_geometry as geo, vessel_maps, vessel_routes
 from guidewire.pipeline.detect import detection_heading, heuristic_detection
 from guidewire.pipeline.features import ROUTE_FEATURE_NAMES, route_feature_values
+from guidewire.pipeline.p1 import route_details
 
 
 def select_cases(train, other_train, count, seed):
@@ -72,6 +73,11 @@ def compare(case, static_mask):
         timings[f"strict_{name}"] = perf_counter() - start
         if name == "P1":
             layered_grid, split_search = grid, disconnected
+    start = perf_counter()
+    routes["closest"] = vessel_routes.closest_reachable(
+        layered_grid, routes["P1"], split_search, goal, heading
+    )
+    timings["closest_reachable"] = perf_counter() - start
     start = perf_counter()
     routes["P2"] = vessel_routes.repair_gap(layered_grid, ignore, routes["P1"], split_search, heading)
     timings["gap_check"] = perf_counter() - start
@@ -131,6 +137,12 @@ def overlay(base, details, route, branch=None):
             x, y = snap
             draw.rectangle((x-2, y-2, x+2, y+2), outline="#eadc89")
             draw.text((x+5, y+4), label, fill="#eadc89", stroke_width=1, stroke_fill="black")
+    if route.status == "partial":
+        end = route.path[-1]
+        _ring(draw, end, 5, "white")
+        residual = np.linalg.norm(end - goal)
+        draw.text(tuple(end + [6, 5]), f"{residual:.1f}px to goal", fill="white",
+                  stroke_width=1, stroke_fill="black")
     _cross(draw, goal)
     if tip is not None:
         _ring(draw, tip, 6, "#43e8ff")
@@ -228,6 +240,16 @@ def _render_case(dataset, static_mask, output, number, pos):
         name: route_feature_values(route.status == "success", route.length, route.angle, base.size)
         for name, route in routes.items()
     }
+    details["path_measurements"] = {}
+    for name in ("P1", "closest"):
+        route = routes[name]
+        _, residual, gain, bend, gain_valid, bend_valid = route_details(route, goal, base.size)
+        diagonal = np.hypot(*base.size)
+        details["path_measurements"][name] = {
+            "remaining_px": residual * diagonal if len(route.path) else None,
+            "initial_gain_px": gain * diagonal if gain_valid else None,
+            "bend_degrees": bend * 180 if bend_valid else None,
+        }
     details.update(number=number, row_index=case["row_index"], episode=case["episode"],
                    frame_size=base.size, route_feature_names=ROUTE_FEATURE_NAMES,
                    route_feature_values=route_features,
