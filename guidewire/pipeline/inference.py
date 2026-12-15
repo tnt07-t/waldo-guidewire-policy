@@ -5,6 +5,8 @@ The main thread owns CUDA. Separate coordinators schedule independent CPU work
 waits for work from its own pool, even with one worker.
 """
 
+from __future__ import annotations
+
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 import time

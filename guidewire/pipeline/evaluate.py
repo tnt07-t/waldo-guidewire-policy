@@ -272,12 +272,13 @@ def _probabilities(head, data):
         return head(*data[:-1]).softmax(-1)[:, 1].cpu().numpy()
 
 
-def fit_arm(train, validation, *, feature_dim, seed, epochs, patience, device):
+def fit_arm(train, validation, *, feature_dim, seed, epochs, patience, device, epoch_callback=None):
     torch.manual_seed(seed)
     np.random.seed(seed)
     head = make_head(feature_dim, train[0].shape[1] - 2 * feature_dim).to(device)
     # temporal.fit indexes labels as data[-1] and inputs as data[:-1].
-    result = fit(head, train, validation, epochs=epochs, patience=patience, seed=seed)
+    result = fit(head, train, validation, epochs=epochs, patience=patience, seed=seed,
+                 epoch_callback=epoch_callback)
     probability = _probabilities(head, validation)
     train_probability = _probabilities(head, train)
     y_val = validation[-1].cpu().numpy()

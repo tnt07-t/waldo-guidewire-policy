@@ -1,5 +1,7 @@
 """Strict routes, a one-gap fallback, and branch diagnostics for the gallery."""
 
+from __future__ import annotations
+
 from collections import Counter
 from dataclasses import dataclass, replace
 from itertools import product
