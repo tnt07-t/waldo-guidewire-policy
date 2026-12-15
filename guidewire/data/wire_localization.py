@@ -15,6 +15,7 @@ arithmetic of the numpy functions here, which stay as the reference
 geodesics of the chosen piece stay on the CPU with scipy.
 """
 
+import contextlib
 import heapq
 import math
 
@@ -648,11 +649,33 @@ def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
     return stages
 
 
-def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
-                       crop_size=CROP_SIZE, margin=EDGE_MARGIN, device="cpu", return_fallback=False):
+def _box_midpoint(piece):
+    """``piece_midpoint`` of a piece that fills its bounding box, with three geodesics instead of four.
+
+    ``piece_ends`` already measures the geodesic from the first end; with no
+    bounding-box offset it is the same array ``end_distances`` recomputes.
+    """
+    def seeded(x, y):
+        seed = np.zeros(piece.shape, dtype=bool)
+        seed[y, x] = True
+        return geodesic_distance(piece, seed)
+
+    ys, xs = np.nonzero(piece)
+    first_end = farthest_point(seeded(int(xs[0]), int(ys[0])), piece)
+    first = seeded(*first_end)
+    second = seeded(*farthest_point(first, piece))
+    worst = np.where(piece, np.maximum(first, second), np.inf)
+    y, x = np.unravel_index(int(np.argmin(worst)), worst.shape)
+    return int(x), int(y)
+
+
+def localize_wire_crop(history, depth_relative_mm, *, static_mask=None, crop_size=CROP_SIZE,
+                       margin=EDGE_MARGIN, device="cpu", return_fallback=False, lock=None):
     """Locate the strongest recurring wire piece across history and return a clamped crop box.
 
     Optionally report whether the frame center was used because no piece recurred.
+    ``lock`` (e.g. a threading.Lock) guards only the batched device stages, so
+    callers can overlap the CPU masks and geodesics of several cases.
     """
     grays, ignores = [], []
     for image in history:
@@ -660,7 +683,8 @@ def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
         eff_margin = _effective_margin(gray.shape, margin)
         ignores.append(ignore_mask(gray, static=static_mask, margin=eff_margin, cursor=CURSOR))
         grays.append(gray)
-    newest = batched_stages(grays, ignores, device=device, faint=False)[-1]
+    with lock or contextlib.nullcontext():
+        newest = batched_stages(grays, ignores, device=device, faint=False)[-1]
     height, width = grays[-1].shape
     center = (width // 2, height // 2)
     box = _bounds(newest["recurring"])
@@ -670,7 +694,7 @@ def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
         # and restrict the geodesic maps to the selected component.
         piece = labels == ranking[0]["label"]
         piece_box = _bounds(piece)
-        x, y = piece_midpoint(piece[piece_box])
+        x, y = _box_midpoint(piece[piece_box])
         center = (x + piece_box[1].start + box[1].start,
                   y + piece_box[0].start + box[0].start)
     crop = clamped_crop_box(center, width, height, size=crop_size)

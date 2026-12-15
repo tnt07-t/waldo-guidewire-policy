@@ -8,8 +8,11 @@ separately and is not used to drop nnU-Net.
 """
 
 import argparse
+from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import json
 import os
+import threading
 import time
 from pathlib import Path
 
@@ -18,6 +21,7 @@ import torch
 from torch import nn
 
 from guidewire.data.dataset import GuidewireDataset
+from guidewire.encoders.crop import encode_images
 from guidewire.evaluation.probes import check_partitions, episode_interval, metrics
 from guidewire.nnunet.export import read_wire_marks
 from guidewire.geometry.extract import summarize
@@ -38,6 +42,7 @@ from guidewire.pipeline.features import (
     case_geometry_features,
     encode_crop_case,
     metadata_vector,
+    prepare_crops,
     transformer_inputs,
 )
 from guidewire.pipeline.latency import benchmark_decisions
@@ -108,7 +113,48 @@ def _cache_path(cache_dir, name):
     return cache_dir / name
 
 
-def extract_crop_features(cases, prepare, encoder, device, cache_file, *, crop_history=6):
+def crop_embeddings(cases, prepare, encoder, device, *, crop_history=6, workers=8, batch_cases=64):
+    """Yield (case, goal, latest, fallback, goal_inside) in case order, like ``encode_crop_case``.
+
+    ``workers`` threads localize and crop upcoming cases while the encoder
+    runs. One lock serializes all device filters and the encoder, because
+    they switch global cuDNN precision flags. Embeddings of ``batch_cases``
+    cases are downloaded together. The encoder still sees one image per
+    forward pass unless it is a batched ``CropEncoder``, so the features
+    match per-case extraction.
+    """
+    if workers < 1 or batch_cases < 1:
+        raise ValueError("workers and batch_cases must be positive")
+    lock = threading.Lock()
+    pending, rows = deque(), []
+    upcoming = iter(cases)
+
+    def flush():
+        images = torch.stack([crop for case, (goal, latest, box, fallback) in rows for crop in (goal, latest)])
+        with lock:
+            features = encode_images(encoder, images, device).cpu().numpy()
+        for (case, (_, _, box, fallback)), pair in zip(rows, features.reshape(len(rows), 2, -1)):
+            x, y = case["goal_xy"]
+            yield case, pair[0], pair[1], fallback, box[0] <= x < box[2] and box[1] <= y < box[3]
+        rows.clear()
+
+    with ThreadPoolExecutor(workers, thread_name_prefix="crops") as pool:
+        while True:
+            while len(pending) < 2 * batch_cases:
+                case = next(upcoming, None)
+                if case is None:
+                    break
+                pending.append((case, pool.submit(prepare_crops, case, prepare, crop_history, lock=lock)))
+            if not pending:
+                break
+            case, task = pending.popleft()
+            rows.append((case, task.result()))
+            if len(rows) == batch_cases or not pending:
+                yield from flush()
+
+
+def extract_crop_features(cases, prepare, encoder, device, cache_file, *, crop_history=6,
+                          workers=8, batch_cases=64):
     expected = np.asarray([str(case["case_id"]) for case in cases])
     if cache_file.is_file():
         payload = np.load(cache_file, allow_pickle=False)
@@ -119,10 +165,9 @@ def extract_crop_features(cases, prepare, encoder, device, cache_file, *, crop_h
     goals, latests, labels, episodes, case_ids, metadata = [], [], [], [], [], []
     fallbacks, goals_inside = [], []
     start = time.perf_counter()
-    for case in cases:
-        goal, latest, fallback, inside = encode_crop_case(
-            case, prepare, encoder, device, crop_history=crop_history, diagnostics=True
-        )
+    for case, goal, latest, fallback, inside in crop_embeddings(
+            cases, prepare, encoder, device, crop_history=crop_history,
+            workers=workers, batch_cases=batch_cases):
         fallbacks.append(fallback)
         goals_inside.append(inside)
         goals.append(goal)

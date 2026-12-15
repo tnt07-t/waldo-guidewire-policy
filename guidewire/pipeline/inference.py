@@ -14,7 +14,7 @@ import torch
 
 from guidewire.data import wire_localization as wire
 from guidewire.data.image_filters import torch_ops
-from guidewire.encoders.vit import DINOv2Encoder
+from guidewire.encoders.crop import encode_pair
 from guidewire.geometry import fields
 from guidewire.geometry.descriptors import GOAL_FACTOR, frame_series
 from guidewire.geometry.model import route_features
@@ -123,7 +123,12 @@ def _wire_inputs(case, prepare, encoded, crop_history, codes, crests, responses,
                 return prepare.prepare_image(image.crop(box))["tensor"]
 
         images = [case["goal"], case["history"][-1]]
-        crops = trace.run("crop", lambda: tuple(pool.map(resize, images)))
+        if prepare.resize_device is None:
+            crops = trace.run("crop", lambda: tuple(pool.map(resize, images)))
+        else:
+            # Only the main thread touches CUDA: it resizes these uint8 crops in _encode.
+            crops = trace.run("crop", prepare.crop_pixels, images, box,
+                              pin=prepare.resize_device.type == "cuda")
     history_masks = [task.result() for task in masks] + [newest]
     pixels = [np.divmod(np.flatnonzero(mask), mask.shape[1]) for mask in history_masks]
     return detection, heading, history_masks, pixels, crops, box, fallback
@@ -163,14 +168,12 @@ class Inference:
         return self.levels[levels.long()][:, None], ignore
 
     def _encode(self, crops):
-        goal, latest = crops
-        if isinstance(self.encoder, DINOv2Encoder):
-            pair = self.encoder.encode_latest(goal, latest)
-            return pair["history_features"][0].to(self.device), pair["goal_features"].to(self.device)
-        # Preserve each batch-one convolution and keep the embeddings resident.
-        goal = self.encoder(goal.unsqueeze(0).to(self.device))[0]
-        latest = self.encoder(latest.unsqueeze(0).to(self.device))[0]
-        return latest, goal
+        """(embeddings (latest, goal) on the device, prepared crops). Keeps the embeddings resident."""
+        if self.prepare.resize_device is not None:
+            crops = tuple(self.prepare.prepare_pixels(
+                crops.to(self.prepare.resize_device, non_blocking=True)))
+        goal, latest = encode_pair(self.encoder, *crops, self.device)
+        return (latest, goal), crops
 
     def _start(self, case, trace):
         history = case["history"]
@@ -261,7 +264,7 @@ class Inference:
                 route_response = trace.run("route_download", lambda: route_response[0, 0].cpu().numpy())
         route = self.pool.submit(trace.run, "route_search", geometry_from_response, case["goal_xy"],
                                  detection, route_mask, route_response, heading)
-        embeddings = () if crops is None else trace.run("encoder", self._encode, crops)
+        embeddings, crops = ((), None) if crops is None else trace.run("encoder", self._encode, crops)
         recurring = np.stack([np.zeros_like(masks[0]), *masks])
         maps = trace.run("mask_upload", lambda: torch.from_numpy(recurring).to(self.device).float())
         series = trace.run("series", frame_series, maps, roadmap, recurring, trace.join("goal", field),
