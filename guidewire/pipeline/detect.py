@@ -114,15 +114,70 @@ def _detection(detector, mask, *, flags=()):
     )
 
 
-def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device="cpu"):
-    """Strongest recurring thin piece on the newest history frame."""
+# (device, static mask copy, gray frames, ``_piece_stages`` result) of the latest history.
+_LAST_PIECES = None
+
+
+def _same_mask(first, second):
+    if first is None or second is None:
+        return first is None and second is None
+    return np.array_equal(first, second)
+
+
+def _history_pieces(history, static_mask, device):
+    """``wire._piece_stages`` of the history's thin pieces, reused for identical inputs.
+
+    Callers ask for the detection and the history masks of one case in
+    turn; both come from the same stages. The reuse is keyed on the frame
+    contents, so an edited or different frame always recomputes.
+    """
+    global _LAST_PIECES
+    grays = [wire.gray_array(image) for image in history]
+    last = _LAST_PIECES
+    if (last is not None and last[0] == str(device) and _same_mask(last[1], static_mask)
+            and len(last[2]) == len(grays) and all(map(np.array_equal, last[2], grays))):
+        return last[3]
+    ignores = [wire.ignore_mask(gray, static=static_mask, margin=wire._effective_margin(gray.shape))
+               for gray in grays]
+    result = wire._piece_stages(grays, ignores, device=device, faint=False)
+    copy = None if static_mask is None else np.array(static_mask, copy=True)
+    _LAST_PIECES = (str(device), copy, grays, result)
+    return result
+
+
+def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device="cpu", impl="fast"):
+    """Strongest recurring thin piece on the newest history frame.
+
+    ``impl="reference"`` runs the original ``select_wire`` path, which picks
+    the same piece and tip: ranking by the same raster-order totals and the
+    same ``piece_ends``.
+    """
+    if impl == "reference":
+        return _reference_detection(history, depth_relative_mm, static_mask=static_mask, device=device)
+    if impl != "fast":
+        raise ValueError("impl must be 'fast' or 'reference'")
+    stages, pixels, recurs = _history_pieces(history, static_mask, device)
+    newest = stages[-1]["response"]
+    mask = wire._strongest_piece(newest.shape, pixels[-1], recurs[-1], newest)
+    if not mask.any():
+        return _detection("heuristic", mask, flags=("No thin wire candidate",))
+    height, width = mask.shape
+    ends = wire.piece_ends(mask)
+    tip = ends[int(np.argmax([min(x, y, width - 1 - x, height - 1 - y) for x, y in ends]))]
+    tip = (int(tip[0]), int(tip[1]))
+    centroid = mask_centroid(mask)
+    resolved, missing, fallback = resolve_missing_tip(tip, centroid, mask.shape)
+    return Detection("heuristic", mask, tip, centroid, resolved, missing, fallback, "border", ())
+
+
+def _reference_detection(history, depth_relative_mm, *, static_mask=None, device="cpu"):
     grays, ignores = [], []
     for image in history:
         gray = wire.gray_array(image)
         margin = wire._effective_margin(gray.shape)
         ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
         grays.append(gray)
-    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
+    stages = wire.batched_stages(grays, ignores, device=device, faint=False, impl="scipy")
     chosen = wire.select_wire(stages, depth_relative_mm)
     flags = () if chosen["tip"] is not None else ("No thin wire candidate",)
     detection = _detection("heuristic", chosen["wire"], flags=flags)
@@ -145,15 +200,28 @@ def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device=
     return detection
 
 
-def heuristic_history_masks(history, *, static_mask=None, device="cpu"):
-    """One strongest recurring or thin piece per history frame, native resolution."""
+def heuristic_history_masks(history, *, static_mask=None, device="cpu", impl="fast"):
+    """One strongest recurring or thin piece per history frame, native resolution.
+
+    ``impl="reference"`` relabels each stage mask and ranks with ``rank_pieces``.
+    """
+    if impl == "fast":
+        stages, pixels, recurs = _history_pieces(history, static_mask, device)
+        masks = []
+        for stage, found, keep in zip(stages, pixels, recurs):
+            if not keep.any():
+                keep = np.bincount(found[2]) > 0
+            masks.append(wire._strongest_piece(stage["thin"].shape, found, keep, stage["response"]))
+        return masks
+    if impl != "reference":
+        raise ValueError("impl must be 'fast' or 'reference'")
     grays, ignores = [], []
     for image in history:
         gray = wire.gray_array(image)
         margin = wire._effective_margin(gray.shape)
         ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
         grays.append(gray)
-    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
+    stages = wire.batched_stages(grays, ignores, device=device, faint=False, impl="scipy")
     masks = []
     for stage in stages:
         source = stage["recurring"] if stage["recurring"].any() else stage["thin"]

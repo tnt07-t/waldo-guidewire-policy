@@ -9,20 +9,23 @@ midpoint (falling back to the frame center if no recurring piece is found).
 ``localize_wire_crop`` runs the dense pixel math of all history frames as one
 PyTorch batch (``batched_stages``), so it can use the GPU: refilling ignored
 pixels, the blur, the top-hat, its 99.9th percentile, the hysteresis
-thresholds and the recurrence dilation. It mirrors the scipy.ndimage
-arithmetic of the numpy functions here, which stay as the reference
-(tests/test_wire_localization.py). Connected pieces, their shapes and the
-geodesics of the chosen piece stay on the CPU with scipy.
+thresholds and the ridge distances that measure piece widths
+(``code_crests``). It mirrors the scipy.ndimage arithmetic of the numpy
+functions here, which stay as the reference (tests/test_wire_localization.py).
+Connected pieces are labelled once per frame on the CPU, and geodesics run
+scipy's Dijkstra on the chosen piece's pixel graph.
 """
 
 import heapq
 import math
 
 import numpy as np
-from scipy import ndimage
+from scipy import ndimage, sparse
+from scipy.sparse import csgraph
 import torch
 import torch.nn.functional as F
 
+from guidewire.data import crest_kernels
 from guidewire.data.image_filters import torch_ops
 
 
@@ -56,6 +59,8 @@ RELATIVE_WIRE = {
     "recur_radius": 8,
     "min_support": 1,
 }
+CREST_REACH = WIRE_WINDOW // 2 + 1
+CREST_UNKNOWN = 255
 EIGHT = np.ones((3, 3), dtype=bool)
 NEIGHBOURS = tuple(
     (dy, dx, math.hypot(dy, dx))
@@ -340,13 +345,59 @@ def keep_recurring(masks, *, radius, min_support):
     return out
 
 
-def geodesic_distance(region, sources):
-    """Shortest path length inside ``region`` from any ``sources`` pixel; inf if unreachable."""
+def region_graph(region):
+    """(ys, xs, graph): ``region``'s pixels in raster order and its 8-neighbour steps between them."""
+    region = np.asarray(region, dtype=bool)
+    ys, xs = np.nonzero(region)
+    if not len(ys):
+        return ys, xs, sparse.csr_matrix((0, 0))
+    top, left = int(ys[0]), int(xs.min())
+    # Node numbers on the bounding box, with a ring of -1 so no step leaves the array.
+    node = np.full((int(ys[-1]) - top + 3, int(xs.max()) - left + 3), -1, dtype=np.int64)
+    rows, cols = ys - top + 1, xs - left + 1
+    node[rows, cols] = np.arange(len(ys))
+    starts, ends, steps = [], [], []
+    for dy, dx, step in NEIGHBOURS:
+        end = node[rows + dy, cols + dx]
+        found = np.flatnonzero(end >= 0)
+        starts.append(found)
+        ends.append(end[found])
+        steps.append(np.full(len(found), step))
+    # Each (start, end) pair occurs once, so building the matrix sums nothing.
+    graph = sparse.csr_matrix(
+        (np.concatenate(steps), (np.concatenate(starts), np.concatenate(ends))),
+        shape=(len(ys), len(ys)),
+    )
+    return ys, xs, graph
+
+
+def geodesic_distance(region, sources, *, graph=None, impl="graph"):
+    """Shortest path length inside ``region`` from any ``sources`` pixel; inf if unreachable.
+
+    ``impl="graph"`` runs scipy's Dijkstra on ``region_graph(region)``, which
+    ``graph`` may supply to reuse it; ``impl="heap"`` is the original pure-Python
+    search. Both settle each pixel at the least left-to-right float64 sum of
+    1 and sqrt(2) steps over all paths, since adding a positive step never
+    lowers a sum or reorders two sums, so the maps are bitwise identical.
+    """
     region = np.asarray(region, dtype=bool)
     sources = np.asarray(sources, dtype=bool)
     if sources.shape != region.shape:
         raise ValueError("sources size must match the region")
     distance = np.full(region.shape, np.inf)
+    if impl == "heap":
+        return _geodesic_heap(region, sources, distance)
+    if impl != "graph":
+        raise ValueError("impl must be 'graph' or 'heap'")
+    ys, xs, graph = region_graph(region) if graph is None else graph
+    start = np.flatnonzero(sources[ys, xs])
+    if len(start):
+        distance[ys, xs] = csgraph.dijkstra(graph, indices=start, min_only=True)
+    return distance
+
+
+def _geodesic_heap(region, sources, distance):
+    """The original heap search of ``geodesic_distance``, writing into the all-inf ``distance``."""
     start = sources & region
     if not start.any():
         return distance
@@ -558,6 +609,187 @@ def _coded_pieces(code, **shape):
     return out
 
 
+def code_crests(codes, reach=CREST_REACH, *, impl="auto"):
+    """Squared ridge distances of threshold codes [N,K,H,W], as uint8 on their device.
+
+    This is the dense half of ``piece_shapes`` for every piece of ``codes > 0``
+    at once. A ridge pixel, one with no 8-neighbour farther from the
+    background, holds its squared Euclidean distance to the nearest
+    background pixel; every other pixel holds 0. The distance is searched in
+    a window of ``reach`` pixels each way, which holds the nearest background
+    pixel whenever the found one is nearer than ``reach + 1`` pixels. A piece
+    pixel that fails this holds ``CREST_UNKNOWN`` and ``_frame_pieces`` then
+    measures that frame with scipy's distance transform.
+
+    ``impl="triton"`` runs three fused CUDA kernels, ``impl="torch"`` the
+    reference per-offset passes; ``"auto"`` picks Triton when it can. Both are
+    integer arithmetic over the same window and agree exactly.
+    """
+    if impl == "auto":
+        impl = "triton" if crest_kernels.available(codes, reach) else "torch"
+    if impl == "triton":
+        return crest_kernels.code_crests(codes, reach, CREST_UNKNOWN)
+    if impl != "torch":
+        raise ValueError("impl must be 'auto', 'triton' or 'torch'")
+    far = 4 * (reach + 1) ** 2
+    piece = codes > 0
+    size = 2 * reach + 1
+    squares = [(offset - reach) ** 2 for offset in range(size)]
+    # Pixels beyond the frame are not background, as in scipy's transform.
+    background = F.pad(~piece, (0, 0, reach, reach))
+    height, width = piece.shape[-2:]
+    column = torch.full(piece.shape, far, dtype=torch.int16, device=codes.device)
+    for offset, square in enumerate(squares):
+        hit = background[..., offset:offset + height, :]
+        column = torch.where(hit, column.clamp_max(square), column)
+    column = F.pad(column, (reach, reach, 0, 0), value=far)
+    distance = torch.full(piece.shape, far, dtype=torch.int16, device=codes.device)
+    for offset, square in enumerate(squares):
+        distance = torch.minimum(distance, column[..., offset:offset + width] + square)
+    known = distance < (reach + 1) ** 2
+    depth = distance.float()
+    ridge = piece & (depth >= F.max_pool2d(depth, 3, stride=1, padding=1))
+    crest = torch.where(ridge, distance, torch.zeros_like(distance))
+    crest = torch.where(piece & ~known, torch.full_like(crest, CREST_UNKNOWN), crest)
+    return crest.to(torch.uint8)
+
+
+def _crest_pieces(code, crest, *, width_range, min_length, min_elongation):
+    """(mask, pixels) of ``_coded_pieces`` from the ``code_crests`` of ``code``; None if a distance is unknown.
+
+    One labelling serves the hysteresis and the shapes, and the pieces' sizes
+    and median ridge distances come from sorting their pixels, with no pass
+    over the frame per piece. ``pixels`` is ``(ys, xs, piece)``: the mask's
+    pixels in raster order and a number per pixel that tells its piece.
+    """
+    marked = code > 0
+    out = np.zeros(code.shape, dtype=bool)
+    # Pieces are numbered in raster order, which their bounding box keeps.
+    box = _bounds(marked)
+    if box is None:
+        return out, (np.zeros(0, dtype=np.intp),) * 2 + (np.zeros(0, dtype=np.int32),)
+    if 2 * (box[0].stop - box[0].start) * (box[1].stop - box[1].start) > marked.size:
+        labels, count = label_pieces(marked)
+    else:
+        labels = np.zeros(code.shape, dtype=np.int32)
+        labels[box], count = label_pieces(marked[box])
+    # Only piece pixels hold a crest, so an unknown one shows in the whole frame.
+    if (crest == CREST_UNKNOWN).any():
+        return None
+    labels_flat = labels.ravel()
+    strong = np.zeros(count + 1, dtype=bool)
+    strong[labels_flat[np.flatnonzero(code.ravel() >= 2)]] = True
+    # Only a piece that reaches the high level can be kept, so only those are measured.
+    flat = np.flatnonzero(marked)
+    piece = labels_flat[flat]
+    reaching = strong[piece]
+    flat, piece = flat[reaching], piece[reaching]
+    depth = crest.ravel()[flat]
+    pixels = np.bincount(piece, minlength=count + 1)
+    ridge = depth > 0
+    # Squared distances are below 256, so one sorted key orders the ridge pixels by piece, then distance.
+    key = np.sort(piece[ridge].astype(np.int64) << 8 | depth[ridge])
+    owner, depth = key >> 8, np.sqrt((key & 255).astype(np.float64))
+    crests = np.bincount(owner, minlength=count + 1)
+    first = np.cumsum(crests) - crests
+    found = crests > 0
+    # numpy's median: the middle ridge distance, or the mean of the middle two.
+    middle = (depth[(first + (crests - 1) // 2)[found]] + depth[(first + crests // 2)[found]]) / 2
+    width = np.ones(count + 1)
+    width[found] = np.maximum(2.0 * middle - 1.0, 1.0)
+    length = pixels / width
+    keep = (strong & (width_range[0] <= width) & (width <= width_range[1])
+            & (length >= min_length) & (length / width >= min_elongation))
+    keep[0] = False
+    chosen = keep[piece]
+    flat, piece = flat[chosen], piece[chosen]
+    out.ravel()[flat] = True
+    return out, (*np.divmod(flat, code.shape[1]), piece)
+
+
+def _frame_pieces(code, crest, **shape):
+    """(mask, pixels) of ``_coded_pieces(code, **shape)``, as ``_crest_pieces`` returns them.
+
+    Frames with a piece too wide for the crest search use the original
+    distance transform and label the selected mask instead.
+    """
+    result = _crest_pieces(code, crest, **shape)
+    if result is None:
+        mask = _coded_pieces(code, **shape)
+        labels = np.zeros(mask.shape, dtype=np.int32)
+        box = _bounds(mask)
+        if box is not None:
+            labels[box], _ = label_pieces(mask[box])
+        ys, xs = np.nonzero(mask)
+        result = mask, (ys, xs, labels[ys, xs])
+    return result
+
+
+def _dilated(mask, radius):
+    """``dilate(mask, radius)`` from a few shifted copies of the mask OR-ed together.
+
+    A shift by 1, 2, 4, ... pixels each way doubles the reach, so a radius of
+    8 takes four shifts along each axis. What a shift moves past the frame
+    edge is dropped, as the square of the dilation is clipped there.
+    """
+    out = np.array(mask, dtype=bool)
+    for axis in (0, 1):
+        left, step = radius, 1
+        while left > 0:
+            shift = min(step, left)
+            ahead = (slice(shift, None),) if axis == 0 else (slice(None), slice(shift, None))
+            behind = (slice(None, -shift),) if axis == 0 else (slice(None), slice(None, -shift))
+            out[ahead] |= out[behind]
+            out[behind] |= out[ahead]
+            left, step = left - shift, 2 * step
+    return out
+
+
+def _near(mask, radius):
+    """``dilate(mask, radius).ravel()``, dilating only the mask's bounding box grown by ``radius``.
+
+    Rows and columns outside that box are farther than ``radius`` from the
+    mask, so clipping the shifts there drops only False pixels.
+    """
+    out = np.zeros(mask.shape, dtype=bool)
+    box = _bounds(mask, max(radius, 0))
+    if box is not None:
+        out[box] = _dilated(mask[box], radius)
+    return out.ravel()
+
+
+def _support(pixels, nears, index, width):
+    """(sizes, support) per piece of frame ``index``'s ``pixels``.
+
+    ``support`` counts the other frames whose flat dilated mask in ``nears``
+    covers at least half of the piece.
+    """
+    ys, xs, piece = pixels
+    flat = ys * width + xs
+    sizes = np.bincount(piece)
+    support = np.zeros_like(sizes)
+    for other, near in enumerate(nears):
+        if other != index:
+            support += 2 * np.bincount(piece[near[flat]], minlength=len(sizes)) >= sizes
+    return sizes, support
+
+
+def _strongest_piece(shape, pixels, keep, response):
+    """Mask of the ``keep`` piece with the largest total ``response``; ties go to the first in raster order.
+
+    Like ``rank_pieces``, each piece's float64 total adds its pixels in
+    raster order, so the totals and the choice are the same.
+    """
+    ys, xs, piece = pixels
+    out = np.zeros(shape, dtype=bool)
+    if not keep.any():
+        return out
+    scores = np.bincount(piece, weights=response[ys, xs].astype(np.float64), minlength=len(keep))
+    best = int(np.argmax(np.where(keep, scores, -np.inf)))
+    out.ravel()[(ys * shape[1] + xs)[piece == best]] = True
+    return out
+
+
 def recurring_pieces(masks, *, radius, min_support, device="cpu"):
     """``keep_recurring`` with the dilation and the overlap lookups batched on ``device``."""
     labelled = [label_pieces(mask) for mask in masks]
@@ -598,26 +830,74 @@ def wire_codes(clean, ignore, options=None, *, faint=False):
         kinds.append(("faint", o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]))
     if WIRE_BLUR > 0:
         clean = torch_ops.gaussian(clean, WIRE_BLUR)
-    response = torch_ops.black_tophat(clean, WIRE_WINDOW)
-    response = torch.where(ignore, torch.zeros_like(response), response)
+    response = torch_ops.black_tophat(clean, WIRE_WINDOW).masked_fill_(ignore, 0.0)
     tops = torch_ops.masked_quantile(response, ~ignore, 0.999)
     # numpy compares a float32 frame with these levels rounded to float32.
     lows = [[max(kind[1] * top, o["min_contrast"] / 2) for kind in kinds] for top in tops]
     highs = [[max(kind[2] * top, o["min_contrast"]) for kind in kinds] for top in tops]
-    above = [
-        response >= torch.from_numpy(np.array(levels, dtype=np.float32)).to(clean.device)[:, :, None, None]
-        for levels in (lows, highs)
-    ]
-    return response, above[0].to(torch.uint8) + above[1].to(torch.uint8), kinds, o
+    # Both levels in one upload: [2, N, K, 1, 1].
+    levels = torch.from_numpy(np.array([lows, highs], dtype=np.float32)).to(clean.device)[..., None, None]
+    codes = (response >= levels[0]).to(torch.uint8) + (response >= levels[1]).to(torch.uint8)
+    return response, codes, kinds, o
 
 
-def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
+def _piece_stages(grays, ignores, options=None, *, device="cpu", faint=True):
+    """(stages, pixels, recurs): ``batched_stages``, the ``thin`` pixels and which pieces recur.
+
+    Per frame, ``pixels`` is ``(ys, xs, piece)`` of ``_frame_pieces`` and
+    ``recurs`` a boolean per piece number. The pieces come from the device's
+    ``code_crests``; recurrence counts piece pixels near the other frames'
+    windowed dilations, as ``recurring_pieces`` does over relabelled masks.
+    Pieces keep one number per connected component of the mask, so the same
+    pieces recur and the masks are identical.
+    """
+    device = torch.device(device)
+    with torch.inference_mode(), torch_ops.exact_float32():
+        gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
+        ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
+        clean = torch_ops.smooth_fill(gray, ignore)
+        response, codes, kinds, o = wire_codes(clean, ignore, options, faint=faint)
+        # Integer passes; off CUDA the CPU tensors serve every backend alike.
+        crests = code_crests(codes if codes.is_cuda else codes.cpu()).cpu().numpy()
+        codes = codes.cpu().numpy()
+        responses = response[:, 0].cpu().numpy()
+    stages, pixels = [], []
+    for frame, code, crest in zip(responses, codes, crests):
+        stage = {"response": frame}
+        for (name, _, _, length, elongation), marks, ridge in zip(kinds, code, crest):
+            stage[name], found = _frame_pieces(
+                marks, ridge, width_range=o["width_range"], min_length=length, min_elongation=elongation)
+            if name == "thin":
+                pixels.append(found)
+        stages.append(stage)
+    width = responses.shape[-1]
+    nears = [_near(stage["thin"], o["recur_radius"]) for stage in stages]
+    min_support = o["min_support"] if len(stages) > 1 else 0
+    recurs = []
+    for index, (stage, found) in enumerate(zip(stages, pixels)):
+        sizes, support = _support(found, nears, index, width)
+        keep = (sizes > 0) & (support >= min_support)
+        ys, xs, piece = found
+        recurring = np.zeros(stage["thin"].shape, dtype=bool)
+        recurring.ravel()[(ys * width + xs)[keep[piece]]] = True
+        stage["recurring"] = recurring
+        recurs.append(keep)
+    return stages, pixels, recurs
+
+
+def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True, impl="crest"):
     """``relative_stages`` of the cleaned ``grays``, with the dense pixel math batched on ``device``.
 
     ``grays`` are same-sized raw gray frames and ``ignores`` their ignore
     masks; the frames are cleaned here. ``faint=False`` skips the ``faint``
-    pieces, which do not affect ``thin`` or ``recurring``.
+    pieces, which do not affect ``thin`` or ``recurring``. ``impl="crest"``
+    measures pieces from ``code_crests`` (``_piece_stages``); ``impl="scipy"``
+    is the original per-piece distance transform and relabelling.
     """
+    if impl == "crest":
+        return _piece_stages(grays, ignores, options, device=device, faint=faint)[0]
+    if impl != "scipy":
+        raise ValueError("impl must be 'crest' or 'scipy'")
     device = torch.device(device)
     with torch.inference_mode(), torch_ops.exact_float32():
         gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
