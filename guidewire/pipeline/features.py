@@ -6,7 +6,7 @@ from guidewire.data.preprocessing import DINOv2Preprocessor
 from guidewire.data.wire_localization import localize_wire_crop
 from guidewire.encoders.vit import DINOv2Encoder
 from guidewire.geometry.descriptors import GOAL_FACTOR, case_geometry, frame_maps, frame_series
-from guidewire.geometry.fields import along_vessel
+from guidewire.geometry.fields import GoalField, coarse_cost
 from guidewire.geometry.model import route_features
 from guidewire.pipeline.detect import case_wire_masks, geometry_from_detection
 
@@ -97,7 +97,8 @@ def window_series(case, history_masks, *, static_mask=None, device="cpu"):
             [goal, *case["history"]], static_mask, device, wire_masks=masks
         )
         roadmap = vessel.amax(0)
-        field = along_vessel(roadmap, goal_xy[None], GOAL_FACTOR)[0]
+        # Searched only as far as the wire pixels need; equal to the full field's minima.
+        field = GoalField(coarse_cost(roadmap, GOAL_FACTOR), goal_xy, GOAL_FACTOR)
         series = frame_series(wire, roadmap, recurring, field, goal_xy,
                               case["depth_relative_mm"], case["history_offsets_s"])
         derived = route_features(torch.from_numpy(series).unsqueeze(0))[0].numpy()

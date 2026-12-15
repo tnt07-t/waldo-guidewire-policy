@@ -16,7 +16,7 @@ from guidewire.data import wire_localization as wire
 from guidewire.data.image_filters import torch_ops
 from guidewire.encoders.vit import DINOv2Encoder
 from guidewire.geometry import fields
-from guidewire.geometry.descriptors import GOAL_FACTOR, frame_series
+from guidewire.geometry.descriptors import GOAL_FACTOR, frame_series, wire_maps, wire_route
 from guidewire.geometry.model import route_features
 from guidewire.pipeline import _filters, _wire
 from guidewire.pipeline.detect import (
@@ -88,10 +88,11 @@ def reference(case, prepare, encoder, head, device, crop_history, timeline=None)
     return trace.run("head", _finish, head, features, geometry, detection, masks, box, fallback, crops)
 
 
-def _goal_field(cost, goal):
-    nodes = fields.coarse_node([goal], GOAL_FACTOR, cost.shape)
-    return fields.dijkstra(fields.grid_graph(cost, GOAL_FACTOR), directed=False,
-                           indices=nodes).reshape(cost.shape)
+def _goal_field(cost, goal, pixels):
+    """Search from the goal only as far as the series needs; ``frame_series`` reuses it."""
+    field = fields.GoalField(cost, goal, GOAL_FACTOR)
+    wire_route(field, pixels)
+    return field
 
 
 def _wire_inputs(case, prepare, encoded, crop_history, codes, crests, responses, pool, trace):
@@ -249,8 +250,9 @@ class Inference:
             peak = vessel[:, 0].amax(0)
             roadmap = torch.round(peak * 255).clamp(0, 255).to(torch.uint8).float() / 255
             cost = trace.run("cost_download", fields.coarse_cost, roadmap, GOAL_FACTOR)
-            field = self.pool.submit(trace.run, "goal_search", _goal_field, cost, case["goal_xy"])
             detection, heading, masks, pixels, crops, box, fallback = trace.join("wire", pieces)
+            # The bounded goal search needs the wire pixels.
+            field = self.pool.submit(trace.run, "goal_search", _goal_field, cost, case["goal_xy"], pixels)
             cleaned, route_mask = trace.join("route_cleanup", route_frame)
             route_response = None
             if not detection.missing_tip:
@@ -262,9 +264,8 @@ class Inference:
         route = self.pool.submit(trace.run, "route_search", geometry_from_response, case["goal_xy"],
                                  detection, route_mask, route_response, heading)
         embeddings = () if crops is None else trace.run("encoder", self._encode, crops)
-        recurring = np.stack([np.zeros_like(masks[0]), *masks])
-        maps = trace.run("mask_upload", lambda: torch.from_numpy(recurring).to(self.device).float())
-        series = trace.run("series", frame_series, maps, roadmap, recurring, trace.join("goal", field),
+        maps = trace.run("mask_upload", wire_maps, pixels, masks[0].shape, self.device)
+        series = trace.run("series", frame_series, maps, roadmap, None, trace.join("goal", field),
                            np.asarray(case["goal_xy"], dtype=np.float64), case["depth_relative_mm"],
                            case["history_offsets_s"], pixels=pixels)
         derived = route_features(torch.from_numpy(series)[None])[0].numpy()
