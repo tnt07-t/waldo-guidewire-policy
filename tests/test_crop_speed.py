@@ -31,7 +31,8 @@ def noise(mode, size, seed):
 
 def pixels_of(image):
     array = np.asarray(image)
-    return torch.from_numpy(np.ascontiguousarray(array[None] if array.ndim == 2 else array.transpose(2, 0, 1)))
+    # A writable copy: Pillow's buffer is read-only.
+    return torch.from_numpy(np.array(array[None] if array.ndim == 2 else array.transpose(2, 0, 1), order="C"))
 
 
 def fixture(n, size=(128, 96)):

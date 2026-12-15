@@ -14,6 +14,8 @@ from PIL import Image
 import torch
 import torch.nn.functional as F
 
+from guidewire.data.pillow_resize import _horizontal_first
+
 
 CHECKPOINT = "vit_small_patch14_dinov2.lvd142m"
 # Checkpoint config: https://huggingface.co/timm/vit_small_patch14_dinov2.lvd142m/blob/main/config.json
@@ -168,8 +170,8 @@ def pil_bicubic_resize(pixels, size_hw):
     x = pixels.to(torch.float64)
     if (out_w, out_h) == (width, height):
         return x
-    # Pillow >= 10 runs the vertical pass first only when height shrinks much more than width.
-    horizontal_first = not (height - out_h > 0 and height - out_h > (width - out_w) * 2)
+    # Pillow's pass order depends on its version; ``pillow_resize`` holds the rule.
+    horizontal_first = _horizontal_first(width, height, out_w, out_h)
 
     def horizontal(x):
         if out_w == width:

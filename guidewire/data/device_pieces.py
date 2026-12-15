@@ -35,8 +35,12 @@ def _cupy_label(mask):
     import cupy
     from cupyx.scipy import ndimage as cupy_ndimage
 
-    with cupy.cuda.Device(mask.device.index), \
-            cupy.cuda.ExternalStream(torch.cuda.current_stream(mask.device).cuda_stream):
+    stream = torch.cuda.current_stream(mask.device)
+    # Newer CuPy reads torch's stream through the CUDA stream protocol; older CuPy takes its pointer.
+    from_external = getattr(cupy.cuda.Stream, "from_external", None)
+    external = (from_external(stream) if from_external is not None and hasattr(stream, "__cuda_stream__")
+                else cupy.cuda.ExternalStream(stream.cuda_stream))
+    with cupy.cuda.Device(mask.device.index), external:
         labels, _count = cupy_ndimage.label(cupy.from_dlpack(mask.contiguous()),
                                             structure=cupy.asarray(_FRAME_STRUCTURE))
         return torch.from_dlpack(labels)

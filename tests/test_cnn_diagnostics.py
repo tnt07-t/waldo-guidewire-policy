@@ -31,6 +31,13 @@ from guidewire.diagnostics.cnn import (
 from guidewire.data.preprocessing import DINOv2Preprocessor, WirePreprocessor
 
 
+def flattened(image):
+    """The image's pixel values in raster order; ``getdata`` is deprecated from Pillow 12."""
+    if hasattr(image, "get_flattened_data"):
+        return list(image.get_flattened_data())
+    return list(image.getdata())
+
+
 class BrightnessEncoder(nn.Module):
     """Maps mean brightness into the first feature dim; rest zeros."""
 
@@ -66,7 +73,7 @@ class PassthroughPreprocessor:
 
     def prepare_image(self, image):
         rgb = image.convert("RGB")
-        pixels = torch.tensor(list(rgb.getdata()), dtype=torch.float32)
+        pixels = torch.tensor(flattened(rgb), dtype=torch.float32)
         pixels = pixels.reshape(rgb.height, rgb.width, 3).permute(2, 0, 1) / 255.0
         return {
             "tensor": pixels,
@@ -159,7 +166,7 @@ class DiagnosticsTests(unittest.TestCase):
             # Replacement uses the same helper for marker and controls.
             marker = red_marker_mask_from_rgb(goal)
             edited = replace_masked_rgb(goal, marker)
-            self.assertNotEqual(list(goal.getdata())[8 * 64 + 8], list(edited.getdata())[8 * 64 + 8])
+            self.assertNotEqual(flattened(goal)[8 * 64 + 8], flattened(edited)[8 * 64 + 8])
 
     def test_content_padding_excluded_from_occlusion_grid(self):
         encoder = BrightnessEncoder().eval()
