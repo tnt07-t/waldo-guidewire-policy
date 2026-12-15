@@ -2,6 +2,7 @@
 
 import contextlib
 import io
+import json
 import math
 import os
 from pathlib import Path
@@ -130,8 +131,9 @@ class AlongVesselTests(unittest.TestCase):
             expected = dijkstra(grid_graph(cost, factor), directed=False,
                                 indices=coarse_node(points, factor, cost.shape))
             with self.subTest(height=height, width=width, factor=factor):
-                self.assertTrue(np.array_equal(along_vessel(roadmap, points, factor),
-                                               expected.reshape(3, *cost.shape)))
+                # The device search adds a path's edge costs in another order than Dijkstra.
+                np.testing.assert_allclose(along_vessel(roadmap, points, factor),
+                                           expected.reshape(3, *cost.shape), rtol=1e-9, atol=1e-6)
 
 
 class SeriesTests(unittest.TestCase):
@@ -364,6 +366,34 @@ class CommandTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()) as out:
             geometry_command(["arms"])
         self.assertIn("hybrid_vessel", out.getvalue())
+
+    def test_train_scores_test_partition_only_on_request(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = Path(directory) / "cache"
+            cache.mkdir()
+            for seed, (name, n) in enumerate((("train", 12), ("validation", 8), ("test", 6))):
+                visual, geometry, pair, positions, series = model_inputs(n=n, seed=seed)
+                torch.save(dict(visual=visual, geometry=geometry, pair=pair.half(), positions=positions,
+                                series=series, label=torch.arange(n) % 2), cache / (name + ".pt"))
+            argv = ["train", "--cache-dir", str(cache), "--arms", "series_probe", "geometry",
+                    "--seeds", "2", "--epochs", "2", "--patience", "2", "--device", "cpu"]
+            with contextlib.redirect_stdout(io.StringIO()):
+                geometry_command(argv + ["--output-dir", str(Path(directory) / "plain")])
+                geometry_command(argv + ["--output-dir", str(Path(directory) / "scored"), "--evaluate-test"])
+            plain = json.loads((Path(directory) / "plain" / "results.json").read_text())
+            scored = json.loads((Path(directory) / "scored" / "results.json").read_text())
+            self.assertNotIn("test", plain["results"]["series_probe"])
+            self.assertNotIn("test", plain["results"]["geometry"]["seeds"][0])
+            self.assertEqual(scored["test_cases"], 6)
+            self.assertEqual(scored["results"]["series_probe"]["test"]["n"], 6)
+            for run in scored["results"]["geometry"]["seeds"]:
+                self.assertEqual(sum(run["test"]["prediction_counts"].values()), 6)
+            # Test scoring must not change what was trained or selected.
+            for before, after in zip(plain["results"]["geometry"]["seeds"], scored["results"]["geometry"]["seeds"]):
+                self.assertEqual(before["validation"], after["validation"])
+            summary = (Path(directory) / "scored" / "summary.md").read_text()
+            self.assertIn("## Held-out test", summary)
+            self.assertNotIn("## Held-out test", (Path(directory) / "plain" / "summary.md").read_text())
 
 
 if __name__ == "__main__":

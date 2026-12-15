@@ -8,6 +8,8 @@ This project predicts the next operator action, ADVANCE or RETRACT, at a short-h
 Code: <https://github.com/tnt07-t/waldo-guidewire-policy>.  
 Project Waldo: <https://projectwaldo.ai/>.
 
+**[Run Base38, the final model](#run-base38)** after completing the [Perlmutter setup](#reproduce-the-main-runs).
+
 ## Task
 
 Project Waldo is building an agent for the first step of an angioplasty: steering a guidewire through the coronary arteries to a blockage. The agent drives a Corindus CorPath GRX catheter robot on a Mentice simulator. The live view is an X-ray. The guidewire is a thin dark curve, about 3–4 pixels wide, and the only actions are advance and retract.
@@ -20,7 +22,9 @@ Training and latency measurement used Perlmutter A100s. The recorded heuristic l
 
 ## Method
 
-The main model is heuristic crop plus geometry. A rule-based detector finds the wire, places a crop around the goal and the latest frame, and a frozen ResNet-18 encodes those two crops. Geometry describes the tip, the wire, the vessel route toward the goal, and how that relation changes across the six frames. Depth and time enter the same classifier.
+**Base38** is Model C, the six-frame numeric baseline. It uses the heuristic wire detector and the original latest-frame vessel route. The classifier receives 15 tip, centroid and route measurements, 11 history summaries, six relative depths and six time offsets. A 64-unit hidden layer with ReLU and dropout feeds two action scores. The X-rays supply geometry directly, so the model needs no image encoder weights.
+
+The crop comparison adds image embeddings. A rule-based detector finds the wire, places a crop around the goal and the latest frame, and a frozen ResNet-18 encodes those two crops. Geometry describes the tip, the wire, the vessel route toward the goal, and how that relation changes across the six frames. Depth and time enter the same classifier.
 
 ```text
 six history frames -> wire masks and crop location
@@ -41,6 +45,8 @@ Earlier image-only heads, including frozen ResNet and DINOv2 classifiers and sho
 
 | Model | Validation balanced accuracy | Notes |
 |---|---:|---|
+| **Base38** | **68.22% on split 0** | Three-seed mean accuracy 68.75%, RETRACT recall 64.71%, ADVANCE recall 71.74%. |
+| **Base38** | **69.19% on split 1** | Three-seed mean accuracy 68.49%, RETRACT recall 79.41%, ADVANCE recall 58.97%. |
 | Heuristic crop + geometry | 70.16% on split 0 | Mean of three seeds. RETRACT recall 82.35%, ADVANCE recall 57.97%, overall accuracy 68.33%. |
 | Heuristic crop + geometry | 59.59% on split 1 | Same setup. The split 0 score did not repeat. |
 | Crop only | 64.92% on split 0 | Same comparison, without the geometry features. |
@@ -52,7 +58,7 @@ Earlier image-only heads, including frozen ResNet and DINOv2 classifiers and sho
 
 A later cached rerun of heuristic crop + geometry scored 72.36% mean balanced accuracy on split 0. The cache provenance for that rerun is unresolved.
 
-On one A100, the current heuristic path took 98.30 ms median and 108.04 ms p95 per decision. That timing starts from decoded frames and uses a newly initialized head. The trained geometry vote took about 1.5 seconds median from decoded frames on splits 1–4, and about 2.4–2.8 seconds when image reading was included.
+On one A100, the earlier heuristic crop + geometry path took 98.30 ms median and 108.04 ms p95 per decision. That timing starts from decoded frames and uses a newly initialized head. The trained geometry vote took about 1.5 seconds median from decoded frames on splits 1–4, and about 2.4–2.8 seconds when image reading was included.
 
 The split 0 crop-and-geometry score is above the 62% always-advance accuracy floor and below Astra’s 82%. The same model is much faster than Astra’s 3–4 second decision time. Split 1 and the five-fold geometry check show that the higher single-split scores are not yet stable across episodes.
 
@@ -72,7 +78,7 @@ Episode-grouped folds were added because validation cases can overlap across the
 
 nnU-Net reached 0.810 mean Dice and 0.972 mean clDice on six wire-segmentation images. The matched action run scored 59.93%. Mask quality on those images did not produce a better ADVANCE/RETRACT model, so steering kept the heuristic detector.
 
-Decision time was measured on the full path, from frames to the action. The first crop-and-geometry timers took several seconds because cleanup and wire extraction ran more than once. The current path shares that work and overlaps CPU stages with GPU filtering. The 98 ms figure is the latency of that path.
+Decision time was measured on the full path, from frames to the action. The first crop-and-geometry timers took several seconds because cleanup and wire extraction ran more than once. That version shares that work and overlaps CPU stages with GPU filtering. The 98 ms figure is the latency of that path.
 
 ## Reproduce the main runs
 
@@ -110,6 +116,20 @@ cp -a /global/cfs/cdirs/m4999/studentdata/shorthorizon2 "$PSCRATCH/CS5470_FinalP
 
 Skip that copy when `$DATA_DIR` already exists.
 
+### Run Base38
+
+From the repository root in the GPU shell, run one split at a time.
+
+```sh
+bash scripts/base38.sh 0
+# Repeat on the second supplied split if needed
+bash scripts/base38.sh 1
+```
+
+Each invocation trains seeds 0, 1 and 2 with six frames, heuristic detection and `--crop-encoder none`. Validation balanced accuracy selects the checkpoint. The script times that trained model on up to 16 decoded validation cases and leaves the test partition untouched.
+
+The script prints a fresh `$PSCRATCH/base38-split<split>-<id>/results` directory. Open `summary.md` for scores and latency. In `metrics.json`, check `arms.heuristic_geometry_metadata.linear_inputs` is 38 and `timing.heuristic_geometry_metadata.cached_prediction_mismatches` is zero. The selected weights are in `base38.pt` and the ADVANCE probabilities in validation order are in `base38-validation-probability.npy`. See [timing a saved checkpoint](docs/LATENCY.md) to rerun inference.
+
 ### Heuristic crop and geometry
 
 This trains the crop-and-geometry model and the two geometry transformers on one split.
@@ -125,10 +145,10 @@ python -m guidewire.pipeline \
 
 Use `--split-position 1` and a matching cache directory for split 1. Leave out `--geometry-transformer` to train only the crop-and-geometry model. Scores are in `summary.md` and `metrics.json`. Report each class recall as the mean of the three seed recalls in `metrics.json`.
 
-`--benchmark` times the crop-and-geometry path on up to 16 validation cases. To time the current path without training:
+`--benchmark` times the crop-and-geometry path on up to 16 validation cases. To profile the crop comparison with a fresh head on one A100:
 
 ```sh
-python -m guidewire.pipeline.latency --split-position 0
+python -m guidewire.pipeline.profile_latency --split-position 0 --fresh-head
 ```
 
 ### Geometry transformers
@@ -205,7 +225,7 @@ The dataset stays on Perlmutter. Shared files may include aggregate scores only.
 ## Repository
 
 ```text
-guidewire/pipeline/     crop + geometry, geometry vote, five-fold check, latency
+guidewire/pipeline/     Base38, crop + geometry, geometry vote, five-fold check, latency
 guidewire/geometry/     patch geometry and transformer training
 guidewire/nnunet/       wire segmentation
 guidewire/data/         case reader and crop preparation

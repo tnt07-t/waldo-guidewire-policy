@@ -11,7 +11,7 @@ from scipy import ndimage
 import torch
 
 from guidewire.data.wire_localization import (
-    CREST_UNKNOWN, CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, RELATIVE_WIRE, _coded_pieces, _effective_margin,
+    CREST_UNKNOWN, CROP_SIZE, CURSOR, EDGE_MARGIN, NEIGHBOURS, RELATIVE_WIRE, _coded_pieces, _effective_margin, _frame_pieces,
     _dilated, _piece_pixels, dilate, strongest_piece,
     batched_stages, chosen_crop_box, clamped_crop_box, code_crests, end_distances, wire_crop_box,
     clean_frame, cursor_mask, geodesic_distance, gray_array, ignore_mask, keep_recurring,
@@ -311,7 +311,7 @@ class WireLocalizationTests(unittest.TestCase):
             crest = code_crests(torch.from_numpy(code)[None, None])[0, 0].numpy()
             fallbacks += int((crest == CREST_UNKNOWN).any())
             with self.subTest(trial=trial):
-                self.assertTrue(np.array_equal(_coded_pieces(code, crest, **shape), _coded_pieces(code, **shape)))
+                self.assertTrue(np.array_equal(_frame_pieces(code, crest, **shape)[0], _coded_pieces(code, **shape)))
         # Both the sorted-pixel path and the scipy fallback ran.
         self.assertTrue(0 < fallbacks < 40)
 

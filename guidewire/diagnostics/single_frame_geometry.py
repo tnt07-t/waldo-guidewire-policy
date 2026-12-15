@@ -7,7 +7,7 @@ from functools import lru_cache
 
 import numpy as np
 from scipy.sparse import csr_matrix
-from scipy.sparse.csgraph import dijkstra
+from scipy.sparse.csgraph import connected_components, dijkstra
 from scipy.spatial import cKDTree
 import torch
 
@@ -22,6 +22,14 @@ VESSEL_MIN = 0.20
 VESSEL_STRONG = 0.35
 SNAP_LIMIT = 12
 DIRECTION_WINDOW = 24
+# Bounded searches with a uniqueness certificate. False restores the original full searches.
+FAST_ROUTE = True
+# First Dijkstra limit in straight tip-to-goal costs. A heuristic only; results never depend on it.
+FIRST_LIMIT = 3.0
+LIMITED_TRIES = 3
+# Forward neighbours in ascending flat-id order.
+_SLOTS = ((0, 1), (1, -1), (1, 0), (1, 1))
+_STEPS = {}
 
 
 @dataclass
@@ -95,31 +103,70 @@ def _wire_geometry(clean, ignore, margin, flags, *, trace=False):
     return selected, tip, None
 
 
-def _cells(array, combine):
-    """``combine`` (a binary ufunc) over the GRID_STEP squares of [H, W] ``array``, short edge squares included."""
-    rows = array[::GRID_STEP].copy()
-    for offset in range(1, GRID_STEP):
-        part = array[offset::GRID_STEP]
-        combine(rows[:len(part)], part, out=rows[:len(part)])
-    cells = rows[:, ::GRID_STEP].copy()
-    for offset in range(1, GRID_STEP):
-        part = rows[:, offset::GRID_STEP]
-        combine(cells[:, :part.shape[1]], part, out=cells[:, :part.shape[1]])
-    return cells
-
-
 def _route_grid(response, ignore):
+    if not FAST_ROUTE:
+        return _route_grid_reference(response, ignore)
+    strength = _block_reduce(np.asarray(response), np.maximum)
+    blocked = _block_reduce(np.asarray(ignore, dtype=bool), np.logical_or)
+    return strength, blocked, _grid_centers(tuple(np.shape(response)))
+
+
+def _route_grid_reference(response, ignore):
     rows = np.arange(0, response.shape[0], GRID_STEP)
     cols = np.arange(0, response.shape[1], GRID_STEP)
-    strength = _cells(response, np.maximum)
-    blocked = _cells(ignore, np.logical_or)
+    strength = np.maximum.reduceat(np.maximum.reduceat(response, rows, axis=0), cols, axis=1)
+    blocked = np.logical_or.reduceat(np.logical_or.reduceat(ignore, rows, axis=0), cols, axis=1)
     center_y = (rows + np.minimum(rows + GRID_STEP - 1, response.shape[0] - 1)) / 2
     center_x = (cols + np.minimum(cols + GRID_STEP - 1, response.shape[1] - 1)) / 2
     xx, yy = np.meshgrid(center_x, center_y)
     return strength, blocked, np.stack((xx, yy), axis=-1)
 
 
+def _block_reduce(values, ufunc):
+    """``ufunc.reduceat`` over GRID_STEP rows, then columns, with the same pairing order."""
+    for axis in (0, 1):
+        view = np.moveaxis(values, axis, 0)
+        out = view[::GRID_STEP].copy()
+        for offset in range(1, GRID_STEP):
+            part = view[offset::GRID_STEP]
+            ufunc(out[:len(part)], part, out=out[:len(part)])
+        values = np.moveaxis(out, 0, axis)
+    return np.ascontiguousarray(values)
+
+
+@lru_cache(maxsize=8)
+def _grid_centers(shape):
+    rows = np.arange(0, shape[0], GRID_STEP)
+    cols = np.arange(0, shape[1], GRID_STEP)
+    center_y = (rows + np.minimum(rows + GRID_STEP - 1, shape[0] - 1)) / 2
+    center_x = (cols + np.minimum(cols + GRID_STEP - 1, shape[1] - 1)) / 2
+    xx, yy = np.meshgrid(center_x, center_y)
+    centers = np.stack((xx, yy), axis=-1)
+    centers.flags.writeable = False
+    return centers
+
+
 def _snap(point, nodes, centers):
+    if not FAST_ROUTE:
+        return _snap_reference(point, nodes, centers)
+    # Every cell within SNAP_LIMIT lies in this window, kept in flat-id order, so argmin
+    # sees the same nearest cells in the same order as the full search.
+    reach = SNAP_LIMIT + GRID_STEP
+    x, y = point
+    ys, xs = centers[:, 0, 1], centers[0, :, 0]
+    top, bottom = np.searchsorted(ys, y - reach), np.searchsorted(ys, y + reach, side="right")
+    left, right = np.searchsorted(xs, x - reach), np.searchsorted(xs, x + reach, side="right")
+    window = np.flatnonzero(nodes[top:bottom, left:right])
+    if not len(window):
+        return None
+    span = right - left
+    eligible = (top + window // span) * nodes.shape[1] + left + window % span
+    distance = np.linalg.norm(centers.reshape(-1, 2)[eligible] - point, axis=1)
+    nearest = int(np.argmin(distance))
+    return int(eligible[nearest]) if distance[nearest] <= SNAP_LIMIT else None
+
+
+def _snap_reference(point, nodes, centers):
     eligible = np.flatnonzero(nodes)
     if not len(eligible):
         return None
@@ -128,8 +175,7 @@ def _snap(point, nodes, centers):
     return int(eligible[nearest]) if distance[nearest] <= SNAP_LIMIT else None
 
 
-def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
-    """Shortest supported route, with inverse Frangi response as cost per pixel."""
+def _route_edges(strength, nodes, blocked, centers):
     height, width = nodes.shape
     ids = np.arange(nodes.size).reshape(nodes.shape)
     starts, stops, costs = [], [], []
@@ -147,20 +193,162 @@ def _trace(strength, nodes, blocked, centers, source, target, *, bend=0):
         step = np.linalg.norm(centers[first][usable] - centers[second][usable], axis=1)
         mean_strength = (strength[first][usable] + strength[second][usable]) / 2
         costs.append(step / mean_strength)
-    if bend and source != target:
-        return _turn_path(centers.reshape(-1, 2), source, target, bend,
-                          np.concatenate(starts), np.concatenate(stops), np.concatenate(costs))
-    graph = csr_matrix(
-        (np.concatenate(costs), (np.concatenate(starts), np.concatenate(stops))),
-        shape=(nodes.size, nodes.size),
-    )
-    distances, previous = dijkstra(graph, directed=False, indices=source, return_predecessors=True)
-    if not np.isfinite(distances[target]):
-        return None
+    return np.concatenate(starts), np.concatenate(stops), np.concatenate(costs)
+
+
+def _route_graph(size, starts, stops, costs):
+    return csr_matrix((costs, (starts, stops)), shape=(size, size))
+
+
+def _path_ids(previous, source, target):
     path = [target]
     while path[-1] != source:
         path.append(int(previous[path[-1]]))
-    return centers.reshape(-1, 2)[path[::-1]]
+    return path[::-1]
+
+
+@lru_cache(maxsize=8)
+def _topology(shape):
+    """Neighbour slices, flat offsets and neighbour ids for the forward slots of one grid."""
+    height, width = shape
+    pairs = []
+    for dy, dx in _SLOTS:
+        left, right = max(0, -dx), width - max(0, dx)
+        pairs.append((np.s_[:height - dy, left:right], np.s_[dy:, left + dx:right + dx],
+                      np.s_[:height - dy, left + dx:right + dx], np.s_[dy:, left:right]))
+    offsets = np.array([dy * width + dx for dy, dx in _SLOTS], dtype=np.int32)
+    ids = np.arange(height * width, dtype=np.int32)[:, None] + offsets
+    ids.flags.writeable = False
+    return pairs, offsets, ids
+
+
+def _grid_steps(centers):
+    """Forward step lengths as ``_route_edges`` computes them, reused while ``centers`` repeat."""
+    cached = _STEPS.get(centers.shape)
+    if cached is not None and (cached[0] is centers or np.array_equal(cached[0], centers)):
+        return cached[1]
+    pairs = _topology(centers.shape[:2])[0]
+    steps = [np.linalg.norm(centers[first] - centers[second], axis=-1)
+             for first, second, _, _ in pairs]
+    _STEPS[centers.shape] = (centers.copy() if centers.flags.writeable else centers, steps)
+    return steps
+
+
+class _RouteWeights:
+    """Edge costs of one strength grid, shared by the support and strong-support graphs.
+
+    Each cost uses the same elementwise expression and dtypes as ``_route_edges``, evaluated
+    on whole slices instead of gathered edges, so every edge weight is bitwise identical.
+    """
+
+    def __init__(self, strength, blocked, centers):
+        self.strength = strength
+        self.points = centers.reshape(-1, 2)
+        self.pairs, self.offsets, self.ids = _topology(blocked.shape)
+        height, width = blocked.shape
+        self.costs = np.full((height, width, len(_SLOTS)), np.inf)
+        self.open = np.zeros((height, width, len(_SLOTS)), dtype=bool)
+        steps = _grid_steps(centers)
+        with np.errstate(divide="ignore", invalid="ignore", over="ignore"):
+            for slot, ((dy, dx), (first, second, across, down)) in enumerate(zip(_SLOTS, self.pairs)):
+                mean_strength = (strength[first] + strength[second]) / 2
+                self.costs[first + (slot,)] = steps[slot] / mean_strength
+                self.open[first + (slot,)] = ~(blocked[across] & blocked[down]) if dy and dx else True
+
+    def graph(self, nodes):
+        """The ``_route_graph`` CSR for ``nodes``, assembled directly in sorted row order."""
+        usable = self.open.copy()
+        for slot, (first, second, _, _) in enumerate(self.pairs):
+            usable[first + (slot,)] &= nodes[first] & nodes[second]
+        usable = usable.reshape(-1, len(_SLOTS))
+        size = len(usable)
+        indptr = np.zeros(size + 1, dtype=np.int32)
+        indptr[1:] = np.cumsum(usable.sum(axis=1))
+        costs = self.costs.reshape(-1, len(_SLOTS))
+        graph = csr_matrix((costs[usable], self.ids[usable], indptr), shape=(size, size))
+        return graph, usable
+
+    def search(self, nodes, source, target):
+        """``(ids, True)``, ``(None, True)`` when unreachable, or ``(None, False)`` on a tie.
+
+        Float Dijkstra distances are order independent: d(v) is the minimum over all paths
+        of the left-to-right float sum, because ``fl(a + w)`` is monotone in ``a``. A search
+        bounded by ``limit`` reports exactly these values for every node it reaches. Any
+        Dijkstra run, including SciPy's full search, can only set predecessor u for v when
+        ``fl(d(u) + w(u, v)) == d(v)``. When each path cell has exactly one such neighbour,
+        every run must return this path, whatever its heap order or tie-breaking.
+        """
+        graph, usable = self.graph(nodes)
+        gap = float(np.linalg.norm(self.points[target] - self.points[source]))
+        ends = max(float(self.strength.flat[source]), float(self.strength.flat[target]))
+        limit = FIRST_LIMIT * (gap + GRID_STEP) / ends
+        for attempt in range(LIMITED_TRIES + 1):
+            bounded = attempt < LIMITED_TRIES and np.isfinite(limit)
+            distances, previous = dijkstra(graph, directed=False, indices=source,
+                                           return_predecessors=True,
+                                           limit=limit if bounded else np.inf)
+            if np.isfinite(distances[target]):
+                ids = _path_ids(previous, source, target)
+                return (ids, True) if self._unique(usable, distances, ids) else (None, False)
+            if not bounded:
+                return None, True
+            if attempt == 0:
+                _, labels = connected_components(graph, directed=False)
+                if labels[source] != labels[target]:
+                    return None, True
+            limit *= 2
+        return None, True
+
+    def _unique(self, usable, distances, ids):
+        cells = np.asarray(ids[1:], dtype=np.int64)
+        if not len(cells):
+            return True
+        costs = self.costs.reshape(-1, len(_SLOTS))
+        reached = distances[cells]
+        parents = np.zeros(len(cells), dtype=np.int64)
+        with np.errstate(invalid="ignore", over="ignore"):
+            for slot, offset in enumerate(self.offsets):
+                # Edge stored on this cell's row, towards cell + offset.
+                ok = usable[cells, slot]
+                other = np.where(ok, cells + offset, cells)
+                parents += ok & (distances[other] + costs[cells, slot] == reached)
+                # Edge stored on the row of cell - offset.
+                other = cells - offset
+                inside = other >= 0
+                other = np.where(inside, other, 0)
+                ok = inside & usable[other, slot]
+                parents += ok & (distances[other] + costs[other, slot] == reached)
+        return bool((parents == 1).all())
+
+
+def _trace(strength, nodes, blocked, centers, source, target, *, bend=0, weights=None):
+    """Shortest supported route, with inverse Frangi response as cost per pixel."""
+    return _traced(strength, nodes, blocked, centers, source, target, bend=bend,
+                   weights=weights)[0]
+
+
+def _traced(strength, nodes, blocked, centers, source, target, *, bend=0, weights=None):
+    """``(route, ids)`` where ``ids`` is set only when the path is certified unique."""
+    if bend and source != target:
+        edges = _route_edges(strength, nodes, blocked, centers)
+        return _turn_path(centers.reshape(-1, 2), source, target, bend, *edges), None
+    if FAST_ROUTE:
+        if weights is None:
+            weights = _RouteWeights(strength, blocked, centers)
+        ids, certain = weights.search(nodes, source, target)
+        if certain:
+            return (None, None) if ids is None else (centers.reshape(-1, 2)[ids], ids)
+    return _trace_reference(strength, nodes, blocked, centers, source, target), None
+
+
+def _trace_reference(strength, nodes, blocked, centers, source, target):
+    edges = _route_edges(strength, nodes, blocked, centers)
+    points = centers.reshape(-1, 2)
+    graph = _route_graph(nodes.size, *edges)
+    distances, previous = dijkstra(graph, directed=False, indices=source, return_predecessors=True)
+    if not np.isfinite(distances[target]):
+        return None
+    return points[_path_ids(previous, source, target)]
 
 
 def _turn_path(points, source, target, bend, starts, stops, costs):
@@ -206,12 +394,7 @@ def _route_direction(route):
     return _unit(route[stop] - route[0])
 
 
-def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None):
-    """(route, entrance direction) from ``tip`` to ``goal`` along the vessel response; notes go to ``flags``.
-
-    With an executor ``pool`` the route at the stronger threshold, which only
-    checks the first one, is traced beside it on a pool thread.
-    """
+def _find_route(response, ignore, tip, goal, flags, *, bend=0):
     strength, blocked, centers = _route_grid(response, ignore)
     nodes = ~blocked & (strength >= VESSEL_MIN)
     source = _snap(tip, nodes, centers)
@@ -222,15 +405,9 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None):
         flags.append("No vessel response close to the goal")
     if source is None or target is None:
         return np.empty((0, 2)), None
-    strong = ~blocked & (strength >= VESSEL_STRONG)
-    strong_source = _snap(tip, strong, centers)
-    strong_target = _snap(goal, strong, centers)
-    alternative = None
-    if strong_source is not None and strong_target is not None:
-        def trace_strong():
-            return _trace(strength, strong, blocked, centers, strong_source, strong_target, bend=bend)
-        alternative = trace_strong if pool is None else pool.submit(trace_strong).result
-    route = _trace(strength, nodes, blocked, centers, source, target, bend=bend)
+    weights = _RouteWeights(strength, blocked, centers) if FAST_ROUTE and not bend else None
+    route, known = _traced(strength, nodes, blocked, centers, source, target, bend=bend,
+                           weights=weights)
     if route is None:
         flags.append("No connected vessel response between tip and goal")
         return np.empty((0, 2)), None
@@ -240,8 +417,29 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None):
         flags.append("Route too short for an entrance direction")
         return route, None
 
-    if alternative is not None:
-        alternative = alternative()
+    _threshold_warnings(strength, blocked, centers, tip, goal, route, direction, flags,
+                        bend=bend, weights=weights, known=known)
+    return route, direction
+
+
+def _threshold_warnings(strength, blocked, centers, tip, goal, route, direction, flags,
+                        *, bend=0, weights=None, known=None):
+    """``known`` holds certified support-graph route ids; see ``_RouteWeights.search``."""
+    strong = ~blocked & (strength >= VESSEL_STRONG)
+    strong_source = _snap(tip, strong, centers)
+    strong_target = _snap(goal, strong, centers)
+    alternative = None
+    if strong_source is not None and strong_target is not None:
+        # The strong graph keeps a subset of cells with the same edge costs, so its float
+        # distances are never smaller. If the certified route uses only strong cells and the
+        # same ends, its distances are unchanged, and each strong-graph predecessor candidate
+        # is also a support-graph candidate. The unique candidates force the same path.
+        if (not bend and known is not None and known[0] == strong_source
+                and known[-1] == strong_target and strong.ravel()[known].all()):
+            alternative = route
+        else:
+            alternative = _trace(strength, strong, blocked, centers, strong_source, strong_target,
+                                 bend=bend, weights=weights)
     if alternative is None:
         flags.append("Route depends on weaker vessel response")
     else:
@@ -253,28 +451,14 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None):
             separation, _ = cKDTree(alternative).query(route)
             if (separation > SNAP_LIMIT).mean() > 0.20:
                 flags.append("Route changes at a stronger vessel threshold")
-    return route, direction
-
-
-@lru_cache(maxsize=8)
-def _fixed_overlays(size_wh):
-    """The hand-marked overlay boxes of a native-size frame, grown by the shift pad; empty otherwise."""
-    boxes = wire.MANUAL_BOXES.values() if size_wh == wire.NATIVE_SIZE else ()
-    fixed = wire.dilate(wire.box_mask((size_wh[1], size_wh[0]), boxes), wire.SHIFT_PAD)
-    fixed.setflags(write=False)
-    return fixed
-
-
-def frame_ignore(gray):
-    """(ignore, margin) of one gray frame: its edge, the hand-marked overlay boxes and the cursor."""
-    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
-    fixed = _fixed_overlays((gray.shape[1], gray.shape[0]))
-    return wire.ignore_mask(gray, static=fixed, margin=margin), margin
 
 
 def _prepare_frame(frame):
     gray = wire.gray_array(frame)
-    ignore, margin = frame_ignore(gray)
+    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
+    boxes = wire.MANUAL_BOXES.values() if frame.size == wire.NATIVE_SIZE else ()
+    fixed = wire.dilate(wire.box_mask(gray.shape, boxes), wire.SHIFT_PAD)
+    ignore = wire.ignore_mask(gray, static=fixed, margin=margin)
     return wire.clean_frame(gray, ignore), ignore, margin
 
 

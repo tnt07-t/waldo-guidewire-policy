@@ -7,17 +7,21 @@ response, and return a clamped 512x512 crop box centered on its geodesic
 midpoint (falling back to the frame center if no recurring piece is found).
 
 ``localize_wire_crop`` runs the dense pixel math of all history frames as one
-PyTorch batch (``wire_codes``), so it can use the GPU: refilling ignored
-pixels, the blur, the top-hat, its 99.9th percentile and the hysteresis
-thresholds. It mirrors the scipy.ndimage arithmetic of the numpy functions
-here, which stay as the reference (tests/test_wire_localization.py).
-Connected pieces, their shapes, the recurrence of the newest frame's pieces
-and the geodesics of the chosen piece stay on the CPU with scipy
-(``thin_pieces``, ``wire_crop_box``); they release the interpreter lock, so
-``guidewire.data.batch_preparation`` runs them on worker threads for whole
-batches of cases.
+PyTorch batch (``batched_stages``), so it can use the GPU: refilling ignored
+pixels, the blur, the top-hat, its 99.9th percentile, the hysteresis
+thresholds and the ridge distances that measure piece widths
+(``code_crests``). It mirrors the scipy.ndimage arithmetic of the numpy
+functions here, which stay as the reference (tests/test_wire_localization.py).
+On the CPU, connected pieces are labelled once per frame and geodesics run
+scipy's Dijkstra on the chosen piece's pixel graph. On a CUDA device the
+pieces, their shapes, their recurrence and the strongest piece are found
+there too (``guidewire.data.device_pieces``, by way of ``clean_stages`` and
+``device_crop_box``); only the geodesics of the one chosen piece, a few
+thousand pixels, run on the host.
 """
 
+import contextlib
+import heapq
 import math
 
 import numpy as np
@@ -26,6 +30,7 @@ from scipy.sparse import csgraph
 import torch
 import torch.nn.functional as F
 
+from guidewire.data import crest_kernels
 from guidewire.data.image_filters import torch_ops
 
 
@@ -59,9 +64,6 @@ RELATIVE_WIRE = {
     "recur_radius": 8,
     "min_support": 1,
 }
-# A thresholded top-hat of a WIRE_WINDOW square holds no such square: at the brightest
-# pixel of one the closing adds nothing. So no piece pixel is farther than 3 * sqrt(2) px
-# from the background, and a window of this many pixels each way holds its nearest one.
 CREST_REACH = WIRE_WINDOW // 2 + 1
 CREST_UNKNOWN = 255
 EIGHT = np.ones((3, 3), dtype=bool)
@@ -71,8 +73,6 @@ NEIGHBOURS = tuple(
     for dx in (-1, 0, 1)
     if dy or dx
 )
-# Each neighbouring pair once: right, down-left, down, down-right.
-HALF_NEIGHBOURS = tuple(step for step in NEIGHBOURS if step[:2] > (0, 0))
 
 
 def gray_array(image):
@@ -166,29 +166,17 @@ def cursor_mask(gray, *, level, min_pixels, max_pixels, max_extent, grow, exclud
     candidates = np.asarray(gray) >= level
     if exclude is not None:
         candidates &= ~exclude
-    out = np.zeros(candidates.shape, dtype=bool)
-    # Near-white pixels are rare, and the blobs with their grown outline stay
-    # inside the candidates' bounding box grown by ``grow``.
-    window = _bounds(candidates, max(grow, 0))
-    if window is None:
-        return out
-    labels, count = label_pieces(candidates[window])
+    labels, count = label_pieces(candidates)
+    if count == 0:
+        return np.zeros(candidates.shape, dtype=bool)
     sizes = np.bincount(labels.ravel(), minlength=count + 1)
     keep = np.zeros(count + 1, dtype=bool)
-    # Only blobs of a fitting size have their extent checked; noise specks are far more numerous.
-    fitting = np.flatnonzero((sizes[1:] >= min_pixels) & (sizes[1:] <= max_pixels)) + 1
-    if not len(fitting):
-        return out
-    boxes = ndimage.find_objects(labels)
-    for index in fitting.tolist():
-        box = boxes[index - 1]
-        keep[index] = max(box[0].stop - box[0].start, box[1].stop - box[1].start) <= max_extent
-    kept = keep[labels]
-    # The grown outline stays inside the kept blobs' own bounding box grown by ``grow``.
-    inside = _bounds(kept, max(grow, 0))
-    if inside is not None:
-        out[window][inside] = dilate(kept[inside], grow)
-    return out
+    for index, box in enumerate(ndimage.find_objects(labels), start=1):
+        if box is None:
+            continue
+        extent = max(box[0].stop - box[0].start, box[1].stop - box[1].start)
+        keep[index] = min_pixels <= sizes[index] <= max_pixels and extent <= max_extent
+    return dilate(keep[labels], grow)
 
 
 def ignore_mask(gray, *, static=None, margin=EDGE_MARGIN, cursor=CURSOR):
@@ -362,51 +350,85 @@ def keep_recurring(masks, *, radius, min_support):
     return out
 
 
-def geodesic_distance(region, sources):
+def region_graph(region):
+    """(ys, xs, graph): ``region``'s pixels in raster order and its 8-neighbour steps between them."""
+    region = np.asarray(region, dtype=bool)
+    ys, xs = np.nonzero(region)
+    if not len(ys):
+        return ys, xs, sparse.csr_matrix((0, 0))
+    top, left = int(ys[0]), int(xs.min())
+    # Node numbers on the bounding box, with a ring of -1 so no step leaves the array.
+    node = np.full((int(ys[-1]) - top + 3, int(xs.max()) - left + 3), -1, dtype=np.int64)
+    rows, cols = ys - top + 1, xs - left + 1
+    node[rows, cols] = np.arange(len(ys))
+    starts, ends, steps = [], [], []
+    for dy, dx, step in NEIGHBOURS:
+        end = node[rows + dy, cols + dx]
+        found = np.flatnonzero(end >= 0)
+        starts.append(found)
+        ends.append(end[found])
+        steps.append(np.full(len(found), step))
+    # Each (start, end) pair occurs once, so building the matrix sums nothing.
+    graph = sparse.csr_matrix(
+        (np.concatenate(steps), (np.concatenate(starts), np.concatenate(ends))),
+        shape=(len(ys), len(ys)),
+    )
+    return ys, xs, graph
+
+
+def geodesic_distance(region, sources, *, graph=None, impl="graph"):
     """Shortest path length inside ``region`` from any ``sources`` pixel; inf if unreachable.
 
-    Steps to the eight neighbours cost their Euclidean length. The pixel graph
-    goes to scipy's compiled Dijkstra, which returns the lengths a Python heap
-    over ``NEIGHBOURS`` does, bit for bit (tests/test_wire_localization.py).
+    ``impl="graph"`` runs scipy's Dijkstra on ``region_graph(region)``, which
+    ``graph`` may supply to reuse it; ``impl="heap"`` is the original pure-Python
+    search. Both settle each pixel at the least left-to-right float64 sum of
+    1 and sqrt(2) steps over all paths, since adding a positive step never
+    lowers a sum or reorders two sums, so the maps are bitwise identical.
     """
     region = np.asarray(region, dtype=bool)
     sources = np.asarray(sources, dtype=bool)
     if sources.shape != region.shape:
         raise ValueError("sources size must match the region")
     distance = np.full(region.shape, np.inf)
-    start = sources & region
-    if not start.any():
-        return distance
-    box = _bounds(region)
-    inside = region[box]
-    distance[box] = _graph_distance(inside, _pixel_graph(inside), start[box])
+    if impl == "heap":
+        return _geodesic_heap(region, sources, distance)
+    if impl != "graph":
+        raise ValueError("impl must be 'graph' or 'heap'")
+    ys, xs, graph = region_graph(region) if graph is None else graph
+    start = np.flatnonzero(sources[ys, xs])
+    if len(start):
+        distance[ys, xs] = csgraph.dijkstra(graph, indices=start, min_only=True)
     return distance
 
 
-def _pixel_graph(inside):
-    """(graph, node): the 8-neighbour pixel graph of a bool region and each pixel's node number."""
-    height, width = inside.shape
-    # Region pixels are the graph nodes, numbered in raster order.
-    node = np.cumsum(inside.ravel()).reshape(inside.shape) - 1
-    count = int(node[-1, -1]) + 1
-    tails, heads, steps = [], [], []
-    for dy, dx, step in HALF_NEIGHBOURS:
-        here = (slice(0, height - dy), slice(max(-dx, 0), width - max(dx, 0)))
-        there = (slice(dy, height), slice(max(dx, 0), width - max(-dx, 0)))
-        linked = inside[here] & inside[there]
-        tails.append(node[here][linked])
-        heads.append(node[there][linked])
-        steps.append(np.full(len(tails[-1]), step))
-    graph = sparse.csr_matrix(
-        (np.concatenate(steps), (np.concatenate(tails), np.concatenate(heads))), shape=(count, count))
-    return graph, node
-
-
-def _graph_distance(inside, pixel_graph, start):
-    """``geodesic_distance`` inside a region's bounding box, on its ``_pixel_graph``."""
-    graph, node = pixel_graph
-    distance = np.full(inside.shape, np.inf)
-    distance[inside] = csgraph.dijkstra(graph, directed=False, indices=node[start], min_only=True)
+def _geodesic_heap(region, sources, distance):
+    """The original heap search of ``geodesic_distance``, writing into the all-inf ``distance``."""
+    start = sources & region
+    if not start.any():
+        return distance
+    ys, xs = np.nonzero(region)
+    top, left = int(ys.min()), int(xs.min())
+    bottom, right = int(ys.max()) + 1, int(xs.max()) + 1
+    inside = region[top:bottom, left:right].tolist()
+    height, width = bottom - top, right - left
+    best = [[math.inf] * width for _ in range(height)]
+    heap = []
+    for y, x in zip(*np.nonzero(start[top:bottom, left:right])):
+        best[int(y)][int(x)] = 0.0
+        heap.append((0.0, int(y), int(x)))
+    heapq.heapify(heap)
+    while heap:
+        length, y, x = heapq.heappop(heap)
+        if length > best[y][x]:
+            continue
+        for dy, dx, step in NEIGHBOURS:
+            ny, nx = y + dy, x + dx
+            if 0 <= ny < height and 0 <= nx < width and inside[ny][nx]:
+                candidate = length + step
+                if candidate < best[ny][nx]:
+                    best[ny][nx] = candidate
+                    heapq.heappush(heap, (candidate, ny, nx))
+    distance[top:bottom, left:right] = np.array(best)
     return distance
 
 
@@ -459,20 +481,13 @@ def relative_stages(cleans, ignores, options=None):
 
 def rank_pieces(mask, response):
     """(labels, ranking): pieces by total response (contrast x length), strongest first."""
-    mask = np.asarray(mask)
-    # Pieces are numbered and added up in raster order, which their bounding box keeps.
-    box = _bounds(mask)
-    if box is None:
-        return label_pieces(mask)[0], []
-    inside, count = label_pieces(mask[box])
-    labels = np.zeros(mask.shape, dtype=inside.dtype)
-    labels[box] = inside
-    ys, xs = _nonzero(inside != 0)
-    piece = inside[ys, xs]
-    sizes = np.bincount(piece, minlength=count + 1)
+    labels, count = label_pieces(mask)
+    if count == 0:
+        return labels, []
+    sizes = np.bincount(labels.ravel(), minlength=count + 1)
     totals = np.bincount(
-        piece,
-        weights=np.asarray(response)[box][ys, xs].astype(np.float64),
+        labels.ravel(),
+        weights=np.asarray(response, dtype=np.float64).ravel(),
         minlength=count + 1,
     )
     ranking = [
@@ -482,69 +497,23 @@ def rank_pieces(mask, response):
     return labels, sorted(ranking, key=lambda piece: -piece["score"])
 
 
-def _local_ends(piece, both=False):
-    """(ends, box, first, second): ``piece_ends`` with the distances it measured on the way.
-
-    ``first`` is the geodesic distance from the first end inside the piece's
-    bounding ``box``; its farthest pixel is the second end. ``second`` is the
-    distance from the second end, measured only if ``both``. All searches run
-    on one pixel graph of the piece.
-    """
-    piece = np.asarray(piece, dtype=bool)
-    box = _bounds(piece)
-    if box is None:
-        raise ValueError("piece is empty")
-    top, left = box[0].start, box[1].start
-    local = piece[box]
-    pixel_graph = _pixel_graph(local)
-
-    def from_pixel(y, x):
-        seed = np.zeros(local.shape, dtype=bool)
-        seed[y, x] = True
-        return _graph_distance(local, pixel_graph, seed)
-
-    # Start from the piece's first pixel in raster order.
-    ends, maps = [], [from_pixel(0, int(np.argmax(local[0])))]
-    for _ in range(2):
-        x, y = farthest_point(maps[-1], local)
-        ends.append((x + left, y + top))
-        if len(ends) == 1 or both:
-            maps.append(from_pixel(y, x))
-    return tuple(ends), box, maps[1], maps[2] if both else None
-
-
 def piece_ends(piece):
     """The two (x, y) ends of one piece's longest path, in no particular order."""
-    return _local_ends(piece)[0]
-
-
-def strongest_piece(mask, response, pixels=None):
-    """The piece of ``mask`` with the largest total ``response`` as a bool mask; None without pieces.
-
-    It is ``labels == ranking[0]["label"]`` of ``rank_pieces``, labelled only
-    inside the pieces' bounding box. ``pixels`` is the mask's ``_piece_pixels``
-    when the caller has them: the same raster order adds up the same totals,
-    and the pieces keep their order, so nothing is labelled again.
-    """
-    mask = np.asarray(mask)
-    if pixels is not None:
-        ys, xs, piece = pixels
-        if not len(ys):
-            return None
-        totals = np.bincount(piece, weights=np.asarray(response)[ys, xs].astype(np.float64))
-        # The first of equal totals wins, as in the ranking.
-        best = np.argmax(np.where(np.bincount(piece) > 0, totals, -np.inf))
-        chosen = piece == best
-        out = np.zeros(mask.shape, dtype=bool)
-        out[ys[chosen], xs[chosen]] = True
-        return out
-    box = _bounds(mask)
-    if box is None:
-        return None
-    labels, ranking = rank_pieces(mask[box], np.asarray(response)[box])
-    piece = np.zeros(mask.shape, dtype=bool)
-    piece[box] = labels == ranking[0]["label"]
-    return piece
+    piece = np.asarray(piece, dtype=bool)
+    ys, xs = np.nonzero(piece)
+    if len(ys) == 0:
+        raise ValueError("piece is empty")
+    top, left = int(ys.min()), int(xs.min())
+    local = piece[top:int(ys.max()) + 1, left:int(xs.max()) + 1]
+    seed = np.zeros(local.shape, dtype=bool)
+    seed[int(ys[0]) - top, int(xs[0]) - left] = True
+    ends = []
+    for _ in range(2):
+        x, y = farthest_point(geodesic_distance(local, seed), local)
+        ends.append((x + left, y + top))
+        seed = np.zeros(local.shape, dtype=bool)
+        seed[y, x] = True
+    return tuple(ends)
 
 
 def select_wire(stages, depths):
@@ -571,42 +540,22 @@ def select_wire(stages, depths):
 def end_distances(piece):
     """(ends, first, second): the two ends of ``piece`` and the geodesic distance from each."""
     piece = np.asarray(piece, dtype=bool)
-    # Finding the second end already measured the piece from the first one.
-    ends, box, *local = _local_ends(piece, both=True)
+    ends = piece_ends(piece)
     maps = []
-    for distance in local:
-        full = np.full(piece.shape, np.inf)
-        full[box] = distance
-        maps.append(full)
+    for x, y in ends:
+        seed = np.zeros(piece.shape, dtype=bool)
+        seed[y, x] = True
+        maps.append(geodesic_distance(piece, seed))
     return ends, maps[0], maps[1]
 
 
 def piece_midpoint(piece):
     """(x, y) of the ``piece`` pixel halfway along its longest path."""
     piece = np.asarray(piece, dtype=bool)
-    return _midpoint(piece, *end_distances(piece)[1:])
-
-
-def _midpoint(piece, first, second):
-    """``piece_midpoint`` from the geodesic distances of the piece's two ends."""
-    box = _bounds(piece)
-    worst = np.where(piece[box], np.maximum(first[box], second[box]), np.inf)
+    _, first, second = end_distances(piece)
+    worst = np.where(piece, np.maximum(first, second), np.inf)
     y, x = np.unravel_index(int(np.argmin(worst)), worst.shape)
-    return int(x) + box[1].start, int(y) + box[0].start
-
-
-def chosen_crop_box(chosen, *, crop_size=CROP_SIZE):
-    """``wire_crop_box`` of the stages a ``select_wire`` result ``chosen`` came from.
-
-    The crop centers on the same piece ``select_wire`` picks, so its end
-    distances place the midpoint without measuring the piece again.
-    """
-    piece = chosen["seed"]
-    height, width = piece.shape
-    center = (width // 2, height // 2)
-    if chosen["end_distances"] is not None:
-        center = _midpoint(piece, *chosen["end_distances"][1:])
-    return clamped_crop_box(center, width, height, size=crop_size)
+    return int(x), int(y)
 
 
 def _effective_margin(shape, margin=EDGE_MARGIN):
@@ -660,7 +609,18 @@ def _bounds(mask, pad=0):
     )
 
 
-def code_crests(codes, reach=CREST_REACH):
+def _coded_pieces(code, **shape):
+    """``select_pieces`` of the hysteresis of a threshold code (1: >= low, 2: >= high)."""
+    kept = hysteresis(code, 1, 2)
+    out = np.zeros(kept.shape, dtype=bool)
+    # One background pixel around the pieces keeps their distance transform unchanged.
+    box = _bounds(kept, 1)
+    if box is not None:
+        out[box] = select_pieces(kept[box], **shape)
+    return out
+
+
+def code_crests(codes, reach=CREST_REACH, *, impl="auto"):
     """Squared ridge distances of threshold codes [N,K,H,W], as uint8 on their device.
 
     This is the dense half of ``piece_shapes`` for every piece of ``codes > 0``
@@ -669,9 +629,19 @@ def code_crests(codes, reach=CREST_REACH):
     background pixel; every other pixel holds 0. The distance is searched in
     a window of ``reach`` pixels each way, which holds the nearest background
     pixel whenever the found one is nearer than ``reach + 1`` pixels. A piece
-    pixel that fails this holds ``CREST_UNKNOWN`` and ``_coded_pieces`` then
+    pixel that fails this holds ``CREST_UNKNOWN`` and ``_frame_pieces`` then
     measures that frame with scipy's distance transform.
+
+    ``impl="triton"`` runs three fused CUDA kernels, ``impl="torch"`` the
+    reference per-offset passes; ``"auto"`` picks Triton when it can. Both are
+    integer arithmetic over the same window and agree exactly.
     """
+    if impl == "auto":
+        impl = "triton" if crest_kernels.available(codes, reach) else "torch"
+    if impl == "triton":
+        return crest_kernels.code_crests(codes, reach, CREST_UNKNOWN)
+    if impl != "torch":
+        raise ValueError("impl must be 'auto', 'triton' or 'torch'")
     far = 4 * (reach + 1) ** 2
     piece = codes > 0
     size = 2 * reach + 1
@@ -743,57 +713,28 @@ def _crest_pieces(code, crest, *, width_range, min_length, min_elongation):
             & (length >= min_length) & (length / width >= min_elongation))
     keep[0] = False
     chosen = keep[piece]
-    flat, piece = flat[chosen], piece[chosen]
+    # Match the contiguous raster labels of the retained mask on the device.
+    flat, piece = flat[chosen], np.cumsum(keep, dtype=np.int32)[piece[chosen]]
     out.ravel()[flat] = True
     return out, (*np.divmod(flat, code.shape[1]), piece)
 
 
-def _piece_pixels(mask):
-    """(ys, xs, piece): the pixels of ``mask`` in raster order and the label of each one's piece."""
-    labels, _ = label_pieces(mask)
-    ys, xs = _nonzero(np.asarray(mask) != 0)
-    return ys, xs, labels[ys, xs]
+def _frame_pieces(code, crest, **shape):
+    """(mask, pixels) of ``_coded_pieces(code, **shape)``, as ``_crest_pieces`` returns them.
 
-
-def mask_pixels(mask):
-    """``np.nonzero(mask)`` of a [H, W] mask, searched only inside its bounding box."""
-    box = _bounds(mask)
-    if box is None:
-        return np.zeros(0, dtype=np.intp), np.zeros(0, dtype=np.intp)
-    ys, xs = _nonzero(np.asarray(mask[box]) != 0)
-    return ys + box[0].start, xs + box[1].start
-
-
-def _coded_pixels(code, crest=None, **shape):
-    """(mask, pixels): ``_coded_pieces`` with the mask's ``_piece_pixels``, which the crests give for free."""
-    found = None if crest is None else _crest_pieces(code, crest, **shape)
-    if found is None:
-        mask = _coded_pieces(code, **shape)
-        found = mask, _piece_pixels(mask)
-    return found
-
-
-def _nonzero(mask):
-    """``np.nonzero`` of a bool [H, W] mask by way of its flat index, far quicker on a sparse mask."""
-    return np.divmod(np.flatnonzero(mask), mask.shape[1])
-
-
-def _coded_pieces(code, crest=None, **shape):
-    """``select_pieces`` of the hysteresis of a threshold code (1: >= low, 2: >= high).
-
-    ``crest`` is the ``code_crests`` of ``code``, which replaces the distance
-    transform of the pieces with a few sorts of their pixels.
+    Frames with a piece too wide for the crest search use the original
+    distance transform and label the selected mask instead.
     """
-    found = None if crest is None else _crest_pieces(code, crest, **shape)
-    if found is not None:
-        return found[0]
-    kept = hysteresis(code, 1, 2)
-    out = np.zeros(kept.shape, dtype=bool)
-    # One background pixel around the pieces keeps their distance transform unchanged.
-    box = _bounds(kept, 1)
-    if box is not None:
-        out[box] = select_pieces(kept[box], **shape)
-    return out
+    result = _crest_pieces(code, crest, **shape)
+    if result is None:
+        mask = _coded_pieces(code, **shape)
+        labels = np.zeros(mask.shape, dtype=np.int32)
+        box = _bounds(mask)
+        if box is not None:
+            labels[box], _ = label_pieces(mask[box])
+        ys, xs = np.nonzero(mask)
+        result = mask, (ys, xs, labels[ys, xs])
+    return result
 
 
 def _dilated(mask, radius):
@@ -813,6 +754,51 @@ def _dilated(mask, radius):
             out[ahead] |= out[behind]
             out[behind] |= out[ahead]
             left, step = left - shift, 2 * step
+    return out
+
+
+def _near(mask, radius):
+    """``dilate(mask, radius).ravel()``, dilating only the mask's bounding box grown by ``radius``.
+
+    Rows and columns outside that box are farther than ``radius`` from the
+    mask, so clipping the shifts there drops only False pixels.
+    """
+    out = np.zeros(mask.shape, dtype=bool)
+    box = _bounds(mask, max(radius, 0))
+    if box is not None:
+        out[box] = _dilated(mask[box], radius)
+    return out.ravel()
+
+
+def _support(pixels, nears, index, width):
+    """(sizes, support) per piece of frame ``index``'s ``pixels``.
+
+    ``support`` counts the other frames whose flat dilated mask in ``nears``
+    covers at least half of the piece.
+    """
+    ys, xs, piece = pixels
+    flat = ys * width + xs
+    sizes = np.bincount(piece)
+    support = np.zeros_like(sizes)
+    for other, near in enumerate(nears):
+        if other != index:
+            support += 2 * np.bincount(piece[near[flat]], minlength=len(sizes)) >= sizes
+    return sizes, support
+
+
+def _strongest_piece(shape, pixels, keep, response):
+    """Mask of the ``keep`` piece with the largest total ``response``; ties go to the first in raster order.
+
+    Like ``rank_pieces``, each piece's float64 total adds its pixels in
+    raster order, so the totals and the choice are the same.
+    """
+    ys, xs, piece = pixels
+    out = np.zeros(shape, dtype=bool)
+    if not keep.any():
+        return out
+    scores = np.bincount(piece, weights=response[ys, xs].astype(np.float64), minlength=len(keep))
+    best = int(np.argmax(np.where(keep, scores, -np.inf)))
+    out.ravel()[(ys * shape[1] + xs)[piece == best]] = True
     return out
 
 
@@ -881,6 +867,327 @@ def recurring_pieces(masks, *, radius, min_support, device="cpu", pixels=None, p
     return out
 
 
+def wire_codes(clean, ignore, options=None, *, faint=False):
+    """Shared dense response and threshold codes for already refilled history frames."""
+    o = merged_options(RELATIVE_WIRE, options)
+    kinds = [("thin", o["low"], o["high"], o["min_length"], o["min_elongation"])]
+    if faint:
+        kinds.append(("faint", o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]))
+    if WIRE_BLUR > 0:
+        clean = torch_ops.gaussian(clean, WIRE_BLUR)
+    response = torch_ops.black_tophat(clean, WIRE_WINDOW).masked_fill_(ignore, 0.0)
+    tops = torch_ops.masked_quantile(response, ~ignore, 0.999)
+    # numpy compares a float32 frame with these levels rounded to float32.
+    lows = [[max(kind[1] * top, o["min_contrast"] / 2) for kind in kinds] for top in tops]
+    highs = [[max(kind[2] * top, o["min_contrast"]) for kind in kinds] for top in tops]
+    # Both levels in one upload: [2, N, K, 1, 1].
+    levels = torch.from_numpy(np.array([lows, highs], dtype=np.float32)).to(clean.device)[..., None, None]
+    codes = (response >= levels[0]).to(torch.uint8) + (response >= levels[1]).to(torch.uint8)
+    return response, codes, kinds, o
+
+
+def _piece_stages(grays, ignores, options=None, *, device="cpu", faint=True):
+    """(stages, pixels, recurs): ``batched_stages``, the ``thin`` pixels and which pieces recur.
+
+    Per frame, ``pixels`` is ``(ys, xs, piece)`` of ``_frame_pieces`` and
+    ``recurs`` a boolean per piece number. The pieces come from the device's
+    ``code_crests``; recurrence counts piece pixels near the other frames'
+    windowed dilations, as ``recurring_pieces`` does over relabelled masks.
+    Pieces keep one number per connected component of the mask, so the same
+    pieces recur and the masks are identical.
+    """
+    device = torch.device(device)
+    with torch.inference_mode(), torch_ops.exact_float32():
+        gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
+        ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
+        clean = torch_ops.smooth_fill(gray, ignore)
+        response, codes, kinds, o = wire_codes(clean, ignore, options, faint=faint)
+        # Integer passes; off CUDA the CPU tensors serve every backend alike.
+        crests = code_crests(codes if codes.is_cuda else codes.cpu()).cpu().numpy()
+        codes = codes.cpu().numpy()
+        responses = response[:, 0].cpu().numpy()
+    stages, pixels = [], []
+    for frame, code, crest in zip(responses, codes, crests):
+        stage = {"response": frame}
+        for (name, _, _, length, elongation), marks, ridge in zip(kinds, code, crest):
+            stage[name], found = _frame_pieces(
+                marks, ridge, width_range=o["width_range"], min_length=length, min_elongation=elongation)
+            if name == "thin":
+                pixels.append(found)
+        stages.append(stage)
+    width = responses.shape[-1]
+    nears = [_near(stage["thin"], o["recur_radius"]) for stage in stages]
+    min_support = o["min_support"] if len(stages) > 1 else 0
+    recurs = []
+    for index, (stage, found) in enumerate(zip(stages, pixels)):
+        sizes, support = _support(found, nears, index, width)
+        keep = (sizes > 0) & (support >= min_support)
+        ys, xs, piece = found
+        recurring = np.zeros(stage["thin"].shape, dtype=bool)
+        recurring.ravel()[(ys * width + xs)[keep[piece]]] = True
+        stage["recurring"] = recurring
+        stage["thin_pixels"] = found
+        stage["recurring_pixels"] = tuple(values[keep[piece]] for values in found)
+        recurs.append(keep)
+    return stages, pixels, recurs
+
+
+def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True, impl="crest"):
+    """``relative_stages`` of the cleaned ``grays``, with the dense pixel math batched on ``device``.
+
+    ``grays`` are same-sized raw gray frames and ``ignores`` their ignore
+    masks; the frames are cleaned here. ``faint=False`` skips the ``faint``
+    pieces, which do not affect ``thin`` or ``recurring``. ``impl="crest"``
+    measures pieces from ``code_crests`` (``_piece_stages``); ``impl="scipy"``
+    is the original per-piece distance transform and relabelling.
+    """
+    if impl == "crest" and torch.device(device).type == "cuda":
+        # The pieces and their recurrence are found on the GPU; the stages hold the same masks.
+        with torch.inference_mode(), torch_ops.exact_float32():
+            gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
+            ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
+            return clean_stages(torch_ops.smooth_fill(gray, ignore), ignore, options, faint=faint)
+    if impl == "crest":
+        return _piece_stages(grays, ignores, options, device=device, faint=faint)[0]
+    if impl != "scipy":
+        raise ValueError("impl must be 'crest' or 'scipy'")
+    device = torch.device(device)
+    with torch.inference_mode(), torch_ops.exact_float32():
+        gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
+        ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
+        clean = torch_ops.smooth_fill(gray, ignore)
+        response, codes, kinds, o = wire_codes(clean, ignore, options, faint=faint)
+        codes = codes.cpu().numpy()
+        responses = response[:, 0].cpu().numpy()
+    stages = []
+    for frame, code in zip(responses, codes):
+        stage = {"response": frame}
+        for (name, _, _, length, elongation), marks in zip(kinds, code):
+            stage[name] = _coded_pieces(
+                marks,
+                width_range=o["width_range"],
+                min_length=length,
+                min_elongation=elongation,
+            )
+        stages.append(stage)
+    recurring = recurring_pieces(
+        [stage["thin"] for stage in stages],
+        radius=o["recur_radius"],
+        min_support=o["min_support"] if len(stages) > 1 else 0,
+        device=device,
+    )
+    for stage, mask in zip(stages, recurring):
+        stage["recurring"] = mask
+    return stages
+
+
+def _box_midpoint(piece):
+    """``piece_midpoint`` of a piece that fills its bounding box, with three geodesics instead of four.
+
+    ``piece_ends`` already measures the geodesic from the first end; with no
+    bounding-box offset it is the same array ``end_distances`` recomputes.
+    """
+    def seeded(x, y):
+        seed = np.zeros(piece.shape, dtype=bool)
+        seed[y, x] = True
+        return geodesic_distance(piece, seed)
+
+    ys, xs = np.nonzero(piece)
+    first_end = farthest_point(seeded(int(xs[0]), int(ys[0])), piece)
+    first = seeded(*first_end)
+    second = seeded(*farthest_point(first, piece))
+    worst = np.where(piece, np.maximum(first, second), np.inf)
+    y, x = np.unravel_index(int(np.argmin(worst)), worst.shape)
+    return int(x), int(y)
+
+
+def localize_wire_crop(history, depth_relative_mm, *, static_mask=None, crop_size=CROP_SIZE,
+                       margin=EDGE_MARGIN, device="cpu", return_fallback=False, lock=None):
+    """Locate the strongest recurring wire piece across history and return a clamped crop box.
+
+    Optionally report whether the frame center was used because no piece recurred.
+    ``lock`` (e.g. a threading.Lock) guards only the batched device stages, so
+    callers can overlap the CPU masks and geodesics of several cases.
+    """
+    grays, ignores = [], []
+    for image in history:
+        gray = gray_array(image)
+        eff_margin = _effective_margin(gray.shape, margin)
+        ignores.append(ignore_mask(gray, static=static_mask, margin=eff_margin, cursor=CURSOR))
+        grays.append(gray)
+    with lock or contextlib.nullcontext():
+        newest = batched_stages(grays, ignores, device=device, faint=False)[-1]
+    height, width = grays[-1].shape
+    center = (width // 2, height // 2)
+    box = _bounds(newest["recurring"])
+    if box is not None:
+        labels, ranking = rank_pieces(newest["recurring"][box], newest["response"][box])
+        # The crop uses the midpoint only. Avoid computing and ordering a tip,
+        # and restrict the geodesic maps to the selected component.
+        piece = labels == ranking[0]["label"]
+        piece_box = _bounds(piece)
+        x, y = _box_midpoint(piece[piece_box])
+        center = (x + piece_box[1].start + box[1].start,
+                  y + piece_box[0].start + box[0].start)
+    crop = clamped_crop_box(center, width, height, size=crop_size)
+    return (crop, box is None) if return_fallback else crop
+
+
+# Batched-preparation, device-piece and crop helpers shared with guidewire.data.batch_preparation,
+# guidewire.data.device_pieces and the geometry descriptors.
+
+
+# Each neighbouring pair once: right, down-left, down, down-right.
+HALF_NEIGHBOURS = tuple(step for step in NEIGHBOURS if step[:2] > (0, 0))
+
+
+def _nonzero(mask):
+    """``np.nonzero`` of a bool [H, W] mask by way of its flat index, far quicker on a sparse mask."""
+    return np.divmod(np.flatnonzero(mask), mask.shape[1])
+
+
+def mask_pixels(mask):
+    """``np.nonzero(mask)`` of a [H, W] mask, searched only inside its bounding box."""
+    box = _bounds(mask)
+    if box is None:
+        return np.zeros(0, dtype=np.intp), np.zeros(0, dtype=np.intp)
+    ys, xs = _nonzero(np.asarray(mask[box]) != 0)
+    return ys + box[0].start, xs + box[1].start
+
+
+def _piece_pixels(mask):
+    """(ys, xs, piece): the pixels of ``mask`` in raster order and the label of each one's piece."""
+    labels, _ = label_pieces(mask)
+    ys, xs = _nonzero(np.asarray(mask) != 0)
+    return ys, xs, labels[ys, xs]
+
+
+def _pixel_graph(inside):
+    """(graph, node): the 8-neighbour pixel graph of a bool region and each pixel's node number."""
+    height, width = inside.shape
+    # Region pixels are the graph nodes, numbered in raster order.
+    node = np.cumsum(inside.ravel()).reshape(inside.shape) - 1
+    count = int(node[-1, -1]) + 1
+    tails, heads, steps = [], [], []
+    for dy, dx, step in HALF_NEIGHBOURS:
+        here = (slice(0, height - dy), slice(max(-dx, 0), width - max(dx, 0)))
+        there = (slice(dy, height), slice(max(dx, 0), width - max(-dx, 0)))
+        linked = inside[here] & inside[there]
+        tails.append(node[here][linked])
+        heads.append(node[there][linked])
+        steps.append(np.full(len(tails[-1]), step))
+    graph = sparse.csr_matrix(
+        (np.concatenate(steps), (np.concatenate(tails), np.concatenate(heads))), shape=(count, count))
+    return graph, node
+
+
+def _graph_distance(inside, pixel_graph, start):
+    """``geodesic_distance`` inside a region's bounding box, on its ``_pixel_graph``."""
+    graph, node = pixel_graph
+    distance = np.full(inside.shape, np.inf)
+    distance[inside] = csgraph.dijkstra(graph, directed=False, indices=node[start], min_only=True)
+    return distance
+
+
+def _local_ends(piece, both=False):
+    """(ends, box, first, second): ``piece_ends`` with the distances it measured on the way.
+
+    ``first`` is the geodesic distance from the first end inside the piece's
+    bounding ``box``; its farthest pixel is the second end. ``second`` is the
+    distance from the second end, measured only if ``both``. All searches run
+    on one pixel graph of the piece.
+    """
+    piece = np.asarray(piece, dtype=bool)
+    box = _bounds(piece)
+    if box is None:
+        raise ValueError("piece is empty")
+    top, left = box[0].start, box[1].start
+    local = piece[box]
+    pixel_graph = _pixel_graph(local)
+
+    def from_pixel(y, x):
+        seed = np.zeros(local.shape, dtype=bool)
+        seed[y, x] = True
+        return _graph_distance(local, pixel_graph, seed)
+
+    # Start from the piece's first pixel in raster order.
+    ends, maps = [], [from_pixel(0, int(np.argmax(local[0])))]
+    for _ in range(2):
+        x, y = farthest_point(maps[-1], local)
+        ends.append((x + left, y + top))
+        if len(ends) == 1 or both:
+            maps.append(from_pixel(y, x))
+    return tuple(ends), box, maps[1], maps[2] if both else None
+
+
+def _midpoint(piece, first, second):
+    """``piece_midpoint`` from the geodesic distances of the piece's two ends."""
+    box = _bounds(piece)
+    worst = np.where(piece[box], np.maximum(first[box], second[box]), np.inf)
+    y, x = np.unravel_index(int(np.argmin(worst)), worst.shape)
+    return int(x) + box[1].start, int(y) + box[0].start
+
+
+def strongest_piece(mask, response, pixels=None):
+    """The piece of ``mask`` with the largest total ``response`` as a bool mask; None without pieces.
+
+    It is ``labels == ranking[0]["label"]`` of ``rank_pieces``, labelled only
+    inside the pieces' bounding box. ``pixels`` is the mask's ``_piece_pixels``
+    when the caller has them: the same raster order adds up the same totals,
+    and the pieces keep their order, so nothing is labelled again.
+    """
+    mask = np.asarray(mask)
+    if pixels is not None:
+        ys, xs, piece = pixels
+        if not len(ys):
+            return None
+        totals = np.bincount(piece, weights=np.asarray(response)[ys, xs].astype(np.float64))
+        # The first of equal totals wins, as in the ranking.
+        best = np.argmax(np.where(np.bincount(piece) > 0, totals, -np.inf))
+        chosen = piece == best
+        out = np.zeros(mask.shape, dtype=bool)
+        out[ys[chosen], xs[chosen]] = True
+        return out
+    box = _bounds(mask)
+    if box is None:
+        return None
+    labels, ranking = rank_pieces(mask[box], np.asarray(response)[box])
+    piece = np.zeros(mask.shape, dtype=bool)
+    piece[box] = labels == ranking[0]["label"]
+    return piece
+
+
+def chosen_crop_box(chosen, *, crop_size=CROP_SIZE):
+    """``wire_crop_box`` of the stages a ``select_wire`` result ``chosen`` came from.
+
+    The crop centers on the same piece ``select_wire`` picks, so its end
+    distances place the midpoint without measuring the piece again.
+    """
+    piece = chosen["seed"]
+    height, width = piece.shape
+    center = (width // 2, height // 2)
+    if chosen["end_distances"] is not None:
+        center = _midpoint(piece, *chosen["end_distances"][1:])
+    return clamped_crop_box(center, width, height, size=crop_size)
+
+
+def _piece_kinds(o, faint):
+    """(name, low, high, min_length, min_elongation) of the piece kinds to extract."""
+    kinds = [("thin", o["low"], o["high"], o["min_length"], o["min_elongation"])]
+    if faint:
+        kinds.append(("faint", o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]))
+    return kinds
+
+
+def _coded_pixels(code, crest=None, **shape):
+    """(mask, pixels): ``_coded_pieces`` with the mask's ``_piece_pixels``, which the crests give for free."""
+    found = None if crest is None else _crest_pieces(code, crest, **shape)
+    if found is None:
+        mask = _coded_pieces(code, **shape)
+        found = mask, _piece_pixels(mask)
+    return found
+
+
 def newest_recurring(masks, *, radius, min_support):
     """``keep_recurring(masks, ...)[-1]``, computed only around the newest frame's pieces."""
     newest = masks[-1]
@@ -905,47 +1212,14 @@ def newest_recurring(masks, *, radius, min_support):
     return out
 
 
-def _piece_kinds(o, faint):
-    """(name, low, high, min_length, min_elongation) of the piece kinds to extract."""
-    kinds = [("thin", o["low"], o["high"], o["min_length"], o["min_elongation"])]
-    if faint:
-        kinds.append(("faint", o["faint_low"], o["faint_high"], o["faint_length"], o["faint_elongation"]))
-    return kinds
-
-
-def wire_codes(clean, ignore, options=None, *, faint=False):
-    """Dense half of the wire stages, on the device of the refilled frames ``clean`` [N,1,H,W].
-
-    Returns the top-hat response [N,1,H,W], zero on ignored pixels, and uint8
-    threshold codes [N,K,H,W] with one channel per piece kind (``thin``, then
-    ``faint`` if asked): 1 where the response reaches the kind's low level and
-    2 where it reaches the high one.
-    """
-    o = merged_options(RELATIVE_WIRE, options)
-    kinds = _piece_kinds(o, faint)
-    if WIRE_BLUR > 0:
-        clean = torch_ops.gaussian(clean, WIRE_BLUR)
-    response = torch_ops.black_tophat(clean, WIRE_WINDOW)
-    response = torch.where(ignore, torch.zeros_like(response), response)
-    tops = torch_ops.masked_quantile(response, ~ignore, 0.999)
-    # numpy compares a float32 frame with these levels rounded to float32.
-    lows = [[max(kind[1] * top, o["min_contrast"] / 2) for kind in kinds] for top in tops]
-    highs = [[max(kind[2] * top, o["min_contrast"]) for kind in kinds] for top in tops]
-    above = [
-        response >= torch.from_numpy(np.array(levels, dtype=np.float32)).to(response.device)[:, :, None, None]
-        for levels in (lows, highs)
-    ]
-    return response, above[0].to(torch.uint8) + above[1].to(torch.uint8)
-
-
 def thin_pieces(code, crest=None):
     """The ``thin`` pieces of one frame, from its default-option threshold code [H,W].
 
     ``crest`` is that frame's ``code_crests``, when the caller computed them on the device.
     """
     o = RELATIVE_WIRE
-    return _coded_pieces(code, crest, width_range=o["width_range"], min_length=o["min_length"],
-                         min_elongation=o["min_elongation"])
+    shape = dict(width_range=o["width_range"], min_length=o["min_length"], min_elongation=o["min_elongation"])
+    return _coded_pieces(code, **shape) if crest is None else _frame_pieces(code, crest, **shape)[0]
 
 
 def wire_crop_box(thin, response, *, crop_size=CROP_SIZE):
@@ -968,20 +1242,6 @@ def wire_crop_box(thin, response, *, crop_size=CROP_SIZE):
     return clamped_crop_box(center, width, height, size=crop_size)
 
 
-def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
-    """``relative_stages`` of the cleaned ``grays``, with the dense pixel math batched on ``device``.
-
-    ``grays`` are same-sized raw gray frames and ``ignores`` their ignore
-    masks; the frames are cleaned here. ``faint=False`` skips the ``faint``
-    pieces, which do not affect ``thin`` or ``recurring``.
-    """
-    device = torch.device(device)
-    with torch.inference_mode(), torch_ops.exact_float32():
-        gray = torch.from_numpy(np.stack(grays)[:, None]).to(device)
-        ignore = torch.from_numpy(np.stack(ignores)[:, None]).to(device)
-        return clean_stages(torch_ops.smooth_fill(gray, ignore), ignore, options, faint=faint)
-
-
 def clean_stages(clean, ignore, options=None, *, faint=True, pool=None):
     """``batched_stages`` of frames refilled already: ``clean`` [N,1,H,W] and bool ``ignore``, on their device.
 
@@ -994,16 +1254,19 @@ def clean_stages(clean, ignore, options=None, *, faint=True, pool=None):
 
 
 def dense_stages(clean, ignore, options=None, *, faint=True):
-    """Device half of ``clean_stages``: numpy (responses [N,H,W], codes [N,K,H,W], crests [N,K,H,W]).
+    """Device half of ``clean_stages``: (responses [N,H,W], codes [N,K,H,W], crests [N,K,H,W]).
 
     ``piece_stages`` turns them into the stages. A caller with other device
     work for the same frames can run that while the pieces are extracted.
+    The responses are numpy; on a GPU the codes and crests stay there as
+    tensors, for ``coded_stages`` to find the pieces on it, and are numpy otherwise.
     """
     o = merged_options(RELATIVE_WIRE, options)
     with torch.inference_mode(), torch_ops.exact_float32():
-        response, codes = wire_codes(clean, ignore, o, faint=faint)
-        crests = code_crests(codes).cpu().numpy()
-        codes = codes.cpu().numpy()
+        response, codes, _kinds, _options = wire_codes(clean, ignore, o, faint=faint)
+        crests = code_crests(codes)
+        if codes.device.type == "cpu":
+            crests, codes = crests.numpy(), codes.numpy()
         responses = response[:, 0].cpu().numpy()
     return responses, codes, crests
 
@@ -1029,9 +1292,14 @@ def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=
 
     A caller can extract them while the responses are still on their way from the device.
     ``lap`` is called once the pieces are extracted, before their recurrence is counted.
+    Codes and crests given as GPU tensors are worked on there (``device_pieces``).
     """
     o = merged_options(RELATIVE_WIRE, options)
     kinds = _piece_kinds(o, faint)
+    if torch.is_tensor(codes):
+        if codes.device.type != "cpu":
+            return _device_stages(codes, crests, o, kinds, lap)
+        codes, crests = codes.numpy(), crests.numpy()
 
     def pieces(job):
         marks, crest, (_, _, _, length, elongation) = job
@@ -1064,6 +1332,59 @@ def coded_stages(codes, crests, options=None, *, faint=True, device="cpu", pool=
     for stage, mask, thin, pixels in zip(stages, recurring, thin_pixels, kept):
         stage["recurring"], stage["thin_pixels"], stage["recurring_pixels"] = mask, thin, pixels
     return stages
+
+
+def _device_stages(codes, crests, o, kinds, lap):
+    """``coded_stages`` of GPU codes and crests [N,K,H,W]: the pieces are found on the device.
+
+    The stages hold the same numpy masks and piece pixels as on the host.
+    """
+    from guidewire.data import device_pieces
+
+    stages = [{} for _ in range(len(codes))]
+    with torch.inference_mode():
+        for channel, (name, _, _, length, elongation) in enumerate(kinds):
+            kept = device_pieces.coded_pieces(codes[:, channel], crests[:, channel], width_range=o["width_range"],
+                                              min_length=length, min_elongation=elongation)
+            if name == "thin":
+                thin = kept
+            for stage, mask in zip(stages, kept.cpu().numpy()):
+                stage[name] = mask
+        if lap is not None:
+            lap()
+        recurring, labels, offsets = device_pieces.recurring(
+            thin, radius=o["recur_radius"], min_support=o["min_support"] if len(codes) > 1 else 0)
+        thin_pixels = device_pieces.piece_pixels(thin, labels, offsets)
+        recurring_pixels = device_pieces.piece_pixels(recurring, labels, offsets)
+        for stage, mask, pixels, kept_pixels in zip(stages, recurring.cpu().numpy(), thin_pixels, recurring_pixels):
+            stage["recurring"], stage["thin_pixels"], stage["recurring_pixels"] = mask, pixels, kept_pixels
+    return stages
+
+
+def device_crop_box(thin, response, *, crop_size=CROP_SIZE):
+    """``wire_crop_box`` of one case from GPU tensors: its frames' ``thin`` pieces [T,H,W] and newest response [H,W].
+
+    The recurrence and the strongest recurring piece of the newest frame are
+    found on the device; only that piece's bounding box comes to the host
+    for its geodesic midpoint.
+    """
+    from guidewire.data import device_pieces
+
+    o = RELATIVE_WIRE
+    height, width = thin.shape[-2:]
+    center = (width // 2, height // 2)
+    with torch.inference_mode():
+        recurring, labels, offsets = device_pieces.recurring(
+            thin, radius=o["recur_radius"], min_support=o["min_support"] if len(thin) > 1 else 0)
+        responses = torch.zeros(thin.shape, dtype=response.dtype, device=response.device)
+        responses[-1] = response
+        piece = device_pieces.strongest(recurring, responses, labels, offsets)[-1]
+        rows, cols = piece.any(1).nonzero().flatten(), piece.any(0).nonzero().flatten()
+        if len(rows):
+            top, bottom, left, right = int(rows[0]), int(rows[-1]) + 1, int(cols[0]), int(cols[-1]) + 1
+            x, y = piece_midpoint(piece[top:bottom, left:right].cpu().numpy())
+            center = (x + left, y + top)
+    return clamped_crop_box(center, width, height, size=crop_size)
 
 
 def crop_box_from_wire_mask(mask, *, crop_size=CROP_SIZE):
@@ -1115,10 +1436,3 @@ def crop_box_from_stage(newest, depth_relative_mm, *, crop_size=CROP_SIZE):
         center = (x + piece_box[1].start + box[1].start,
                   y + piece_box[0].start + box[0].start)
     return clamped_crop_box(center, width, height, size=crop_size)
-
-
-def localize_wire_crop(history, depth_relative_mm, *, static_mask=None,
-                       crop_size=CROP_SIZE, margin=EDGE_MARGIN, device="cpu"):
-    """Locate the strongest recurring wire piece across history and return a clamped crop box."""
-    stages = wire_crop_stages(history, static_mask=static_mask, margin=margin, device=device)
-    return crop_box_from_stage(stages[-1], depth_relative_mm, crop_size=crop_size)

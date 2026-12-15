@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+# Train Model C on one supplied split and time the validation-selected head.
+set -euo pipefail
+cd "$(dirname "${BASH_SOURCE[0]}")/.."
+: "${PSCRATCH:?Set PSCRATCH to the scratch directory for data and results}"
+split="${1:-0}"
+if (( $# > 1 )) || [[ ! $split =~ ^[0-9]+$ ]]; then
+    echo "Usage: bash scripts/base38.sh [split-position]" >&2
+    exit 2
+fi
+run=$(mktemp -d "$PSCRATCH/base38-split$split-XXXXXXXX")
+echo "Base38 run: $run"
+python -u -m guidewire.pipeline \
+    --data-dir "${DATA_DIR:-$PSCRATCH/CS5470_FinalProject/shorthorizon2}" \
+    --split-position "$split" --device "${DEVICE:-cuda}" \
+    --wire-detector heuristic --history-frames 6 --crop-encoder none \
+    --seeds 0 1 2 --benchmark --cache-dir "$run/cache" --output-dir "$run/results"
+echo "Base38 results: $run/results"

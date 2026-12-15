@@ -5,12 +5,16 @@ weights, writes no files, and leaves the raw reader's images unchanged.
 """
 
 from copy import deepcopy
+from functools import lru_cache
 import math
 import random
 
+import numpy as np
 from PIL import Image
 import torch
 import torch.nn.functional as F
+
+from guidewire.data.pillow_resize import _horizontal_first
 
 
 CHECKPOINT = "vit_small_patch14_dinov2.lvd142m"
@@ -98,6 +102,90 @@ def fit_square(image, size, fill):
     }
 
 
+# Pillow's 8-bit resampling keeps coefficients as 22-bit fixed-point integers.
+PIL_PRECISION_BITS = 32 - 8 - 2
+
+
+def _pil_bicubic(x):
+    """bicubic_filter of Pillow's Resample.c (a = -0.5), in the same operation order."""
+    a = -0.5
+    if x < 0.0:
+        x = -x
+    if x < 1.0:
+        return ((a + 2.0) * x - (a + 3.0)) * x * x + 1
+    if x < 2.0:
+        return (((x - 5) * x + 8) * x - 4) * a
+    return 0.0
+
+
+@lru_cache(maxsize=None)
+def pil_bicubic_matrix(in_size, out_size):
+    """Pillow's fixed-point bicubic weights as a float64 [in_size, out_size] matrix.
+
+    Mirrors precompute_coeffs and normalize_coeffs_8bpc for a whole-image box.
+    Every entry is an integer below 2**23 in magnitude, so float64 products and
+    sums of up to ``in_size`` uint8 pixels stay exact in any summation order.
+    """
+    scale = in_size / out_size
+    filterscale = max(scale, 1.0)
+    support = 2.0 * filterscale
+    inverse = 1.0 / filterscale
+    unit = 1 << PIL_PRECISION_BITS
+    matrix = np.zeros((in_size, out_size))
+    for xx in range(out_size):
+        center = 0.0 + (xx + 0.5) * scale
+        xmin = max(int(center - support + 0.5), 0)
+        xmax = min(int(center + support + 0.5), in_size) - xmin
+        weights = [_pil_bicubic((x + xmin - center + 0.5) * inverse) for x in range(xmax)]
+        total = 0.0
+        for weight in weights:  # Sequential like C; Python 3.12 sum() compensates.
+            total += weight
+        for x, weight in enumerate(weights):
+            if total != 0.0:
+                weight /= total
+            matrix[xmin + x, xx] = int(-0.5 + weight * unit) if weight < 0 else int(0.5 + weight * unit)
+    return matrix
+
+
+@lru_cache(maxsize=None)
+def _device_matrix(in_size, out_size, device):
+    return torch.from_numpy(pil_bicubic_matrix(in_size, out_size)).to(device)
+
+
+def _pil_pass(pixels, matrix):
+    """One Pillow pass: round the fixed-point sum down and clip to 0-255."""
+    total = pixels @ matrix
+    return torch.floor((total + (1 << (PIL_PRECISION_BITS - 1))) * (1.0 / (1 << PIL_PRECISION_BITS))).clamp_(0, 255)
+
+
+def pil_bicubic_resize(pixels, size_hw):
+    """Bitwise Pillow ``Image.resize(BICUBIC)`` of uint8 [..., H, W] on its device.
+
+    Returns float64 integer levels. Each pass is an exact integer sum (see
+    ``pil_bicubic_matrix``) followed by Pillow's shift and clip, and the two
+    passes run in Pillow's order with the 8-bit intermediate image.
+    """
+    height, width = pixels.shape[-2:]
+    out_h, out_w = size_hw
+    x = pixels.to(torch.float64)
+    if (out_w, out_h) == (width, height):
+        return x
+    # Pillow's pass order depends on its version; ``pillow_resize`` holds the rule.
+    horizontal_first = _horizontal_first(width, height, out_w, out_h)
+
+    def horizontal(x):
+        if out_w == width:
+            return x
+        return _pil_pass(x, _device_matrix(width, out_w, x.device))
+
+    def vertical(x):
+        if out_h == height:
+            return x
+        return _pil_pass(x.transpose(-1, -2), _device_matrix(height, out_h, x.device)).transpose(-1, -2)
+
+    return vertical(horizontal(x)) if horizontal_first else horizontal(vertical(x))
+
+
 class DINOv2Preprocessor:
     """RGB, proportional bicubic resize, centered padding, then normalization.
 
@@ -105,10 +193,12 @@ class DINOv2Preprocessor:
     Padding uses the nearest 8-bit RGB representation of the checkpoint mean,
     so its normalized value is approximately (rather than exactly) zero.
     ``filter_device`` is where batched full-frame filters run, e.g. "cuda".
+    ``resize_device`` makes ``prepare_crops`` resize and normalize there with
+    exact Pillow integer arithmetic (bitwise equal tensors); None keeps Pillow.
     """
 
     def __init__(self, size=518, *, wire_localization=False, static_mask=None, crop_size=512,
-                 image_filters=(), filter_device="cpu", wire_detector="heuristic",
+                 image_filters=(), filter_device="cpu", resize_device=None, wire_detector="heuristic",
                  wire_mask_provider=None):
         if type(size) is not int or size <= 0 or size % 14:
             raise ValueError("size must be a positive integer divisible by 14")
@@ -133,6 +223,11 @@ class DINOv2Preprocessor:
         self.padding_rgb = tuple(round(value * 255) for value in MEAN)
         self.mean = torch.tensor(MEAN, dtype=torch.float32).view(3, 1, 1)
         self.std = torch.tensor(STD, dtype=torch.float32).view(3, 1, 1)
+        self.resize_device = None if resize_device is None else torch.device(resize_device)
+        # The same CPU float32 operations as prepare_image, once per 8-bit level.
+        levels = torch.arange(256, dtype=torch.uint8).to(torch.float32).div(255).view(1, 1, 256)
+        self.level_table = ((levels - self.mean) / self.std).reshape(3, 256)
+        self._tables = {}
 
     def fit_static_mask(self, dataset):
         """Fit the static overlay mask on training episodes for wire localization."""
@@ -194,10 +289,12 @@ class DINOv2Preprocessor:
 
         Computes what the device stages read: the frame's grayscale and ignore
         mask, when a filter or (for history frames) the wire crop needs them.
+        With a GPU ``filter_device``, ``prepare_batch`` scans the frames there
+        instead, so this only wraps the image.
         """
         from guidewire.data.batch_preparation import scan
-        return scan(image, self.static_mask,
-                    masks=bool(self.image_filters) or (self.wire_localization and not goal))
+        needed = bool(self.image_filters) or (self.wire_localization and not goal)
+        return scan(image, self.static_mask, masks=needed and torch.device(self.filter_device).type == "cpu")
 
     def prepare_batch(self, goals, histories, *, model_history="all", case_ids=None):
         """Batched ``prepare_case`` on ``filter_device``; see ``batch_preparation.prepare_batch``.
@@ -226,6 +323,45 @@ class DINOv2Preprocessor:
         pixels = pixels.reshape(self.size, self.size, 3).permute(2, 0, 1)
         tensor = (pixels.to(torch.float32).div(255) - self.mean) / self.std
         return {"tensor": tensor.contiguous(), "preview": preview, "geometry": geometry}
+
+    @staticmethod
+    def crop_pixels(images, box, *, pin=False):
+        """uint8 [N,C,h,w] of ``images`` cropped to ``box``; C is 1 if all are "L", else RGB 3."""
+        crops = [image.crop(box) for image in images]
+        if all(crop.mode == "L" for crop in crops):
+            arrays = [np.asarray(crop)[None] for crop in crops]
+        else:
+            # "L" to RGB repeats the level, like convert("RGB") in prepare_image.
+            arrays = [np.asarray(crop.convert("RGB")).transpose(2, 0, 1) for crop in crops]
+        pixels = torch.from_numpy(np.ascontiguousarray(np.stack(arrays)))
+        return pixels.pin_memory() if pin else pixels
+
+    def prepare_pixels(self, pixels):
+        """``prepare_image`` tensors [N,3,S,S] of uint8 crops [N,C,h,w], on their device.
+
+        Bitwise equal to Pillow: an exact integer bicubic resize, the same
+        centered padding, and a lookup of the CPU-normalized value of each level.
+        """
+        height, width = pixels.shape[-2:]
+        scale = self.size / max(width, height)
+        resized_w, resized_h = max(1, round(width * scale)), max(1, round(height * scale))
+        left, top = (self.size - resized_w) // 2, (self.size - resized_h) // 2
+        device = pixels.device
+        if device not in self._tables:
+            channel = torch.arange(3).view(1, 3, 1, 1) * 256
+            padding = torch.tensor(self.padding_rgb).view(1, 3, 1, 1)
+            self._tables[device] = (self.level_table.to(device), channel.to(device), padding.to(device))
+        table, channel, padding = self._tables[device]
+        levels = padding.expand(len(pixels), 3, self.size, self.size).clone()
+        levels[..., top:top + resized_h, left:left + resized_w] = (
+            pil_bicubic_resize(pixels, (resized_h, resized_w)).long())
+        return torch.take(table, levels + channel)
+
+    def prepare_crops(self, images, box):
+        """``prepare_image`` tensors of ``images`` cropped to ``box``, on ``resize_device`` if set."""
+        if self.resize_device is None:
+            return [self.prepare_image(image.crop(box))["tensor"] for image in images]
+        return self.prepare_pixels(self.crop_pixels(images, box).to(self.resize_device))
 
     def prepare_case(self, case):
         """Prepare one raw case; goal [3,H,W], history [6,3,H,W].

@@ -20,14 +20,7 @@ Preprocessing can select the same detectors. `python -m guidewire.temporal.evalu
 
 Balanced accuracy is the mean of RETRACT recall and ADVANCE recall at threshold 0.5. Checkpoints are selected by validation balanced accuracy, with the earliest epoch on a tie. Standard deviations below are NumPy population standard deviations across the three seeds.
 
-The `--benchmark` timer decides up to 16 evenly spaced in-memory validation cases three times each, after two warmup decisions, with CUDA synchronization.
-Disk IO is excluded.
-On the heuristic path it times detection, history masks, geometry features, the wire crop, frozen ResNet-18 encoding of the cropped goal and latest frame, and a newly constructed crop+geometry head.
-That head is not the selected training checkpoint, and the geometry-transformer models are outside the timer.
-It reports the median, p95 and maximum over all timed decisions, each case's median, and a per-stage split of one more decision of the slowest case.
-That one decision runs its stages in turn, so its stage times add up to more than a timed decision, which overlaps them.
-`python -m guidewire.pipeline.latency` runs the same timer on the same cases without fitting anything.
-The timings recorded below predate this protocol: they are five repeats of one case.
+The current heuristic `--benchmark` timer uses the validation-selected head on up to 16 decoded cases after two warmups. See [Base38 timing](../LATENCY.md). The historical crop timings below used an earlier protocol.
 
 ## Decision latency - December 14
 
@@ -173,17 +166,7 @@ Device work that could still be cut, none of it tried, because it only runs on C
 
 The laptop numbers below show which host work was removed, not what a decision costs on an A100.
 
-To time the current code on a GPU node, with nothing fitted:
-
-```sh
-python -m guidewire.pipeline.latency --split-position 0
-python -m guidewire.pipeline.latency --synthetic
-```
-
-The first command times the 16 validation cases that `--benchmark` times, with the same protocol, and prints the same `timing` line.
-It reads the training frames once for the static overlay mask and decodes only those 16 cases.
-The second command times invented native-size frames and needs no dataset.
-Both print `overlap_matches_sequential`, which is true when every timed case gave the same features with its stages overlapped as with them run in turn.
+For current commands see [the latency guide](../LATENCY.md).
 
 What changed in `decision_features`:
 

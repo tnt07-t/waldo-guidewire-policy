@@ -7,8 +7,10 @@ from PIL import Image
 from scipy import ndimage
 import torch
 
+from guidewire.data.image_filters.torch_ops import exact_float32
 from guidewire.data.image_filters.vessel_enhancement import (
-    BETA, C_QUANTILE, VESSEL_SIGMAS, apply, apply_batch, cleaned_vesselness, contrast_vesselness, quantile_c,
+    BETA, C_QUANTILE, VESSEL_SIGMAS, apply, apply_batch, cleaned_vesselness, contrast_vesselness, frangi_c,
+    quantile_c, vessel_kernels,
 )
 from guidewire.data.wire_localization import (
     CURSOR, EDGE_MARGIN, _effective_margin, clean_frame, gray_array, ignore_mask,
@@ -163,6 +165,83 @@ class VesselEnhancementTests(unittest.TestCase):
         self.assertTrue(torch.backends.cudnn.allow_tf32)
 
 
+def reference_c(norm, valid, quantile):
+    """quantile_c's per-frame torch.quantile on a precomputed norm."""
+    c = torch.zeros(len(norm), 1, 1, 1, dtype=torch.float32)
+    for index in range(len(norm)):
+        values = norm[index][valid[index]]
+        if values.numel():
+            c[index] = 0.5 * torch.quantile(values.double(), quantile).float()
+    return c
+
+
+def frame_stack(device="cpu"):
+    """Textured frames, one flat frame (c = 0) and an edge plus overlay ignore mask."""
+    grays = [gray_of(textured_frame(seed)) for seed in range(3)] + [np.full((130, 150), 90, np.uint8)]
+    gray = torch.from_numpy(np.stack(grays)[:, None]).float().div(255).to(device)
+    ignore = torch.zeros_like(gray, dtype=torch.bool)
+    ignore[..., :6, :] = ignore[..., -6:, :] = ignore[..., :, :6] = ignore[..., :, -6:] = True
+    ignore[1:3, :, 90:110, 20:60] = True
+    return gray, ignore
+
+
+class FrangiImplementationTests(unittest.TestCase):
+    def norms(self):
+        rng = np.random.default_rng(4)
+        norm = torch.from_numpy(rng.integers(0, 40, (7, 997)).astype(np.float32) / 7)
+        valid = torch.from_numpy(rng.random((7, 997)) > 0.2)
+        norm[1, :500] = 0.25  # Many ties around the ranks.
+        norm[2, 10] = torch.nan  # A valid NaN.
+        valid[2, 10] = True
+        norm[3, 20] = torch.nan  # A masked NaN does not count.
+        valid[3, 20] = False
+        valid[4] = False  # Nothing valid.
+        valid[5] = False
+        valid[5, 3] = True  # One valid value.
+        norm[6, :5] = torch.inf
+        return norm.view(7, 1, 1, 997), valid.view(7, 1, 1, 997)
+
+    def test_selections_match_torch_quantile(self):
+        norm, valid = self.norms()
+        for quantile in (C_QUANTILE, 0.5, 0.0, 1.0):
+            expected = reference_c(norm, valid, quantile)
+            for method in ("topk", "radix"):
+                with self.subTest(quantile=quantile, method=method):
+                    actual = frangi_c(norm, valid, quantile, method=method)
+                    torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+    def test_eager_matches_reference_bit_for_bit(self):
+        gray, ignore = frame_stack()
+        expected = cleaned_vesselness(gray, ignore, impl="reference")
+        self.assertTrue(torch.equal(cleaned_vesselness(gray, ignore, impl="eager"), expected))
+        self.assertTrue(torch.equal(cleaned_vesselness(gray, ignore), expected))
+
+    def test_triton_needs_cuda(self):
+        gray, ignore = frame_stack()
+        with self.assertRaises(ValueError):
+            cleaned_vesselness(gray, ignore, impl="fused")
+
+    @unittest.skipUnless(torch.cuda.is_available(), "CUDA unavailable")
+    def test_cuda_selections_match_torch_quantile(self):
+        norm, valid = self.norms()
+        expected = reference_c(norm, valid, C_QUANTILE)
+        for method in ("topk", "radix"):
+            with self.subTest(method=method):
+                actual = frangi_c(norm.cuda(), valid.cuda(), method=method).cpu()
+                torch.testing.assert_close(actual, expected, rtol=0, atol=0, equal_nan=True)
+
+    @unittest.skipUnless(torch.cuda.is_available() and vessel_kernels is not None, "CUDA Triton unavailable")
+    def test_cuda_fused_implementations_match_eager(self):
+        gray, ignore = frame_stack("cuda")
+        with torch.inference_mode(), exact_float32():
+            expected = cleaned_vesselness(gray, ignore, impl="reference")
+            self.assertTrue(torch.equal(cleaned_vesselness(gray, ignore, impl="eager"), expected))
+            for impl in ("elementwise", "fused"):
+                with self.subTest(impl=impl):
+                    self.assertTrue(torch.equal(cleaned_vesselness(gray, ignore, impl=impl), expected))
+            # Only the H pass accumulates in a different order.
+            torch.testing.assert_close(cleaned_vesselness(gray, ignore, impl="fast"), expected,
+                                       rtol=0, atol=1e-5)
 class ContrastVesselnessTests(unittest.TestCase):
     """Invented frames for the local-contrast variant; there is no notebook reference."""
 

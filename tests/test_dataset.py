@@ -1,9 +1,11 @@
 """Synthetic-only loader checks: no real records or images are needed."""
 
+from concurrent.futures import ThreadPoolExecutor
 import json
 import tempfile
 import unittest
 from pathlib import Path
+from unittest import mock
 
 from PIL import Image
 
@@ -149,6 +151,34 @@ class DatasetTests(unittest.TestCase):
         dataset.records[2]["goal_xy"].append(1.0)
         with self.assertRaisesRegex(ValueError, "goal_xy"):
             dataset[0]
+
+    def test_batched_windows_decode_shared_frames_once(self):
+        dataset = self.dataset()
+        # Overlapping windows of one episode share their newest history frame here.
+        dataset.records[0]["paths"][-1] = dataset.records[2]["paths"][-1]
+        expected = [dataset.read_window(i, 4) for i in range(2)]
+        with mock.patch.object(dataset, "_read_image", wraps=dataset._read_image) as read:
+            cases = dataset.read_windows(range(2), 4, workers=4)
+        # Goal, unmarked goal and four history frames per case, one shared.
+        self.assertEqual(read.call_count, 11)
+        self.assertIs(cases[0]["history"][-1], cases[1]["history"][-1])
+        with ThreadPoolExecutor(3) as pool:
+            pooled = dataset.read_window(1, 4, pool=pool)
+        for case, target in zip([*cases, pooled], [*expected, expected[1]]):
+            images = [case["goal"], case["goal_raw"], *case["history"]]
+            wanted = [target["goal"], target["goal_raw"], *target["history"]]
+            self.assertEqual([(im.mode, im.size, im.tobytes()) for im in images],
+                             [(im.mode, im.size, im.tobytes()) for im in wanted])
+            self.assertEqual({k: v for k, v in case.items() if k not in ("goal", "goal_raw", "history")},
+                             {k: v for k, v in target.items() if k not in ("goal", "goal_raw", "history")})
+        unmarked = dataset.read_windows([0], 3, marked_goal=False, workers=2)[0]
+        self.assertIsNone(unmarked["goal"])
+        self.assertEqual(len(unmarked["history"]), 3)
+
+    def test_batched_windows_report_a_bad_frame(self):
+        (self.root / "row0-image4.png").write_bytes(b"not an image")
+        with self.assertRaisesRegex(OSError, "record row 0"):
+            self.dataset().read_windows(range(2), 6, workers=3)
 
     def test_invalid_selection_fails(self):
         for position in (-1, 2, True):

@@ -12,3 +12,7 @@ dependencies:
       - matplotlib
       - ipython
       - scikit-learn
+      # GPU connected pieces (guidewire/data/device_pieces.py); match the CUDA major of torch.
+      - cupy-cuda12x
+      # In-process Dataset 503 wire segmentation (guidewire/pipeline/nnunet_infer.py).
+      - nnunetv2

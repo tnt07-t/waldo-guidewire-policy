@@ -84,25 +84,29 @@ def series_features(series, mode):
         raise ValueError("Expected series [N, 6, {}]".format(len(SERIES)))
     if mode == "none":
         return series.new_zeros(len(series), 0)
-    column = {name: series[..., i] for i, name in enumerate(SERIES)}
-    depth, time = column["depth_mm"], column["time_s"]
-    metadata = torch.cat((depth, time), 1)
+    metadata = torch.cat((series[..., SERIES.index("depth_mm")], series[..., SERIES.index("time_s")]), 1)
     if mode == "metadata":
         return metadata
     if mode != "full":
         raise ValueError("Unknown series mode: " + mode)
+    return torch.cat((metadata, route_features(series)), 1)
+
+
+def route_features(series):
+    """Eleven summaries over the given history window, including its final interval."""
+    column = {name: series[..., i] for i, name in enumerate(SERIES)}
+    depth = column["depth_mm"]
     route, near = column["route_progress_px"], column["wire_goal_px"]
     # depth is relative to now, so depth[0] is minus the advance over the window.
     advance, last_advance = depth[:, -1] - depth[:, 0], depth[:, -1] - depth[:, -2]
     gained, last_gained = route[:, 0] - route[:, -1], route[:, -2] - route[:, -1]
-    derived = torch.stack((
+    return torch.stack((
         torch.log1p(route[:, -1] / 100), torch.log1p(near[:, -1] / 100),
         gained / 100, last_gained / 100, (near[:, 0] - near[:, -1]) / 100,
         advance, last_advance,
         gained / (advance.abs() + 1.0), last_gained / (last_advance.abs() + 1.0),
         column["on_vessel_fraction"][:, -1], column["wire_found"].mean(1),
     ), 1)
-    return torch.cat((metadata, derived), 1)
 
 
 def series_width(mode):

@@ -46,6 +46,11 @@ def respond(clean, ignore):
     return torch.round(scaled * 255.0).clamp(0, 255).to(torch.uint8)[:, 0]
 
 
+def _respond(gray, ignore):
+    """[N,1,H,W] float32 gray and bool ignore -> [N,H,W] uint8 scaled wire top-hat, refilled first."""
+    return respond(smooth_fill(gray, ignore), ignore)
+
+
 def apply_batch(images, static_mask, *, device="cpu", chunk_size=CHUNK_SIZE):
     """Return the scaled 7 px wire top-hat of each image as gray RGB, in input order.
 
