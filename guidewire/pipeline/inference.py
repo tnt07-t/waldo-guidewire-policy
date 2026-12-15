@@ -182,7 +182,7 @@ class Inference:
             raise ValueError("Invalid crop history")
         # f6 uses different overlays and SciPy arithmetic for the strict route.
         route_frame = self.stages.submit(trace.run, "route_cleanup", _filters.route_frame,
-                                         history[-1], self.pool)
+                                         history[-1], self.pool, self.device)
         scans = trace.run("scan", self._scan, case)
         return case, crop_history, scans, route_frame
 

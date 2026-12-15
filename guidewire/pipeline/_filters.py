@@ -2,6 +2,7 @@
 selection adapted from Andrew's fbc5c90. No case outputs are cached.
 """
 
+from contextlib import nullcontext
 from functools import lru_cache
 
 import numpy as np
@@ -92,28 +93,99 @@ def _fixed(size):
     return wire.dilate(wire.box_mask(shape, boxes), wire.SHIFT_PAD)
 
 
+@lru_cache(maxsize=1)
+def _cursor_level():
+    """Smallest 8-bit level whose 0-1 value reaches the cursor threshold."""
+    return int(np.flatnonzero(np.arange(256, dtype=np.float32) / 255 >= wire.CURSOR["level"])[0])
+
+
+_BASES = {}
+
+
+def _base(shape, static):
+    """Read-only edge-and-static mask and its complement, kept while ``static`` is the same object.
+
+    Fitted and manual static masks are built once and never modified.
+    """
+    key = (shape, id(static))
+    entry = _BASES.get(key)
+    if entry is None or entry[0] is not static:
+        ignore = wire.edge_mask(shape, wire._effective_margin(shape))
+        if static is not None:
+            if static.shape != shape:
+                raise ValueError("Static mask size must match frame size")
+            ignore |= static
+        keep = ~ignore
+        ignore.flags.writeable = keep.flags.writeable = False
+        if len(_BASES) >= 8:
+            _BASES.clear()
+        entry = _BASES[key] = (static, ignore, keep)
+    return entry[1], entry[2]
+
+
 def scan(image, static):
     """Label the cursor only where white pixels occur, including the growth halo."""
-    levels = np.asarray(image.convert("L"))
-    ignore = wire.edge_mask(levels.shape, wire._effective_margin(levels.shape))
-    if static is not None:
-        if static.shape != levels.shape:
-            raise ValueError("Static mask size must match frame size")
-        ignore |= static
-    level = int(np.flatnonzero(np.arange(256, dtype=np.float32) / 255 >= wire.CURSOR["level"])[0])
-    box = wire._bounds((levels >= level) & ~ignore, wire.CURSOR["grow"])
+    levels = np.asarray(image if image.mode == "L" else image.convert("L"))
+    base, keep = _base(levels.shape, static)
+    level = _cursor_level()
+    bright = levels >= level
+    bright &= keep
+    ignore = base.copy()
+    box = wire._bounds(bright, wire.CURSOR["grow"])
     if box is not None:
         ignore[box] |= wire.cursor_mask(levels[box], exclude=ignore[box],
                                        **{**wire.CURSOR, "level": level})
     return levels, ignore
 
 
-def route_frame(image, pool):
-    """Keep f6's manual mask and SciPy float32 passes separate from Torch cleanup."""
+@lru_cache(maxsize=4)
+def _gray_levels(device):
+    """The 0-1 float32 value of each 8-bit level, divided as NumPy divides."""
+    with torch.inference_mode(False):
+        return torch.from_numpy(np.arange(256, dtype=np.float32) / 255).to(device)
+
+
+@lru_cache(maxsize=4)
+def _route_stream(device):
+    return torch.cuda.Stream(device)
+
+
+def route_frame(image, pool, device=None):
+    """Keep f6's manual mask and SciPy float32 passes separate from Torch cleanup.
+
+    On a CUDA ``device`` where ``ops.fill_impl`` selects "exact", the passes
+    run there (``route_fill``) with SciPy's float64 sums; the result is equal.
+    """
     levels, mask = scan(image, _fixed(image.size))
-    gray = levels.astype(np.float32) / 255
     if mask.all():
         raise ValueError("nothing outside the mask to fill from")
+    if device is not None and torch.device(device).type == "cuda" and ops.fill_impl(device) == "exact":
+        return route_fill(levels, mask, device), mask
+    return scipy_fill(levels.astype(np.float32) / 255, mask, pool), mask
+
+
+def route_fill(levels, mask, device):
+    """``scipy_fill`` of an 8-bit [H,W] frame through ``ops.fill_pending`` on ``device``."""
+    device = torch.device(device)
+    # A side stream, so the pass syncs do not wait for the main thread's queued work.
+    stream = torch.cuda.stream(_route_stream(device)) if device.type == "cuda" else nullcontext()
+    with stream, torch.inference_mode():
+        gray = _gray_levels(device)[torch.from_numpy(np.array(levels)).to(device).long()]
+        ignore = torch.from_numpy(np.array(mask)).to(device)
+        out, todo = ops.fill_pending(gray[None, None], ignore[None, None])
+        out = out[0, 0].cpu().numpy()
+        todo = None if todo is None else todo[0].cpu().numpy()
+    if todo is not None and todo.any():
+        out[todo] = float((levels.astype(np.float32) / 255)[~mask].mean())
+    return out
+
+
+def scipy_fill(gray, mask, pool):
+    """``wire.smooth_fill`` of a float32 [H,W] frame with SciPy passes on disjoint pending windows.
+
+    Each output pixel is SciPy's sum over the same inputs, so it equals the
+    full-frame reference bit for bit.
+    """
     out, todo = gray.copy(), mask.copy()
     valid = (~mask).astype(np.float32)
     source = (valid, valid * gray)
@@ -142,11 +214,17 @@ def route_frame(image, pool):
             out[todo] = float(gray[~mask].mean())
             break
         sigma = min(2 * sigma, limit)
-    return out, mask
+    return out
 
 
-def refill(gray, mask):
-    """Use the same doubling schedule and kernels on disjoint pending windows."""
+def refill(gray, mask, impl=None):
+    """Use the same doubling schedule and kernels on disjoint pending windows.
+
+    Where ``ops.fill_impl(device, impl)`` is "exact" this is that fill, whose
+    values never depend on windows or batching.
+    """
+    if ops.fill_impl(gray.device, impl) == "exact":
+        return ops.smooth_fill(gray, mask, impl="exact")
     if mask.flatten(1).all(1).any():
         raise ValueError("nothing outside the mask to fill from")
     out, todo = gray.clone(), mask.clone()
