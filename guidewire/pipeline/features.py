@@ -1,9 +1,12 @@
 """Shared crop, geometry, and metadata features for the detector comparison."""
 
+from contextlib import nullcontext
+
 import numpy as np
 
 from guidewire.data.preprocessing import DINOv2Preprocessor
 from guidewire.data.wire_localization import localize_wire_crop
+from guidewire.encoders.crop import CropEncoder, encode_pair
 from guidewire.encoders.vit import DINOv2Encoder
 from guidewire.geometry.descriptors import GOAL_FACTOR, case_geometry, frame_maps, frame_series
 from guidewire.geometry.fields import GoalField, coarse_cost
@@ -35,10 +38,14 @@ GEOMETRY_NAMES = BASE_GEOMETRY_NAMES + SERIES_GEOMETRY_NAMES
 METADATA_NAMES = tuple(f"depth_{i}" for i in range(6)) + tuple(f"time_{i}" for i in range(6))
 
 
-def build_crop_preprocessor(train_dataset, device="cpu"):
-    """Notebook-08 wire crop, then the existing 518 RGB preparation."""
+def build_crop_preprocessor(train_dataset, device="cpu", *, resize_device=None):
+    """Notebook-08 wire crop, then the existing 518 RGB preparation.
+
+    ``resize_device`` prepares crops there with bitwise-equal Pillow arithmetic.
+    """
     prepare = DINOv2Preprocessor(
-        size=518, wire_localization=True, crop_size=512, filter_device=device
+        size=518, wire_localization=True, crop_size=512, filter_device=device,
+        resize_device=resize_device,
     )
     prepare.fit_static_mask(train_dataset)
     return prepare
@@ -120,27 +127,37 @@ def case_geometry_features(case, detection, *, history_masks, static_mask=None, 
     return geometry, vector
 
 
-def build_crop_encoder(name, device):
+def build_crop_encoder(name, device, **speed):
+    """Frozen crop encoder; ``speed`` options (see ``CropEncoder``) wrap it, none keeps it as is."""
     if name == "dinov2":
-        return DINOv2Encoder(device=device)
-    if name == "resnet18":
+        encoder = DINOv2Encoder(device=device)
+    elif name == "resnet18":
         from guidewire.encoders.cnn import FrameEncoder
 
-        return FrameEncoder().to(device).eval()
-    raise ValueError(f"Unknown crop encoder: {name}")
+        encoder = FrameEncoder().to(device).eval()
+    else:
+        raise ValueError(f"Unknown crop encoder: {name}")
+    return CropEncoder(encoder, device, **speed) if speed else encoder
 
 
-def prepare_crops(case, prepare, crop_history):
-    """Locate the wire and prepare the marked goal and latest image together."""
+def prepare_crops(case, prepare, crop_history, *, lock=None):
+    """Locate the wire and prepare the marked goal and latest image together.
+
+    ``lock`` serializes the device work with other threads: the filters
+    switch global cuDNN precision flags, and an encoder may be capturing a
+    CUDA graph. Pillow crops stay outside it.
+    """
     if crop_history not in (3, 4, 6) or crop_history > len(case["history"]):
         raise ValueError("Crop localization requires 3, 4 or 6 available frames")
     box, fallback = localize_wire_crop(
         case["history"][-crop_history:], case["depth_relative_mm"][-crop_history:],
         static_mask=prepare.static_mask, crop_size=prepare.crop_size,
-        device=prepare.filter_device, return_fallback=True,
+        device=prepare.filter_device, return_fallback=True, lock=lock,
     )
-    images = prepare.filter_images([case["goal"], case["history"][-1]])
-    goal, latest = [prepare.prepare_image(image.crop(box))["tensor"] for image in images]
+    with lock or nullcontext():
+        images = prepare.filter_images([case["goal"], case["history"][-1]])
+    with nullcontext() if lock is None or prepare.resize_device is None else lock:
+        goal, latest = prepare.prepare_crops(images, box)
     return goal, latest, box, fallback
 
 
@@ -148,13 +165,10 @@ def encode_crops(goal, latest, encoder, device):
     import torch
 
     with torch.inference_mode():
-        if isinstance(encoder, DINOv2Encoder):
-            features = encoder.encode_latest(goal, latest)
-            goal, latest = features["goal_features"], features["history_features"][0]
-        else:
-            goal = encoder(goal.unsqueeze(0).to(device))[0]
-            latest = encoder(latest.unsqueeze(0).to(device))[0]
-    return goal.cpu().numpy(), latest.cpu().numpy()
+        goal, latest = encode_pair(encoder, goal, latest, device)
+        # One download for both embeddings.
+        pair = torch.stack((goal, latest)).cpu().numpy()
+    return pair[0], pair[1]
 
 
 def encode_crop_case(case, prepare, encoder, device, *, crop_history=6, diagnostics=False):
