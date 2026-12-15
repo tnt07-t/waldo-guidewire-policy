@@ -237,6 +237,12 @@ def heading_from_distances(mask, distance, tip, *, origin=(0, 0)):
 
 def geometry_from_detection(frame, goal_xy, detection, *, device="cpu"):
     """Single-frame vessel route from the detector tip, native coordinates."""
+    ignore, response, heading = detected_vessel_map(frame, detection, device=device)
+    return geometry_from_response(goal_xy, detection, ignore, response, heading)
+
+
+def detected_vessel_map(frame, detection, *, device="cpu"):
+    """Prepare the baseline latest-frame response and heading for routing."""
     clean, ignore, _margin = geo._prepare_frame(frame)
     response = None
     if not detection.missing_tip and detection.tip_xy is not None:
@@ -249,7 +255,7 @@ def geometry_from_detection(frame, goal_xy, detection, *, device="cpu"):
             ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]
             response = cleaned_vesselness(clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
     heading = detection_heading(detection, clean.shape) if response is not None else None
-    return geometry_from_response(goal_xy, detection, ignore, response, heading)
+    return ignore, response, heading
 
 
 def geometry_from_response(goal_xy, detection, ignore, response, wire_direction):
@@ -261,11 +267,11 @@ def geometry_from_response(goal_xy, detection, ignore, response, wire_direction)
     route = np.empty((0, 2))
     route_direction = None
     angle = None
-    if tip is not None:
+    if tip is not None and response is not None:
         route, route_direction = geo._find_route(response, ignore, tip, goal, flags)
         if wire_direction is not None and route_direction is not None:
             angle = geo._angle(wire_direction, route_direction)
-    else:
+    elif tip is None:
         flags.append("Route skipped because the tip is missing")
     route_length = 0.0
     if len(route) > 1:

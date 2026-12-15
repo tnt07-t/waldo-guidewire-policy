@@ -3,10 +3,15 @@
 import numpy as np
 
 from guidewire.diagnostics import single_frame_geometry as geo, vessel_maps, vessel_routes
-from guidewire.pipeline.detect import detection_heading, heuristic_detection, heuristic_history_masks
-from guidewire.pipeline.features import (
-    GEOMETRY_NAMES, METADATA_NAMES, case_geometry_features, metadata_vector, route_feature_values,
+from guidewire.pipeline.detect import (
+    detected_vessel_map, detection_heading, geometry_from_response, heuristic_detection,
+    heuristic_history_masks,
 )
+from guidewire.pipeline.features import (
+    GEOMETRY_NAMES, METADATA_NAMES, case_geometry_features, geometry_vector, metadata_vector,
+    route_feature_values, window_series,
+)
+from guidewire.pipeline.inference import Timeline
 
 BASE = GEOMETRY_NAMES + METADATA_NAMES
 BASIC = BASE + ("partial_route", "endpoint_goal_distance")
@@ -59,6 +64,65 @@ def map_evidence(grid, tip, goal, route):
     return values
 
 
+def _route_row(base, route, goal, size, names, grid, tip):
+    row = base.copy()
+    start = BASE.index("route_found")
+    row[start:start+4] = route_feature_values(route.status == "success", route.length,
+                                             route.angle, size)
+    if names == BASE:
+        return row
+    details = route_details(route, goal, size)
+    if names == BASIC:
+        details = details[:len(BASIC) - len(BASE)]
+    if names == MAP_FEATURES:
+        details = np.r_[details, map_evidence(grid, tip, goal, route)]
+    return np.concatenate((row, details)).astype(np.float32)
+
+
+def _layered_frame_map(frames, recipe):
+    prepared = [geo._prepare_frame(frame) for frame in frames]
+    # Match the fitted recipes, whose layered map filtering runs on the CPU.
+    response = vessel_maps.layered_map(prepared, recipe.startswith("keep"))
+    return response, prepared[-1][1]
+
+
+def _layered_route(response, ignore, detection, goal, closest):
+    grid = vessel_routes.RouteGrid(response, ignore)
+    heading = detection_heading(detection, ignore.shape)
+    tip = None if detection.missing_tip else detection.tip_xy
+    route, search = vessel_routes.strict(grid, ignore, tip, goal, heading)
+    if closest:
+        route = vessel_routes.closest_reachable(grid, route, search, goal, heading)
+    return route, grid, tip
+
+
+def model_input(case, static_mask, recipe, device="cpu", timeline=None):
+    """Extract one recipe without computing any other variant's map or route."""
+    names = SCHEMAS[recipe]
+    frames, goal = case["history"], np.asarray(case["goal_xy"])
+    if len(frames) != 6:
+        raise ValueError("The P1 experiment requires six history frames")
+    trace = timeline or Timeline(False)
+    detection = heuristic_detection(frames, case["depth_relative_mm"], static_mask=static_mask,
+                                   device=device)
+    masks = heuristic_history_masks(frames, static_mask=static_mask, device=device)
+    if recipe == "baseline":
+        ignore, response, heading = trace.run("latest_map", detected_vessel_map, frames[-1],
+                                              detection, device=device)
+        geometry = trace.run("latest_route", geometry_from_response, goal, detection,
+                             ignore, response, heading)
+    else:
+        response, ignore = trace.run("latest_map", _layered_frame_map, frames, recipe)
+        route, grid, tip = trace.run("latest_route", _layered_route, response, ignore, detection,
+                                     goal, recipe.startswith("closest"))
+        geometry = geometry_from_response(goal, detection, ignore, None, None)
+    series = window_series(case, masks, static_mask=static_mask, device=device)
+    base = np.concatenate((geometry_vector(geometry), series, metadata_vector(case))).astype(np.float32)
+    if recipe == "baseline":
+        return base
+    return _route_row(base, route, goal, frames[-1].size, names, grid, tip)
+
+
 def model_inputs(case, static_mask, device="cpu"):
     """Extract all paired rows from one six-frame case, for fitting or fresh inference."""
     frames, goal = case["history"], np.asarray(case["goal_xy"])
@@ -80,19 +144,15 @@ def model_inputs(case, static_mask, device="cpu"):
     closest = vessel_routes.closest_reachable(grid, strict, search, goal, heading)
     keep_grid = vessel_routes.RouteGrid(keep_response, prepared[-1][1])
     keep, _ = vessel_routes.strict(keep_grid, prepared[-1][1], tip, goal, heading)
-    start = BASE.index("route_found")
     rows = {"baseline": base}
     for name, route, route_grid in (("keep", keep, keep_grid), ("strict", strict, grid),
                                     ("closest", closest, grid)):
-        row = base.copy()
-        row[start:start+4] = route_feature_values(route.status == "success", route.length,
-                                                 route.angle, size)
-        if name in ("keep", "strict"):
-            rows[name+"38"] = row
-        rich = np.concatenate((row, route_details(route, goal, size))).astype(np.float32)
+        rich = _route_row(base, route, goal, size, RICH, route_grid, tip)
         rows[name+"44"] = rich
+        if name in ("keep", "strict"):
+            rows[name+"38"] = rich[:len(BASE)].copy()
         if name in ("strict", "closest"):
-            rows[name+"40"] = rich[:len(BASIC)]
+            rows[name+"40"] = rich[:len(BASIC)].copy()
         if name in ("keep", "closest"):
             evidence = map_evidence(route_grid, tip, goal, route)
             rows[name+"50"] = np.concatenate((rich, evidence)).astype(np.float32)

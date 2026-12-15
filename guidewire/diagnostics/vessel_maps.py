@@ -79,15 +79,18 @@ def _flatten(clean):
     return np.clip(.5 * clean / np.maximum(wire.gaussian(clean, SIGMA), 1e-3), 0, 1)
 
 
-def _processed(flat, ignored, device):
-    faded = np.minimum(1, flat + .7 * wire.wire_response(flat, ignored, window=7))
-    return response(faded, ignored, device), response(flat, ignored, device)
+def _fade(flat, ignored):
+    return np.minimum(1, flat + .7 * wire.wire_response(flat, ignored, window=7))
 
 
-def layered_maps(prepared, device="cpu"):
-    """Share prior selection and alignment between Fade and Keep."""
-    clean, ignored, _ = prepared[-1]
-    faded, keep = _processed(_flatten(clean), ignored, device)
+def _processed(clean, ignored, device, keep_thin_lines):
+    flat = _flatten(clean)
+    if not keep_thin_lines:
+        flat = _fade(flat, ignored)
+    return response(flat, ignored, device)
+
+
+def _aligned_prior(prepared):
     scores = rank_history(prepared)
     reference = _texture(*prepared[-1])
     details = {"area": scores, "frame": None, "shift_yx": None}
@@ -96,10 +99,38 @@ def layered_maps(prepared, device="cpu"):
             break
         shift = alignment(reference, _texture(*prepared[i]))
         if shift is not None:
-            earlier, exclude, _ = prepared[i]
-            prior_faded, prior_keep = _processed(_flatten(earlier), exclude, device)
-            faded = fuse(faded, prior_faded, shift, ignored, exclude)
-            keep = fuse(keep, prior_keep, shift, ignored, exclude)
             details.update(frame=i + 1, shift_yx=shift)
             break
+    return details
+
+
+def layered_map(prepared, keep_thin_lines, device="cpu"):
+    """Build only the map needed by a single decision."""
+    clean, ignored, _ = prepared[-1]
+    current = _processed(clean, ignored, device, keep_thin_lines)
+    details = _aligned_prior(prepared)
+    if details["frame"] is not None:
+        earlier, exclude, _ = prepared[details["frame"] - 1]
+        prior = _processed(earlier, exclude, device, keep_thin_lines)
+        current = fuse(current, prior, details["shift_yx"], ignored, exclude)
+    return current
+
+
+def _paired_responses(clean, ignored, device):
+    flat = _flatten(clean)
+    faded = _fade(flat, ignored)
+    return response(faded, ignored, device), response(flat, ignored, device)
+
+
+def layered_maps(prepared, device="cpu"):
+    """Share prior selection, alignment and flattening between Fade and Keep."""
+    clean, ignored, _ = prepared[-1]
+    faded, keep = _paired_responses(clean, ignored, device)
+    details = _aligned_prior(prepared)
+    if details["frame"] is not None:
+        earlier, exclude, _ = prepared[details["frame"] - 1]
+        prior_faded, prior_keep = _paired_responses(earlier, exclude, device)
+        shift = details["shift_yx"]
+        faded = fuse(faded, prior_faded, shift, ignored, exclude)
+        keep = fuse(keep, prior_keep, shift, ignored, exclude)
     return faded, keep, details
