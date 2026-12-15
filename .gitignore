@@ -27,3 +27,6 @@ docs/sabrina
 # Local experiment artifacts are not part of the incremental training setup.
 docs/grp1/results/
 docs/grp1/analysis/
+
+# Personal Perlmutter settings
+configs/geometry/local.env

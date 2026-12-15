@@ -1,9 +1,11 @@
 """Train and compare wire-vessel transformer arms on the geometry cache.
 
 Real data stays on Perlmutter. Reads ``train.pt`` and ``validation.pt`` from
-``guidewire.geometry.extract``; no test data exists in the cache. Each arm
-trains with several seeds using the shared ``temporal.evaluation.fit`` loop
-(class-weighted loss, checkpoint selected by validation balanced accuracy).
+``guidewire.geometry.extract``. Each arm trains with several seeds using the
+shared ``temporal.evaluation.fit`` loop (class-weighted loss, checkpoint
+selected by validation balanced accuracy). With ``--evaluate-test`` the
+selected checkpoint of every arm and seed is also scored once on ``test.pt``
+(extracted with ``--with-test``); test never influences training or selection.
 Reports hold aggregate metrics only and go to a new private directory.
 """
 
@@ -53,22 +55,27 @@ def parameter_count(model):
     return sum(p.numel() for p in model.parameters() if p.requires_grad)
 
 
-def run_probe(name, train, validation):
+def run_probe(name, train, validation, test=None):
     """Logistic regression on series features; C chosen on validation like the static probes."""
     mode = PROBES[name]
     train_x = series_features(train[4].cpu(), mode).numpy()
     val_x = series_features(validation[4].cpu(), mode).numpy()
     train_y, val_y = train[-1].cpu().numpy(), validation[-1].cpu().numpy()
     model, trials = fit_probe(train_x, train_y, val_x, val_y)
-    return {"features": train_x.shape[1], "trials": trials,
-            "train": metrics(train_y, model.predict_proba(train_x)[:, 1]),
-            "validation": metrics(val_y, model.predict_proba(val_x)[:, 1])}
+    report = {"features": train_x.shape[1], "trials": trials,
+              "train": metrics(train_y, model.predict_proba(train_x)[:, 1]),
+              "validation": metrics(val_y, model.predict_proba(val_x)[:, 1])}
+    if test is not None:
+        test_x = series_features(test[4].cpu(), mode).numpy()
+        report["test"] = metrics(test[-1].cpu().numpy(), model.predict_proba(test_x)[:, 1])
+    return report
 
 
-def run_arm(config, train, validation, *, seed, training, checkpoint=None):
+def run_arm(config, train, validation, *, seed, training, checkpoint=None, test=None):
     """One seed of one ``model_config``: fitted model metrics plus the frame-shuffle control.
 
     With ``checkpoint`` (a path), the selected weights are saved with their config.
+    With ``test``, the selected weights are also scored on it.
     """
     torch.manual_seed(seed)
     model = build_model(config).to(train[-1].device)
@@ -82,6 +89,8 @@ def run_arm(config, train, validation, *, seed, training, checkpoint=None):
         "training_seconds": result["training_seconds"],
         "train": assess(model, train), "validation": assess(model, validation),
     }
+    if test is not None:
+        report["test"] = assess(model, test)
     if config["frames"] == "all":
         shuffled = assess(model, shuffled_frames(validation, seed))
         report["validation_frame_shuffle"] = shuffled
@@ -118,6 +127,25 @@ def summary_lines(results):
         lines.append("| {} | {} | {} | {} | {} | {} | {} | {} |".format(
             name, runs[0]["parameters"], cell("balanced_accuracy"), cell("retract_recall"),
             cell("advance_recall"), cell("roc_auc"), shuffle, cell("balanced_accuracy", "train")))
+    if any("test" in result or "test" in result.get("seeds", [{}])[0] for result in results.values()):
+        lines += test_lines(results)
+    return lines
+
+
+def test_lines(results):
+    """Held-out test metrics of each arm's validation-selected checkpoints."""
+    lines = ["", "## Held-out test", "",
+             "Each seed's checkpoint was selected on validation; test was scored once.", "",
+             "| Arm | Test acc | Test BA | Retract recall | Advance recall | ROC AUC |",
+             "|---|---:|---:|---:|---:|---:|"]
+    keys = ("accuracy", "balanced_accuracy", "retract_recall", "advance_recall", "roc_auc")
+    for name, result in results.items():
+        if name in PROBES:
+            cells = ["{:.3f}".format(result["test"][key]) for key in keys]
+        else:
+            cells = ["{:.3f} ± {:.3f}".format(*mean_sd(run["test"][key] for run in result["seeds"]))
+                     for key in keys]
+        lines.append("| {} | {} |".format(name, " | ".join(cells)))
     return lines
 
 
@@ -156,6 +184,8 @@ def build_parser():
     parser.add_argument("--seeds", type=int, default=3)
     parser.add_argument("--save-checkpoints", action="store_true",
                         help="Save each seed's selected weights and config in the output directory")
+    parser.add_argument("--evaluate-test", action="store_true",
+                        help="Also score each selected checkpoint on test.pt (extract with --with-test)")
 
     custom = parser.add_argument_group("custom arm components (unset ones come from --base)")
     custom.add_argument("--base", default="hybrid_vessel", choices=list(ARMS))
@@ -233,25 +263,32 @@ def main(argv=None):
     arms = resolve_arms(args, parser)
     train = load(args.cache_dir / "train.pt", args.device)
     validation = load(args.cache_dir / "validation.pt", args.device)
+    test = None
+    if args.evaluate_test:
+        if not (args.cache_dir / "test.pt").is_file():
+            parser.error("--evaluate-test needs test.pt; extract the cache with --with-test")
+        test = load(args.cache_dir / "test.pt", args.device)
     args.output_dir.mkdir(parents=True, exist_ok=False)
     training = dict(epochs=args.epochs, patience=args.patience, batch_size=args.batch_size,
                     lr=args.lr, weight_decay=args.weight_decay)
     results, start = {}, time.perf_counter()
     for name, arm in arms:
         if isinstance(arm, str):
-            results[name] = run_probe(arm, train, validation)
+            results[name] = run_probe(arm, train, validation, test)
         else:
             print("{}: {}".format(name, describe(arm)), flush=True)
             results[name] = {"config": arm, "seeds": [
                 run_arm(arm, train, validation, seed=seed, training=training,
                         checkpoint=(args.output_dir / "{}_seed{}.pt".format(name, seed)
-                                    if args.save_checkpoints else None))
+                                    if args.save_checkpoints else None), test=test)
                 for seed in range(args.seeds)]}
         print("{} done, {:.0f} s".format(name, time.perf_counter() - start), flush=True)
     report = {"cache_dir": str(args.cache_dir), "training": training,
               "sizes": {key: getattr(args, key) for key in SIZES}, "majority_balanced_accuracy": 0.5,
               "validation_cases": int(len(validation[-1])),
               "validation_advance": int(validation[-1].sum()), "results": results}
+    if test is not None:
+        report.update(test_cases=int(len(test[-1])), test_advance=int(test[-1].sum()))
     (args.output_dir / "results.json").write_text(
         json.dumps(report, indent=2, allow_nan=False, default=float) + "\n", encoding="utf-8")
     lines = summary_lines(results)
