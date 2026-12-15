@@ -20,7 +20,7 @@ import numpy as np
 import torch
 from torch import nn
 
-from guidewire.data.dataset import GuidewireDataset
+from guidewire.data.dataset import GuidewireDataset, decode_workers
 from guidewire.encoders.crop import encode_images
 from guidewire.evaluation.probes import check_partitions, episode_interval, metrics
 from guidewire.nnunet.export import read_wire_marks
@@ -45,7 +45,8 @@ from guidewire.pipeline.features import (
     prepare_crops,
     transformer_inputs,
 )
-from guidewire.pipeline.latency import benchmark_decisions
+from guidewire.pipeline.inference import Inference
+from guidewire.pipeline.latency import benchmark_decisions, default_workers
 from guidewire.pipeline.nnunet_infer import (
     available_folds,
     cached_or_predict,
@@ -90,9 +91,10 @@ def _require_scratch(path, root, label):
 
 
 def _load_partition(dataset, args):
+    """Decode every distinct frame once, concurrently. Overlapping windows share frames."""
     indices = range(len(dataset))[:args.limit]
-    return [dataset.read_window(i, args.history_frames, marked_goal=args.crop_encoder != "none")
-            for i in indices]
+    return dataset.read_windows(indices, args.history_frames, marked_goal=args.crop_encoder != "none",
+                                workers=getattr(args, "workers", None) or decode_workers())
 
 
 def _marks_by_case(marks_csv, dataset):
@@ -191,7 +193,52 @@ def extract_crop_features(cases, prepare, encoder, device, cache_file, *, crop_h
     return payload
 
 
-def extract_heuristic_geometry(cases, static_mask, device, cache_file):
+def _reference_geometry(case, static_mask, device):
+    detection = heuristic_detection(
+        case["history"], case["depth_relative_mm"], static_mask=static_mask, device=device
+    )
+    history_masks = heuristic_history_masks(
+        case["history"], static_mask=static_mask, device=device
+    )
+    _geometry, vector = case_geometry_features(
+        case, detection, history_masks=history_masks, static_mask=static_mask, device=device
+    )
+    return detection, vector
+
+
+def _cached_row(detection, vector):
+    """Exactly the values one geometry cache row stores."""
+    return (np.asarray(vector, dtype=np.float32), detection.missing_tip,
+            (-1, -1) if detection.tip_xy is None else tuple(detection.tip_xy),
+            (-1.0, -1.0) if detection.centroid_xy is None else tuple(np.float32(detection.centroid_xy)))
+
+
+def _engine_geometry(cases, prepare, device, workers, verify):
+    """The overlapped Inference path, prefetching the next case's CPU scans.
+
+    The first ``verify`` cases also run the reference path, and every stored
+    value must match exactly before the cache is written.
+    """
+    workers = workers or default_workers(device, len(cases[0]["history"]))
+    with Inference(prepare, None, None, device, workers=workers) as engine:
+        rows = engine.stream(range(len(cases)), cases.__getitem__, overlap=True)
+        for i, (decision, _) in enumerate(rows):
+            vector = decision.numeric[:len(GEOMETRY_NAMES)]
+            if i < verify:
+                expected = _cached_row(*_reference_geometry(cases[i], prepare.static_mask, device))
+                actual = _cached_row(decision.detection, vector)
+                if not (np.array_equal(expected[0], actual[0]) and expected[1:] == actual[1:]):
+                    raise RuntimeError(f"Inference geometry differs from the reference for case {i}. "
+                                       "Rerun with --geometry-impl reference")
+            yield decision.detection, vector
+
+
+def extract_heuristic_geometry(cases, static_mask, device, cache_file, *, prepare=None, workers=None,
+                               verify=2):
+    """Heuristic geometry cache. ``prepare`` selects the overlapped Inference path.
+
+    Without it, or with image filters, each case runs the serial reference.
+    """
     expected = [str(case["case_id"]) for case in cases]
     if cache_file.is_file():
         payload = np.load(cache_file, allow_pickle=False)
@@ -202,16 +249,13 @@ def extract_heuristic_geometry(cases, static_mask, device, cache_file):
     features, missing, tips, centroids = [], [], [], []
     start = time.perf_counter()
     detections = []
-    for case in cases:
-        detection = heuristic_detection(
-            case["history"], case["depth_relative_mm"], static_mask=static_mask, device=device
-        )
-        history_masks = heuristic_history_masks(
-            case["history"], static_mask=static_mask, device=device
-        )
-        _geometry, vector = case_geometry_features(
-            case, detection, history_masks=history_masks, static_mask=static_mask, device=device
-        )
+    if prepare is not None and not prepare.image_filters and cases:
+        if prepare.static_mask is not static_mask:
+            raise ValueError("Use the preprocessor's static mask")
+        rows = _engine_geometry(cases, prepare, device, workers, verify)
+    else:
+        rows = (_reference_geometry(case, static_mask, device) for case in cases)
+    for detection, vector in rows:
         features.append(vector)
         missing.append(detection.missing_tip)
         tips.append((-1, -1) if detection.tip_xy is None else detection.tip_xy)
@@ -317,12 +361,201 @@ def _probabilities(head, data):
         return head(*data[:-1]).softmax(-1)[:, 1].cpu().numpy()
 
 
-def fit_arm(train, validation, *, feature_dim, seed, epochs, patience, device):
+TRAIN_IMPLS = ("fast", "reference", "batched")
+
+
+def _all_finite(tensors):
+    return torch.cat([tensor.detach().reshape(-1) for tensor in tensors]).isfinite().all()
+
+
+def _class_counts(labels):
+    counts = torch.bincount(labels, minlength=2).tolist()
+    if 0 in counts[:2]:
+        raise ValueError("Both classes required for comparable metrics")
+    return counts[:2]
+
+
+def _recalled(logits, labels):
+    """[..., 2] correct RETRACT and ADVANCE counts at the fixed 0.5 cutoff, on the device."""
+    predicted = logits.softmax(-1)[..., 1] >= 0.5
+    return torch.stack(((~predicted & (labels == 0)).sum(-1), (predicted & (labels == 1)).sum(-1)), -1)
+
+
+def _balanced_accuracy(correct, counts):
+    # Same float64 recalls and mean as sklearn's recall_score(...).mean().
+    return (correct[0] / counts[0] + correct[1] / counts[1]) / 2
+
+
+def _fit_fast(head, train, validation, *, epochs=100, patience=15, batch_size=32, lr=0.001,
+              weight_decay=0.001, seed=0):
+    """temporal.fit without per-step host reads, unused metrics or the training-set pass.
+
+    The seeded order, dropout draws, kernels and checkpoint rule are unchanged,
+    so the selected weights, best epoch and epochs run are bitwise identical.
+    Validation balanced accuracy comes from the same full-batch logits. One
+    host read per epoch carries it and a device flag for a non-finite loss,
+    gradient or weight, which raises at the end of that epoch instead of at
+    its step.
+    """
+    if min(epochs, patience, batch_size) < 1 or lr <= 0 or weight_decay < 0:
+        raise ValueError("Invalid training budget")
+    labels = train[-1]
+    counts = torch.bincount(labels, minlength=2)
+    if (counts == 0).any():
+        raise ValueError("Both training labels required")
+    validation_counts = _class_counts(validation[-1])
+    loss_fn = nn.CrossEntropyLoss(weight=len(labels) / (2 * counts.float()))
+    params = list(head.parameters())
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    generator = torch.Generator().manual_seed(seed)
+    finite = torch.ones((), dtype=torch.bool, device=labels.device)
+    best_score, best_epoch, best_state = -1., 0, None
+    for epoch in range(1, epochs + 1):
+        head.train()
+        order = torch.randperm(len(labels), generator=generator).to(labels.device)
+        for indices in order.split(batch_size):
+            optimizer.zero_grad(set_to_none=True)
+            logits = head(*(x[indices] for x in train[:-1]))
+            loss = loss_fn(logits, labels[indices])
+            loss.backward()
+            if any(p.grad is None for p in params):
+                raise RuntimeError("Missing/non-finite gradient")
+            with torch.no_grad():
+                finite &= loss.isfinite() & _all_finite([p.grad for p in params])
+            nn.utils.clip_grad_norm_(params, 1.0)
+            optimizer.step()
+            with torch.no_grad():
+                finite &= _all_finite(params)
+        head.eval()
+        with torch.no_grad():
+            correct = _recalled(head(*validation[:-1]), validation[-1])
+        *correct, ok = torch.cat((correct, finite[None].long())).tolist()
+        if not ok:
+            raise RuntimeError("Non-finite loss, gradient or weights")
+        score = _balanced_accuracy(correct, validation_counts)
+        if score > best_score:
+            best_score, best_epoch = score, epoch
+            best_state = {key: value.detach().clone() for key, value in head.state_dict().items()}
+        if epoch - best_epoch >= patience:
+            break
+    head.load_state_dict(best_state)
+    head.eval()
+    return {"best_epoch": best_epoch, "epochs_run": epoch}
+
+
+def _stacked_mlp(heads):
+    """Stacked [seeds, ...] copies of identical Linear-ReLU-Dropout-Linear heads."""
+    for head in heads:
+        if not (isinstance(head, nn.Sequential) and len(head) == 4 and isinstance(head[0], nn.Linear)
+                and isinstance(head[1], nn.ReLU) and isinstance(head[2], nn.Dropout)
+                and isinstance(head[3], nn.Linear)):
+            raise ValueError("Batched seeds require the make_head MLP")
+    names = ("0.weight", "0.bias", "3.weight", "3.bias")
+    return [torch.stack([head.state_dict()[name] for head in heads]).detach().clone().requires_grad_()
+            for name in names], heads[0][2].p
+
+
+def _fit_batched(heads, seeds, train, validation, *, epochs=100, patience=15, batch_size=32, lr=0.001,
+                 weight_decay=0.001):
+    """Train one head per seed together with batched matrix products.
+
+    Each seed keeps its own initial weights, minibatch order, class weights,
+    gradient clipping, AdamW state and checkpoint rule. Dropout masks come
+    from one stream and batched products round differently, so results are
+    statistically equivalent to ``_fit_fast``, not bitwise equal, and depend
+    on the seed list. Selected weights are written back into ``heads``.
+    """
+    if min(epochs, patience, batch_size) < 1 or lr <= 0 or weight_decay < 0:
+        raise ValueError("Invalid training budget")
+    labels = train[-1]
+    counts = torch.bincount(labels, minlength=2)
+    if (counts == 0).any():
+        raise ValueError("Both training labels required")
+    validation_counts = _class_counts(validation[-1])
+    class_weights = len(labels) / (2 * counts.float())
+    params, dropout = _stacked_mlp(heads)
+    w1, b1, w2, b2 = params
+    optimizer = torch.optim.AdamW(params, lr=lr, weight_decay=weight_decay)
+    generators = [torch.Generator().manual_seed(seed) for seed in seeds]
+    count = len(seeds)
+    torch.manual_seed(seeds[0])
+
+    def forward(x, training):
+        hidden = torch.baddbmm(b1[:, None], x, w1.transpose(1, 2)).relu()
+        hidden = nn.functional.dropout(hidden, dropout, training=training)
+        return torch.baddbmm(b2[:, None], hidden, w2.transpose(1, 2))
+
+    finite = torch.ones((), dtype=torch.bool, device=labels.device)
+    best = [param.detach().clone() for param in params]
+    best_score, best_epoch, stopped = [-1.] * count, [0] * count, [None] * count
+    inputs = train[0]
+    for epoch in range(1, epochs + 1):
+        orders = torch.stack([torch.randperm(len(labels), generator=g) for g in generators]).to(labels.device)
+        for indices in orders.split(batch_size, dim=1):
+            optimizer.zero_grad(set_to_none=True)
+            target = labels[indices]
+            logits = forward(inputs[indices], True)
+            nll = nn.functional.cross_entropy(logits.reshape(-1, 2), target.reshape(-1), weight=class_weights,
+                                              reduction="none").view(count, -1)
+            # Per seed, CrossEntropyLoss(weight) averages by the summed target weights.
+            loss = nll.sum(1) / class_weights[target].sum(1)
+            loss.sum().backward()
+            with torch.no_grad():
+                grads = [param.grad for param in params]
+                finite &= loss.isfinite().all() & _all_finite(grads)
+                norm = torch.stack([g.flatten(1).pow(2).sum(1) for g in grads]).sum(0).sqrt()
+                scale = (1.0 / (norm + 1e-6)).clamp(max=1.0)
+                for g in grads:
+                    g.mul_(scale.view(-1, *[1] * (g.dim() - 1)))
+            optimizer.step()
+            with torch.no_grad():
+                finite &= _all_finite(params)
+        with torch.no_grad():
+            x = validation[0].expand(count, -1, -1)
+            correct = _recalled(forward(x, False), validation[-1])
+        rows = torch.cat((correct.flatten(), finite[None].long())).tolist()
+        if not rows[-1]:
+            raise RuntimeError("Non-finite loss, gradient or weights")
+        for s in range(count):
+            if stopped[s] is not None:
+                continue
+            score = _balanced_accuracy(rows[2 * s:2 * s + 2], validation_counts)
+            if score > best_score[s]:
+                best_score[s], best_epoch[s] = score, epoch
+                with torch.no_grad():
+                    for kept, param in zip(best, params):
+                        kept[s].copy_(param[s])
+            if epoch - best_epoch[s] >= patience:
+                stopped[s] = epoch
+        if all(stop is not None for stop in stopped):
+            break
+    names = ("0.weight", "0.bias", "3.weight", "3.bias")
+    results = []
+    for s, head in enumerate(heads):
+        head.load_state_dict({name: kept[s] for name, kept in zip(names, best)})
+        head.eval()
+        results.append({"best_epoch": best_epoch[s], "epochs_run": stopped[s] or epoch})
+    return results
+
+
+def _seeded_head(train, feature_dim, seed, device):
     torch.manual_seed(seed)
     np.random.seed(seed)
-    head = make_head(feature_dim, train[0].shape[1] - 2 * feature_dim).to(device)
+    return make_head(feature_dim, train[0].shape[1] - 2 * feature_dim).to(device)
+
+
+def fit_arm(train, validation, *, feature_dim, seed, epochs, patience, device, impl="fast"):
+    """One seeded head. ``fast`` reproduces temporal.fit bitwise; ``reference`` runs it."""
+    if impl not in ("fast", "reference"):
+        raise ValueError("fit_arm trains one seed; use evaluate_arm for batched seeds")
+    head = _seeded_head(train, feature_dim, seed, device)
     # temporal.fit indexes labels as data[-1] and inputs as data[:-1].
-    result = fit(head, train, validation, epochs=epochs, patience=patience, seed=seed)
+    trainer = fit if impl == "reference" else _fit_fast
+    result = trainer(head, train, validation, epochs=epochs, patience=patience, seed=seed)
+    return _seed_run(head, seed, result, train, validation)
+
+
+def _seed_run(head, seed, result, train, validation):
     probability = _probabilities(head, validation)
     train_probability = _probabilities(head, train)
     y_val = validation[-1].cpu().numpy()
@@ -414,15 +647,20 @@ def advance_diagnostics(train_crop, val_crop, val_geo, runs):
     }
 
 
-def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epochs, patience, device):
+def evaluate_arm(name, train_crop, val_crop, train_geo, val_geo, *, seeds, epochs, patience, device,
+                 impl="fast"):
     use_geometry = name != "crop_only"
     feature_dim = train_crop["goal"].shape[1] if "goal" in train_crop else 0
     train = _tensors(train_crop, train_geo, device, use_geometry)
     validation = _tensors(val_crop, val_geo, device, use_geometry)
-    runs = []
-    for seed in seeds:
-        runs.append(fit_arm(train, validation, feature_dim=feature_dim, seed=seed,
-                            epochs=epochs, patience=patience, device=device))
+    if impl == "batched":
+        heads = [_seeded_head(train, feature_dim, seed, device) for seed in seeds]
+        results = _fit_batched(heads, list(seeds), train, validation, epochs=epochs, patience=patience)
+        runs = [_seed_run(head, seed, result, train, validation)
+                for head, seed, result in zip(heads, seeds, results)]
+    else:
+        runs = [fit_arm(train, validation, feature_dim=feature_dim, seed=seed, epochs=epochs,
+                        patience=patience, device=device, impl=impl) for seed in seeds]
     scores = [run["validation"]["balanced_accuracy"] for run in runs]
     best = max(runs, key=lambda run: run["validation"]["balanced_accuracy"])
     return {
@@ -576,6 +814,13 @@ def parse_args(argv=None):
     parser.add_argument("--epochs", type=int, default=100)
     parser.add_argument("--patience", type=int, default=15)
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--workers", type=int, default=None,
+                        help="CPU workers for frame decoding and the geometry cache (default: allocation)")
+    parser.add_argument("--train-impl", choices=TRAIN_IMPLS, default="fast",
+                        help="fast reproduces the reference fit bitwise; batched trains all seeds "
+                             "together with different dropout draws")
+    parser.add_argument("--geometry-impl", choices=("inference", "reference"), default="inference",
+                        help="Heuristic geometry cache path; inference is checked against the reference")
     parser.add_argument("--limit", type=int, default=None, help="Debug only; not a reported comparison")
     parser.add_argument("--benchmark", action=argparse.BooleanOptionalAction, default=None,
                         help="Time decoded-frame decisions (default on for heuristic MLP runs)")
@@ -673,11 +918,14 @@ def main(argv=None, *, replay=None):
     train_crop = crop_features(train_cases, "train")
     val_crop = crop_features(val_cases, "validation")
 
+    engine = dict(prepare=prepare if args.geometry_impl == "inference" else None, workers=args.workers)
     train_heur = extract_heuristic_geometry(
-        train_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_train_v2.npz")
+        train_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_train_v2.npz"),
+        **engine,
     )
     val_heur = extract_heuristic_geometry(
-        val_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_validation_v2.npz")
+        val_cases, prepare.static_mask, args.device, _cache_path(cache_dir, "heuristic_validation_v2.npz"),
+        **engine,
     )
 
     train_nn = val_nn = None
@@ -699,14 +947,17 @@ def main(argv=None, *, replay=None):
         arms["crop_only"] = evaluate_arm(
             "crop_only", train_crop, val_crop, None, None,
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
+            impl=args.train_impl,
         )
         arms["heuristic_crop_geometry"] = evaluate_arm(
             "heuristic_crop_geometry", train_crop, val_crop, train_heur, val_heur,
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
+            impl=args.train_impl,
         )
         arms["nnunet_crop_geometry"] = evaluate_arm(
             "nnunet_crop_geometry", train_crop, val_crop, train_nn, val_nn,
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
+            impl=args.train_impl,
         )
     else:
         geometry_train = train_heur if args.wire_detector == "heuristic" else train_nn
@@ -716,6 +967,7 @@ def main(argv=None, *, replay=None):
         arms[arm_name] = evaluate_arm(
             arm_name, train_crop, val_crop, geometry_train, geometry_val,
             seeds=args.seeds, epochs=args.epochs, patience=args.patience, device=args.device,
+            impl=args.train_impl,
         )
         if args.also_no_encoder:
             def numeric_only(crop):
@@ -724,7 +976,7 @@ def main(argv=None, *, replay=None):
             arms["heuristic_geometry_metadata"] = evaluate_arm(
                 "heuristic_geometry_metadata", numeric_only(train_crop), numeric_only(val_crop),
                 geometry_train, geometry_val, seeds=args.seeds, epochs=args.epochs,
-                patience=args.patience, device=args.device,
+                patience=args.patience, device=args.device, impl=args.train_impl,
             )
 
     fitted = {name: arm.pop("_fitted") for name, arm in arms.items()}
@@ -823,6 +1075,8 @@ def main(argv=None, *, replay=None):
         "classifier": ("geometry + metadata MLP" if encoder is None
                        else "latest + goal MLP with optional geometry and metadata"),
         "seeds": args.seeds,
+        "train_impl": args.train_impl,
+        "geometry_impl": args.geometry_impl,
         "selection": "validation balanced accuracy; earliest epoch on ties via temporal fit",
         "geometry_features": list(GEOMETRY_NAMES),
         "metadata_features": [name for i, name in enumerate(METADATA_NAMES)

@@ -14,7 +14,7 @@ from guidewire.data.dataset import GuidewireDataset
 from guidewire.pipeline.evaluate import make_head, _require_scratch, _scratch_root
 from guidewire.pipeline.features import GEOMETRY_NAMES, build_crop_encoder, build_crop_preprocessor
 from guidewire.pipeline.inference import Inference, Timeline, reference
-from guidewire.pipeline.latency import default_workers
+from guidewire.pipeline.latency import attributed_stages, default_workers
 
 
 def report(name, **values):
@@ -164,6 +164,8 @@ def compare(cases, prepare, encoder, head, device, *, crop_history, workers, rep
     original, expected, middle = measure(baseline, cases, device, repeats)
     report("reference_decoded", **original)
     profile_case("reference_profile", baseline, cases[middle], expected[middle], device, 1)
+    if torch.device(device).type == "cuda":
+        report("reference_attributed", **attributed_stages(baseline, cases, device))
 
     def engine(count, conservative):
         return Inference(prepare, encoder, head, device, workers=count,
@@ -196,6 +198,9 @@ def compare(cases, prepare, encoder, head, device, *, crop_history, workers, rep
                **timing)
         profile_case("optimized_profile", runner.decide, cases[middle], expected[middle],
                      device, repeats)
+        if runner.device.type == "cuda":
+            # One run that splits device time by stage, for comparing stage owners' changes.
+            report("optimized_attributed", workers=count, **attributed_stages(runner.decide, cases, device))
         if read is not None:
             files, _, _ = measure(runner.decide, cases, device, repeats, expected, read)
             report("optimized_file_to_action", workers=count, **files)
