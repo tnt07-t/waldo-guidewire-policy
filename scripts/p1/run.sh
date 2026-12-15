@@ -11,7 +11,7 @@
 # Runs land in $PSCRATCH/waldo-p1-split<N>-*, linked from
 # waldo-p1-split<N>-<recipes>-latest, so different recipe sets never mix.
 # The full output is also saved under $PSCRATCH/waldo-p1-logs.
-# keep40.sh and closest38.sh run this script for one recipe each.
+# keep{38,40,44,50}.sh and closest{38,40,44,50}.sh run this script for one recipe each.
 
 set -euo pipefail
 

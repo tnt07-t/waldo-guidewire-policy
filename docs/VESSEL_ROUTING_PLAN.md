@@ -64,7 +64,7 @@ The default recipes are the C refit, `keep40` and `closest38`.
 `keep40` adds the strict endpoint flag and endpoint-to-goal residual to the Keep route.
 `closest38` keeps the 38-input schema but takes its route inputs from the closest-reachable trace, so a partial route contributes its length and angle while `route_found` stays false.
 Set `RECIPES` to fit others, for example `RECIPES="keep38 keep40 closest38 closest44" scripts/p1/run.sh`.
-To test each P1 recipe on its own against C, run `scripts/p1/keep40.sh` or `scripts/p1/closest38.sh` with the same split arguments.
+To test each P1 recipe on its own against C, run `scripts/p1/keep38.sh`, `scripts/p1/keep40.sh`, `scripts/p1/keep44.sh`, `scripts/p1/keep50.sh`, `scripts/p1/closest38.sh`, `scripts/p1/closest40.sh`, `scripts/p1/closest44.sh`, or `scripts/p1/closest50.sh` with the same split arguments.
 Each one fits only C and that recipe, and its parity check and benchmark cover only those two.
 
 The script refuses to start without `final_project_env` active or without a visible GPU.
