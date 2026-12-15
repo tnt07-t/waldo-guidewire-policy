@@ -1209,8 +1209,8 @@ def thin_pieces(code, crest=None):
     ``crest`` is that frame's ``code_crests``, when the caller computed them on the device.
     """
     o = RELATIVE_WIRE
-    return _coded_pieces(code, crest, width_range=o["width_range"], min_length=o["min_length"],
-                         min_elongation=o["min_elongation"])
+    shape = dict(width_range=o["width_range"], min_length=o["min_length"], min_elongation=o["min_elongation"])
+    return _coded_pieces(code, **shape) if crest is None else _frame_pieces(code, crest, **shape)[0]
 
 
 def wire_crop_box(thin, response, *, crop_size=CROP_SIZE):

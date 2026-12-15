@@ -13,7 +13,8 @@ import torch
 
 from guidewire.data import wire_localization as wire
 from guidewire.data.image_filters import torch_ops
-from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness
+from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness, contrast_vesselness
+from guidewire.diagnostics.device_trace import follow_device
 
 
 GRID_STEP = 3
@@ -61,8 +62,9 @@ def _angle(first, second):
     return float(np.degrees(np.arccos(np.clip(first @ second, -1.0, 1.0))))
 
 
-def _wire_geometry(clean, ignore, margin, flags):
+def _wire_geometry(clean, ignore, margin, flags, *, trace=False):
     # The existing thin-piece stage uses one frame here. Its recurrence output is unused.
+    # ``trace`` follows the device curve past the chosen piece to its distal end (device_trace).
     stage, = wire.relative_stages([clean], [ignore])
     labels, ranking = wire.rank_pieces(stage["thin"], stage["response"])
     if not ranking:
@@ -82,6 +84,13 @@ def _wire_geometry(clean, ignore, margin, flags):
     height, width = ignore.shape
     if ignore[max(0, y - 5):min(height, y + 6), max(0, x - 5):min(width, x + 6)].any():
         flags.append("Tip lies close to a masked region")
+    if trace:
+        followed = follow_device(clean, ignore, margin, selected, tip)
+        if followed.moved:
+            flags.append(followed.status)
+            if followed.tangent is None:
+                flags.append("Wire too short for a tip direction")
+            return followed.wire_mask, followed.tip_xy, followed.tangent
 
     distance = distances[distal]
     near_tip = selected & (distance > 0) & (distance <= DIRECTION_WINDOW)
@@ -466,8 +475,15 @@ def wire_candidates(frame):
     return stage["thin"], stage["response"]
 
 
-def analyze_frame(f6, goal_xy, *, device="cpu"):
-    """Return a reviewable geometry estimate with all points in native (x, y) pixels."""
+VESSEL_FILTERS = {"frangi": cleaned_vesselness, "contrast": contrast_vesselness}
+
+
+def analyze_frame(f6, goal_xy, *, device="cpu", vessels="frangi", trace=False):
+    """Return a reviewable geometry estimate with all points in native (x, y) pixels.
+
+    ``vessels`` picks the global-``c`` Frangi port or the local-contrast variant.
+    ``trace`` follows the device curve to its distal end before choosing the tip.
+    """
     clean, ignore, margin = _prepare_frame(f6)
     height, width = clean.shape
     x, y = map(float, goal_xy)
@@ -477,12 +493,12 @@ def analyze_frame(f6, goal_xy, *, device="cpu"):
     with torch.inference_mode(), torch_ops.exact_float32():
         clean_tensor = torch.as_tensor(clean, device=device)[None, None]
         ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]
-        response = cleaned_vesselness(clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
+        response = VESSEL_FILTERS[vessels](clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
 
     flags = []
     if ignore[round(y), round(x)]:
         flags.append("Goal lies in a masked region")
-    mask, tip, wire_direction = _wire_geometry(clean, ignore, margin, flags)
+    mask, tip, wire_direction = _wire_geometry(clean, ignore, margin, flags, trace=trace)
     route, route_direction = np.empty((0, 2)), None
     if tip is not None:
         route, route_direction = _find_route(response, ignore, tip, goal, flags)

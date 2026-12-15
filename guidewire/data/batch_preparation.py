@@ -271,8 +271,11 @@ def _dense_chunks(entries, device):
     table = torch.from_numpy(np.arange(256, dtype=np.float32) / 255.0).to(device)
 
     def on_device(array):
-        # Frames scanned on the device are tensors there already; host scans are numpy.
-        return array.to(device) if torch.is_tensor(array) else torch.from_numpy(array).to(device)
+        # Frames scanned on the device are tensors there already; host scans are numpy, often
+        # read-only views of Pillow buffers, which torch must not wrap.
+        if torch.is_tensor(array):
+            return array.to(device)
+        return torch.from_numpy(array if array.flags.writeable else array.copy()).to(device)
 
     sizes = {}
     for entry in entries:
