@@ -8,8 +8,10 @@
 # Runs the P1 unit tests once, the CPU parity check on split 0, then for each
 # split trains C (baseline) and RECIPES on seeds 0-2 and benchmarks them.
 # Optional: RECIPES (default "keep40 closest38"), WORKERS (default 8), DATA_DIR.
-# Runs land in $PSCRATCH/waldo-p1-split<N>-*, linked from waldo-p1-split<N>-latest.
+# Runs land in $PSCRATCH/waldo-p1-split<N>-*, linked from
+# waldo-p1-split<N>-<recipes>-latest, so different recipe sets never mix.
 # The full output is also saved under $PSCRATCH/waldo-p1-logs.
+# keep40.sh and closest38.sh run this script for one recipe each.
 
 set -euo pipefail
 
@@ -27,8 +29,9 @@ python -c "import torch, sys; sys.exit(not torch.cuda.is_available())" \
 cd "$(dirname "${BASH_SOURCE[0]}")/../.."
 export DATA_DIR="${DATA_DIR:-$PSCRATCH/CS5470_FinalProject/shorthorizon2}"
 read -r -a RECIPES <<< "${RECIPES:-keep40 closest38}"
+TAG="$(IFS=+; echo "${RECIPES[*]}")"
 mkdir -p "$PSCRATCH/waldo-p1-logs"
-log="$PSCRATCH/waldo-p1-logs/run-$(date +%Y%m%d-%H%M%S).log"
+log="$PSCRATCH/waldo-p1-logs/$TAG-$(date +%Y%m%d-%H%M%S)-$$.log"
 exec > >(tee -a "$log") 2>&1
 
 dirty=clean
@@ -41,11 +44,12 @@ python -c "import torch; print('torch', torch.__version__, '|', torch.cuda.get_d
 python -m unittest tests.test_p1_maps tests.test_p1_routes
 for split in "${SPLITS[@]}"; do
     if [ "$split" = 0 ]; then
-        python -u -m guidewire.pipeline.p1_parity --split-position 0 --cases 24
+        python -u -m guidewire.pipeline.p1_parity --split-position 0 --cases 24 \
+            --recipes baseline "${RECIPES[@]}"
     fi
     python -u -m guidewire.pipeline.train_p1 --split-position "$split" \
         --recipes baseline "${RECIPES[@]}" --workers "${WORKERS:-8}"
-    run="$(readlink -f "$PSCRATCH/waldo-p1-split$split-latest")"
+    run="$(readlink -f "$PSCRATCH/waldo-p1-split$split-$TAG-latest")"
     python -u -m guidewire.pipeline.benchmark_p1 --split-position "$split" --run "$run" \
         --variants "${RECIPES[@]}" | tee "$run/benchmark.json"
 done

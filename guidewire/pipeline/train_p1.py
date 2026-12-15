@@ -78,9 +78,10 @@ def extract(dataset, settings, recipes, workers, output):
     return {name: (torch.as_tensor(array, device=device), targets) for name, array in arrays.items()}
 
 
-def link_latest(output, scratch, split):
-    """Point waldo-p1-split<N>-latest at the newest completed run."""
-    link = scratch / f"waldo-p1-split{split}-latest"
+def link_latest(output, scratch, split, recipes):
+    """Point waldo-p1-split<N>-<recipes>-latest at the newest completed run of those recipes."""
+    tag = "+".join(name for name in recipes if name != "baseline") or "baseline"
+    link = scratch / f"waldo-p1-split{split}-{tag}-latest"
     temporary = link.with_name(link.name + f".{os.getpid()}")
     temporary.symlink_to(output)
     os.replace(temporary, link)
@@ -132,7 +133,7 @@ def main():
         print(name, "mean validation balanced accuracy",
               np.mean([row["balanced_accuracy"] for row in scores]), flush=True)
     (output / "summary.json").write_text(json.dumps(summary, indent=2))
-    link_latest(output, scratch, args.split_position)
+    link_latest(output, scratch, args.split_position, recipes)
 
 
 if __name__ == "__main__":

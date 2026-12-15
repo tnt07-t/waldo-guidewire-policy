@@ -64,10 +64,13 @@ The default recipes are the C refit, `keep40` and `closest38`.
 `keep40` adds the strict endpoint flag and endpoint-to-goal residual to the Keep route.
 `closest38` keeps the 38-input schema but takes its route inputs from the closest-reachable trace, so a partial route contributes its length and angle while `route_found` stays false.
 Set `RECIPES` to fit others, for example `RECIPES="keep38 keep40 closest38 closest44" scripts/p1/run.sh`.
+To test each P1 recipe on its own against C, run `scripts/p1/keep40.sh` or `scripts/p1/closest38.sh` with the same split arguments.
+Each one fits only C and that recipe, and its parity check and benchmark cover only those two.
 
 The script refuses to start without `final_project_env` active or without a visible GPU.
 It runs the P1 unit tests once and the CPU parity check before split 0.
-For each split it then trains, updates `$PSCRATCH/waldo-p1-split<N>-latest`, and writes the latency report to `benchmark.json` in that run.
+For each split it then trains, updates `$PSCRATCH/waldo-p1-split<N>-<recipes>-latest` (for example `waldo-p1-split0-keep40-latest`), and writes the latency report to `benchmark.json` in that run.
+Different recipe sets keep separate links, so the two single-recipe scripts can run in separate allocations at the same time.
 A failed test, replay mismatch or training error stops the script.
 The full output is saved under `$PSCRATCH/waldo-p1-logs`.
 

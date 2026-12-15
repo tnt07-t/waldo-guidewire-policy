@@ -56,18 +56,18 @@ def _timed(function, device, *args):
     return result, 1000 * (time.perf_counter() - start)
 
 
-def compare(cases, mask, device):
+def compare(cases, mask, device, recipes):
     route = SCHEMAS["baseline"].index("route_found")
     drift = {name: {"rows_changed": 0, "route_found_flips": 0, "max_abs_difference": 0.}
-             for name in SCHEMAS}
-    replay = {name: 0 for name in SCHEMAS}
+             for name in recipes}
+    replay = {name: 0 for name in recipes}
     times = {"reference_ms": [], "device_ms": []}
     for case in cases:
         expected, reference_ms = _timed(reference_inputs, device, case, mask, device)
-        rows, device_ms = _timed(model_inputs, device, case, mask, device)
+        rows, device_ms = _timed(model_inputs, device, case, mask, device, recipes)
         times["reference_ms"].append(reference_ms)
         times["device_ms"].append(device_ms)
-        for name in SCHEMAS:
+        for name in recipes:
             difference = np.abs(rows[name].astype(np.float64) - expected[name])
             entry = drift[name]
             entry["rows_changed"] += int(not np.allclose(rows[name], expected[name],
@@ -86,6 +86,8 @@ def main():
     parser.add_argument("--cases", type=int, default=24)
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
     parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
+    parser.add_argument("--recipes", nargs="+", choices=tuple(SCHEMAS), default=tuple(SCHEMAS),
+                        help="Recipes to check; the C refit (baseline) is always included")
     args = parser.parse_args()
     if args.cases < 2:
         parser.error("--cases must be at least 2")
@@ -100,7 +102,8 @@ def main():
     # Warm kernels and caches outside the comparison.
     reference_inputs(cases[0], mask, device)
     model_inputs(cases[0], mask, device)
-    drift, replay, times = compare(cases, mask, device)
+    recipes = ("baseline", *dict.fromkeys(name for name in args.recipes if name != "baseline"))
+    drift, replay, times = compare(cases, mask, device, recipes)
     print(json.dumps({
         "split_position": args.split_position, "partition": "train", "cases": len(cases),
         "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
