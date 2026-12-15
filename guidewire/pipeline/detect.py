@@ -218,12 +218,43 @@ def detection_heading(detection, shape):
     tip = detection.tip_xy
     if detection.missing_tip or detection.mask.shape != shape or not detection.mask.any():
         return None
+    if geo.FAST_ROUTE:
+        return _boxed_heading(detection.mask, tip)
     try:
         ends, first, second = wire.end_distances(largest_component(detection.mask))
     except ValueError:
         return None
     distance = first if ends[0] == tip else second
     return heading_from_distances(detection.mask, distance, tip)
+
+
+def _boxed_heading(mask, tip):
+    """``detection_heading`` inside the mask's bounding box, with three geodesic searches.
+
+    Cropping keeps the raster order of mask pixels, so labels, the first seed pixel and
+    argmax ties match. ``geodesic_distance`` already crops to its region internally, so
+    the distances are identical. ``end_distances`` repeats the second end search, reused here.
+    """
+    rows = np.flatnonzero(mask.any(axis=1))
+    cols = np.flatnonzero(mask.any(axis=0))
+    top, left = int(rows[0]), int(cols[0])
+    local = mask[top:int(rows[-1]) + 1, left:int(cols[-1]) + 1]
+    piece = largest_component(local)
+    ys, xs = np.nonzero(piece)
+    seed = np.zeros(piece.shape, dtype=bool)
+    seed[ys[0], xs[0]] = True
+    ends, distances = [], []
+    for _ in range(3):
+        distance = wire.geodesic_distance(piece, seed)
+        if ends:
+            distances.append(distance)
+        if len(ends) < 2:
+            x, y = wire.farthest_point(distance, piece)
+            ends.append((x + left, y + top))
+            seed = np.zeros(piece.shape, dtype=bool)
+            seed[y, x] = True
+    distance = distances[0] if ends[0] == tip else distances[1]
+    return heading_from_distances(local, distance, tip, origin=(left, top))
 
 
 def heading_from_distances(mask, distance, tip, *, origin=(0, 0)):
