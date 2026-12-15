@@ -114,15 +114,19 @@ def _detection(detector, mask, *, flags=()):
     )
 
 
-def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device="cpu"):
-    """Strongest recurring thin piece on the newest history frame."""
+def heuristic_stages(history, *, static_mask=None, device="cpu"):
+    """Shared wire stages for the tip and the per-frame history masks."""
     grays, ignores = [], []
     for image in history:
         gray = wire.gray_array(image)
         margin = wire._effective_margin(gray.shape)
         ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
         grays.append(gray)
-    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
+    return wire.batched_stages(grays, ignores, device=device, faint=False)
+
+
+def detection_from_stages(stages, depth_relative_mm):
+    """Strongest recurring thin piece on the newest history frame."""
     chosen = wire.select_wire(stages, depth_relative_mm)
     flags = () if chosen["tip"] is not None else ("No thin wire candidate",)
     detection = _detection("heuristic", chosen["wire"], flags=flags)
@@ -145,15 +149,8 @@ def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device=
     return detection
 
 
-def heuristic_history_masks(history, *, static_mask=None, device="cpu"):
+def history_masks_from_stages(stages):
     """One strongest recurring or thin piece per history frame, native resolution."""
-    grays, ignores = [], []
-    for image in history:
-        gray = wire.gray_array(image)
-        margin = wire._effective_margin(gray.shape)
-        ignores.append(wire.ignore_mask(gray, static=static_mask, margin=margin))
-        grays.append(gray)
-    stages = wire.batched_stages(grays, ignores, device=device, faint=False)
     masks = []
     for stage in stages:
         source = stage["recurring"] if stage["recurring"].any() else stage["thin"]
@@ -163,6 +160,17 @@ def heuristic_history_masks(history, *, static_mask=None, device="cpu"):
         else:
             masks.append(np.zeros(source.shape, dtype=bool))
     return masks
+
+
+def heuristic_detection(history, depth_relative_mm, *, static_mask=None, device="cpu"):
+    """Strongest recurring thin piece on the newest history frame."""
+    stages = heuristic_stages(history, static_mask=static_mask, device=device)
+    return detection_from_stages(stages, depth_relative_mm)
+
+
+def heuristic_history_masks(history, *, static_mask=None, device="cpu"):
+    """One strongest recurring or thin piece per history frame, native resolution."""
+    return history_masks_from_stages(heuristic_stages(history, static_mask=static_mask, device=device))
 
 
 def case_wire_masks(history_masks, goal_shape, *, frames=6):

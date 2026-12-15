@@ -12,7 +12,7 @@ import torch
 from guidewire.data.dataset import GuidewireDataset
 from guidewire.pipeline.evaluate import _require_scratch, _scratch_root, make_head
 from guidewire.pipeline.inference import Timeline
-from guidewire.pipeline.p1 import SCHEMAS, model_input
+from guidewire.pipeline.p1 import SCHEMAS, extraction_settings, model_input
 
 
 def load_arm(run, summary, recipe, count, device):
@@ -60,7 +60,8 @@ def benchmark(cases, arms, static_mask, device, repeats):
         for _, case in cases[:2]:
             decide(case, recipe, head)
 
-    samples = {recipe: {"total": [], "latest_map": [], "latest_route": []} for recipe in recipes}
+    stages = ("route_frames", "latest_map", "latest_route")
+    samples = {recipe: {"total": [], **{stage: [] for stage in stages}} for recipe in recipes}
     for repeat in range(repeats):
         for j, (idx, case) in enumerate(cases):
             # Counterbalance which arm runs first on each case.
@@ -83,7 +84,7 @@ def benchmark(cases, arms, static_mask, device, repeats):
                 not np.allclose(row, features[idx], rtol=1e-5, atol=1e-6)
             )
             mismatches[recipe]["actions"] += int(action != expected[idx])
-            for stage in ("latest_map", "latest_route"):
+            for stage in stages:
                 samples[recipe][stage].append(timeline.spans[stage][1])
     if any(sum(counts.values()) for counts in mismatches.values()):
         raise ValueError(f"Saved validation replay failed for {device}: {mismatches}")
@@ -96,22 +97,32 @@ def benchmark(cases, arms, static_mask, device, repeats):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--split-position", type=int, choices=(0, 1), required=True)
-    parser.add_argument("--run", type=Path, required=True)
-    parser.add_argument("--variant", choices=tuple(name for name in SCHEMAS if name != "baseline"),
-                        required=True)
+    parser.add_argument("--run", type=Path,
+                        help="Saved run; defaults to $PSCRATCH/waldo-p1-split<N>-latest")
+    parser.add_argument("--variants", nargs="+", required=True,
+                        choices=tuple(name for name in SCHEMAS if name != "baseline"))
     parser.add_argument("--data-dir", default=os.environ.get("DATA_DIR"))
-    parser.add_argument("--device", choices=("cpu", "cuda"), default="cpu")
+    parser.add_argument("--device", choices=("cpu", "cuda"), default="cuda")
     parser.add_argument("--threads", type=int, default=1)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()
     if args.threads < 1 or args.repeats < 1:
         parser.error("--threads and --repeats must be positive")
     scratch = _scratch_root()
-    run = _require_scratch(args.run, scratch, "Saved run")
+    run = _require_scratch(args.run or scratch / f"waldo-p1-split{args.split_position}-latest",
+                           scratch, "Saved run")
     root = args.data_dir or scratch / "CS5470_FinalProject/shorthorizon2"
     summary = json.loads((run / "summary.json").read_text())
-    if set(summary) != set(SCHEMAS):
-        raise ValueError("Run summary must contain all ten recipes")
+    if not (run / "extraction.json").exists():
+        parser.error("This run predates the device maps; extract and fit it again with train_p1")
+    saved = json.loads((run / "extraction.json").read_text())
+    current = extraction_settings(args.device)
+    if any(saved[key] != current[key] for key in ("maps", "device", "gpu")):
+        parser.error(f"Saved rows came from {saved}; replay them with the same maps and device")
+    recipes = ("baseline", *dict.fromkeys(args.variants))
+    missing = [name for name in recipes if name not in summary]
+    if missing:
+        parser.error(f"The run did not fit {missing}")
     device = torch.device(args.device)
     torch.set_num_threads(args.threads)
 
@@ -131,14 +142,14 @@ def main():
             raise ValueError("Saved validation case order does not match the requested split")
         if any(labels[idx] != case["label"] for idx, case in cases):
             raise ValueError("Saved validation labels disagree with the dataset")
-        for recipe in ("baseline", args.variant):
+        for recipe in recipes:
             features = cache[recipe]
             if features.shape != (len(dataset), len(SCHEMAS[recipe])):
                 raise ValueError(f"Invalid cached validation shape for {recipe}")
             arms[recipe] = (*load_arm(run, summary, recipe, len(dataset), device), features)
     result = benchmark(cases, arms, mask, device, args.repeats)
     print(json.dumps({
-        "split_position": args.split_position,
+        "split_position": args.split_position, "run": str(run),
         "device": torch.cuda.get_device_name(device) if device.type == "cuda" else "cpu",
         "cpu_threads": torch.get_num_threads(),
         "slurm_cpus_per_task": os.environ.get("SLURM_CPUS_PER_TASK"),
@@ -146,7 +157,8 @@ def main():
         "cases": len(cases), "warmups_per_arm": 2, "total_repeats_per_case": args.repeats,
         "stage_repeats_per_case": 1,
         "scope": "Decoded six-frame validation inputs to CPU-visible action, batch size one",
-        "stage_scope": "Latest-frame route map (including P1 history fusion) and routing host spans",
+        "stage_scope": ("Route-frame scan, latest-frame map (including P1 history fusion) "
+                        "and routing host spans"),
         "arms": result,
     }, indent=2, allow_nan=False))
 

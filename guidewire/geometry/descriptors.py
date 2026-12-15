@@ -49,8 +49,10 @@ def frame_maps(images, static_mask, device, wire_masks=None, *, preserve_wire_re
     if len(groups) != 1:
         raise ValueError("All frames of a case must share one size")
     _, gray, ignore = groups[0]
+    replace_wire = wire_masks is not None and not preserve_wire_response
     with torch.inference_mode(), exact_float32():
-        wire = wire_enhancement._respond(gray, ignore).float() / 255
+        # Supplied masks replace the wire response, so skip filtering it.
+        wire = None if replace_wire else wire_enhancement._respond(gray, ignore).float() / 255
         vessel = vessel_enhancement._respond(gray, ignore).float() / 255
     grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
     recurring = np.zeros(grays.shape, dtype=bool)
@@ -62,8 +64,8 @@ def frame_maps(images, static_mask, device, wire_masks=None, *, preserve_wire_re
         stacked = np.stack([np.asarray(mask, dtype=bool) for mask in wire_masks])
         if stacked.shape != tuple(grays.shape):
             raise ValueError("wire_masks must match the seven case frames")
-        if not preserve_wire_response:
-            wire = torch.from_numpy(stacked.astype(np.float32)).to(device=wire.device)
+        if replace_wire:
+            wire = torch.from_numpy(stacked.astype(np.float32)).to(device=gray.device)
         recurring[1:] = stacked[1:]
     return wire, vessel, ignore[:, 0], recurring
 

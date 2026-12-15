@@ -45,36 +45,80 @@ Compare `keep38` with `strict38` to isolate thin-line attenuation and compare ea
 
 ### Review and train
 
-- The gallery and trainer share the closest-reachable trace in `guidewire/diagnostics/vessel_routes.py`. The companion `guidewire.pipeline.train_p1` command uses the named feature schemas in `guidewire/pipeline/p1.py`, with the original model C extraction for the refitted control. Application integration and deployment timing remain follow-up work if validation supports a P1 arm.
+- The gallery and trainer share the closest-reachable trace in `guidewire/diagnostics/vessel_routes.py`. The companion `guidewire.pipeline.train_p1` command uses the named feature schemas in `guidewire/pipeline/p1.py`, with the model C extraction on the same device maps for the refitted control. Application integration and deployment timing remain follow-up work if validation supports a P1 arm.
 - Verify a straight path, a Y with the wire facing away from the selected branch, a disconnected closer vessel, an off-map-support goal, an unmatched tip, same-cell and stationary fallbacks, ties, and short paths around 24 and 48 px. Check strict feature parity and cached versus fresh inference. Reopen the same 12 training examples in the extended viewer, retaining case order. Score tip credibility, plausible partial routes, wrong branches, unreadable cases and how often the fallback stays at the tip. If these 12 contain too few eligible cases, inspect additional training failures and report their counts separately.
 - Once the paired overlays are credible, freeze the definitions. The trainer extracts all ten recipes in one pass per partition, sharing detection and layered map construction across arms. The closest-reachable trace reuses the attenuated strict P1 search, and the three Keep recipes share one strict trace on the keep-thin-lines map. The trainer saves ordered feature names, training and validation vectors and case order, per-seed weights and validation probabilities, and aggregate validation metrics in a fresh private directory per split. Use paired case order when comparing predictions and verify baseline parity against the recorded model C run.
 - Run split 0 and split 1 independently on Tran's allocated compute. Each split fits ten arms on seeds 0–2, for 30 fits per split and 60 total, including six refitted baseline heads. Keep outputs private and reserve test partitions.
 - Compare per-seed and mean validation balanced accuracy, ADVANCE and RETRACT recalls, and paired prediction changes, including gains and losses in the same baseline-no-route cases. Report subgroup denominators, partial-route frequency, residual distributions, angle/bend availability and per-split tradeoffs. Prefer the simplest arm with consistent gains across splits and seeds. Time the candidate against baseline using the paired decision-latency protocol below, including map construction.
 
-From the repository root on a Perlmutter compute node with the project environment active, use the [gallery command](#original-gallery-implementation-order) for the training-only review. Then run the trainer for both splits. It defaults to CPU. Add `--device cuda` on a GPU allocation to use CUDA. Set `DATA_DIR` if the dataset is outside `$PSCRATCH/CS5470_FinalProject/shorthorizon2`.
+From the repository root on a Perlmutter compute node with the project environment active, use the [gallery command](#original-gallery-implementation-order) for the training-only review.
+Then fit and time C and the selected P1 recipes from inside a GPU allocation with one A100 and 32 CPUs.
 
 ```bash
-python -m guidewire.pipeline.train_p1 --split-position 0
-python -m guidewire.pipeline.train_p1 --split-position 1
+conda activate final_project_env
+scripts/p1/run.sh          # splits 0 and 1
+scripts/p1/run.sh 0        # one split
 ```
 
-Each invocation prints its `$PSCRATCH/waldo-p1-split*` output directory and the mean validation balanced accuracy by arm. Real review of the new gallery column and real classifier results are pending.
+The default recipes are the C refit, `keep40` and `closest38`.
+`keep40` adds the strict endpoint flag and endpoint-to-goal residual to the Keep route.
+`closest38` keeps the 38-input schema but takes its route inputs from the closest-reachable trace, so a partial route contributes its length and angle while `route_found` stays false.
+Set `RECIPES` to fit others, for example `RECIPES="keep38 keep40 closest38 closest44" scripts/p1/run.sh`.
+
+The script refuses to start without `final_project_env` active or without a visible GPU.
+It runs the P1 unit tests once and the CPU parity check before split 0.
+For each split it then trains, updates `$PSCRATCH/waldo-p1-split<N>-latest`, and writes the latency report to `benchmark.json` in that run.
+A failed test, replay mismatch or training error stops the script.
+The full output is saved under `$PSCRATCH/waldo-p1-logs`.
+
+Each training run prints its output directory, the extraction time per partition and the mean validation balanced accuracy by arm.
+Real review of the new gallery column and real classifier results are pending.
+
+### Device extraction
+
+C, Keep, faded and closest-reachable rows now come from `guidewire/pipeline/p1_maps.py`, which runs every image filter on the device.
+Refilling, Frangi filtering, history ranking, background texture, flattening, fading and fusion run in Torch.
+The cursor scan, the half-resolution alignment correlation and routing stay on the CPU.
+Detection and the history masks share one wire pass instead of two.
+Training extracts one case per worker process, eight by default (`--workers`).
+Each worker decodes, filters on the shared GPU and routes on its own CPU core, so routing on one case overlaps filtering on others.
+Rows do not depend on the worker count and are collected in dataset order.
+Extraction builds only the maps the requested recipes need, and the history series no longer computes a wire response that the detector masks replace.
+Both the trainer and the latency benchmark default to `--device cuda`.
+
+Fitting and single-recipe decisions call the same functions with the same tensor shapes.
+Cleaning, flattening, fading and Frangi filtering run one frame at a time, so a decision that builds only one map reproduces the fitting row bit for bit on the same device.
+Each run writes `extraction.json` with the map version, device and GPU name, and `benchmark_p1` refuses to replay saved rows on a different device.
+
+The CPU gallery stays the visual reference.
+Torch convolutions round differently from SciPy, so device rows are close to the gallery rows but not identical.
+`p1_parity` measures this on evenly spaced training cases before fitting.
+It reports the per-case time of the original CPU extraction and the device extraction, how many rows per recipe move beyond `rtol=1e-5, atol=1e-6`, how many `route_found` values flip, and the largest change.
+It exits with an error if any single-recipe row differs from its fitting row.
+A few flipped routes near the 0.20 support threshold are expected.
+Many flips would mean the device maps no longer match the reviewed gallery and should be investigated before fitting.
+
+The device rows also change the refitted C control slightly, since its f6 refill now runs in Torch instead of SciPy.
+The paired comparison within each run is unaffected.
+Comparisons with the previously recorded model C runs carry this small preprocessing difference.
 
 ### Handoff for the current runs
 
-Perlmutter jobs `63195942` and `63195943` launched the split 0 and split 1 experiments with the ten-arm trainer at `4261729`. The [launch milestone](grp2/PROGRESS.md#vessel-routing-visual-review--december-14-2026) records the logs and evidence available at startup. Tran can share the two aggregate summaries from the saved run directories. Real inputs, saved heads, masks, and case-level artifacts stay on Perlmutter. Reserve both test partitions.
+Perlmutter jobs `63195942` and `63195943` launched the split 0 and split 1 experiments with the ten-arm trainer at `4261729`.
+Those runs used the CPU maps and predate `extraction.json`, so `benchmark_p1` cannot replay them with the device maps.
+Their summaries remain useful as a CPU reference for the device refits. The [launch milestone](grp2/PROGRESS.md#vessel-routing-visual-review--december-14-2026) records the logs and evidence available at startup. Tran can share the two aggregate summaries from the saved run directories. Real inputs, saved heads, masks, and case-level artifacts stay on Perlmutter. Reserve both test partitions.
 
 1. Verify ten recipes and seeds 0–2 in each `summary.json`. For each split compute three-seed means and same-seed differences in balanced accuracy, overall accuracy, ADVANCE recall, and RETRACT recall against that split's `baseline` refit. Compare `keep38` → `keep44` → `keep50`, `strict44` versus `closest44`, and `closest44` versus `closest50`. Report the split means and how many seeds improve, tie, or regress. If gains are inconsistent, retain C and record the tradeoffs.
-2. If validation supports a P1 candidate, set `P1_VARIANT` to its recipe name and run both commands from the branch checkout on a Perlmutter compute node with the project environment active. Set `DATA_DIR` if using a nondefault dataset path. The paths below use the run owner's scratch directory.
+2. If validation supports a P1 candidate, set `P1_VARIANT` to its recipe name and run both commands from the branch checkout on a Perlmutter compute node with one A100 and the project environment active. Set `DATA_DIR` if using a nondefault dataset path. Replace the run paths with the directories printed by the device refits.
 
    ```bash
    python -m guidewire.pipeline.benchmark_p1 --split-position 0 \
-     --run "$PSCRATCH/waldo-p1-split0-gkyoahed" --variant "${P1_VARIANT:?set the selected P1 recipe}"
+     --run "${P1_RUN0:?set the split 0 device run}" --variants "${P1_VARIANT:?set the selected P1 recipe}"
    python -m guidewire.pipeline.benchmark_p1 --split-position 1 \
-     --run "$PSCRATCH/waldo-p1-split1-jkidf938" --variant "${P1_VARIANT:?set the selected P1 recipe}"
+     --run "${P1_RUN1:?set the split 1 device run}" --variants "${P1_VARIANT:?set the selected P1 recipe}"
    ```
 
-The command defaults to CPU with one Torch thread so replay can match the CPU training environment. Use the same device and thread settings on both splits. For a separate GPU comparison, use `--device cuda` on an existing one-A100 allocation and require the same replay checks to pass. Each arm picks the saved seed with the highest validation balanced accuracy on that split, with the lowest seed breaking ties. The runner reports median and p95 from decoded inputs to action, plus latest-frame map and route times from a separate pass. It includes P1 history fusion and verifies fresh features and decisions against the saved validation artifacts. Record aggregate timings and replay mismatch counts alongside the accuracy comparison.
+The command defaults to CUDA and must run on the device recorded in the run's `extraction.json`. Use the same device and thread settings on both splits. Each arm picks the saved seed with the highest validation balanced accuracy on that split, with the lowest seed breaking ties. The runner reports median and p95 from decoded inputs to action, plus route-frame scan, latest-frame map and route times from a separate pass. It includes P1 history fusion and verifies fresh features and decisions against the saved validation artifacts. Record aggregate timings and replay mismatch counts alongside the accuracy comparison.
 
 ## Why start here?
 
