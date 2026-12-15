@@ -10,12 +10,13 @@ import unittest
 
 import numpy as np
 from PIL import Image
+from scipy.sparse.csgraph import dijkstra
 import torch
 
 from guidewire.data.preprocessing import DINOv2Preprocessor
 from guidewire.geometry.descriptors import CHANNELS, SERIES, case_geometry, fill_missing
 from guidewire.geometry.fields import (
-    GRID, along_vessel, line_orientation, patch_centers, patch_index, pool_max, pool_mean,
+    GRID, along_vessel, coarse_cost, coarse_node, grid_graph, line_orientation, patch_centers, patch_index, pool_max, pool_mean,
     structure_tensor,
 )
 from guidewire.geometry.model import (
@@ -117,6 +118,20 @@ class AlongVesselTests(unittest.TestCase):
         across = field[16 // 4, 92 // 4]
         self.assertGreater(across, 400)
         self.assertLess(field[200 // 4, 36 // 4], 200)
+
+
+    def test_distances_match_the_undirected_search(self):
+        generator = torch.Generator().manual_seed(4)
+        for height, width, factor in ((40, 56, 4), (9, 70, 8), (33, 5, 4), (4, 4, 4)):
+            # Flat stretches give many routes of equal length.
+            roadmap = (torch.rand(height, width, generator=generator) * 4).round() / 4
+            points = np.array([[1.0, 2.0], [width - 1.0, height - 1.0], [width / 2, 0.0]])
+            cost = coarse_cost(roadmap, factor)
+            expected = dijkstra(grid_graph(cost, factor), directed=False,
+                                indices=coarse_node(points, factor, cost.shape))
+            with self.subTest(height=height, width=width, factor=factor):
+                self.assertTrue(np.array_equal(along_vessel(roadmap, points, factor),
+                                               expected.reshape(3, *cost.shape)))
 
 
 class SeriesTests(unittest.TestCase):

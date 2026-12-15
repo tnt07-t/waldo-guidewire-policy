@@ -1,19 +1,25 @@
 """Invented-input checks for the dual-detector pipeline."""
 
+import contextlib
+import io
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
 import numpy as np
-from PIL import Image
+from PIL import Image, ImageDraw
+import torch
 
 from guidewire.nnunet.export import write_image_channels
-from guidewire.geometry.descriptors import case_geometry
+from guidewire.data.preprocessing import DINOv2Preprocessor
+from guidewire.encoders.cnn import FrameEncoder
+from guidewire.geometry.descriptors import case_geometry, case_series
 from guidewire.pipeline.detect import (
     case_wire_masks,
     heuristic_detection,
     heuristic_history_masks,
+    history_stages,
     localization_against_marks,
     nnunet_detection,
     resolve_missing_tip,
@@ -21,6 +27,12 @@ from guidewire.pipeline.detect import (
 )
 from guidewire.pipeline.features import BASE_GEOMETRY_NAMES, GEOMETRY_NAMES, case_geometry_features, geometry_vector
 from guidewire.pipeline.features import GEOMETRY_NAMES, geometry_vector
+from guidewire.pipeline.features import METADATA_NAMES, decision_features, encode_crop_case
+from guidewire.pipeline.evaluate import (
+    GeometryHead, _heuristic_case, benchmark_cases, map_cases, stop_case_workers, time_inference,
+)
+from guidewire.pipeline.latency import main as latency_main
+from guidewire.pipeline.latency import overlap_matches_sequential, synthetic_case, synthetic_static_mask
 from guidewire.pipeline.nnunet_infer import (
     check_dataset_503_channels,
     fold_for_episode,
@@ -28,7 +40,120 @@ from guidewire.pipeline.nnunet_infer import (
 )
 
 
+def _wire_frame(column):
+    """A 48 x 48 gray frame with a dark vertical 3-pixel line ending at row 30."""
+    frame = np.full((48, 48), 120, dtype=np.uint8)
+    frame[8:30, column:column + 3] = 40
+    return frame
+
+
+def _vessel_case(shift=0):
+    """A wire entering a bent vessel that leads to the goal, with the wire advancing over the history."""
+    def frame(step):
+        image = Image.new("L", (420, 360), 190)
+        draw = ImageDraw.Draw(image)
+        draw.line([(109, 105 + shift), (245, 105 + shift), (270, 164), (360, 164)], fill=100, width=12, joint="curve")
+        draw.line([(0, 105 + shift), (96 + 2 * step, 105 + shift)], fill=35, width=3)
+        return image.convert("RGB")
+
+    return {
+        "goal": frame(6), "goal_raw": frame(6), "goal_xy": [355.5, 164.5],
+        "history": [frame(step) for step in range(6)],
+        "depth_relative_mm": [-5.0, -4.0, -3.0, -2.0, -1.0, 0.0],
+        "history_offsets_s": [-2.5, -2.0, -1.5, -1.0, -0.5, 0.0],
+    }
+
+
 class DetectorPipelineTests(unittest.TestCase):
+    def test_decision_features_match_the_separate_stages(self):
+        torch.manual_seed(0)
+        encoder = FrameEncoder(pretrained=False).eval()
+        prepare = DINOv2Preprocessor(size=518, wire_localization=True, crop_size=256)
+        static = np.zeros((360, 420), dtype=bool)
+        static[300:340, 20:90] = True
+        prepare.static_mask = static
+        case = _vessel_case()
+        stages = history_stages(case["history"], static_mask=static)
+        detection = heuristic_detection(case["history"], case["depth_relative_mm"], stages=stages)
+        masks = heuristic_history_masks(case["history"], stages=stages)
+        geometry, vector = case_geometry_features(case, detection, history_masks=masks, static_mask=static)
+        goal, latest = encode_crop_case(case, prepare, encoder, "cpu")
+        self.assertTrue(geometry["route_found"])
+
+        fused = decision_features(case, prepare, encoder)
+        self.assertEqual(fused["detection"].tip_xy, detection.tip_xy)
+        np.testing.assert_array_equal(fused["detection"].mask, detection.mask)
+        self.assertEqual(fused["geometry"], geometry)
+        np.testing.assert_allclose(fused["vector"], vector, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(fused["goal"], goal, rtol=1e-4, atol=1e-5)
+        np.testing.assert_allclose(fused["latest"], latest, rtol=1e-4, atol=1e-5)
+
+        # Another detector's masks steer the geometry while the heuristic wire still places the crop.
+        other = decision_features(case, prepare, encoder, wire_detector=lambda _case: (detection, masks))
+        np.testing.assert_allclose(other["vector"], vector, rtol=1e-6, atol=1e-7)
+        np.testing.assert_allclose(other["goal"], goal, rtol=1e-4, atol=1e-5)
+
+    def test_series_alone_matches_the_case_geometry(self):
+        case = _vessel_case()
+        masks = case_wire_masks(heuristic_history_masks(case["history"]), (360, 420))
+        arguments = ([case["goal_raw"], *case["history"]], case["goal_xy"],
+                     case["depth_relative_mm"], case["history_offsets_s"])
+        np.testing.assert_array_equal(case_series(*arguments, wire_masks=masks),
+                                      case_geometry(*arguments, wire_masks=masks)["series"])
+
+    def test_benchmark_reports_the_slowest_case_by_stage(self):
+        torch.manual_seed(0)
+        encoder = FrameEncoder(pretrained=False).eval()
+        prepare = DINOv2Preprocessor(size=518, wire_localization=True, crop_size=256)
+        prepare.static_mask = np.zeros((360, 420), dtype=bool)
+        head = GeometryHead(extra_dim=len(GEOMETRY_NAMES) + len(METADATA_NAMES)).eval()
+        cases = [_vessel_case(shift) for shift in (0, 4, 8)]
+        self.assertEqual(len(benchmark_cases(cases * 10)), 16)
+        timing = time_inference(benchmark_cases(cases), prepare, encoder, head, "cpu", repeats=1, warmups=1)
+        self.assertEqual(timing["cases"], 3)
+        self.assertGreaterEqual(timing["milliseconds_max"], timing["milliseconds_median"])
+        self.assertEqual(len(timing["case_milliseconds_median"]), 3)
+        self.assertIn(timing["action"], ("ADVANCE", "RETRACT"))
+        for stage in ("scan", "refill", "wire_filters", "wire_pieces", "wire_recurrence", "vessels", "detection", "history_masks",
+                      "goal_route", "route", "wire_series", "series", "crop_resize", "encoder", "head"):
+            self.assertIn(stage, timing["slowest_case_stage_milliseconds"])
+        finished = timing["median_case_finished_milliseconds"]
+        self.assertEqual(set(finished), set(timing["slowest_case_stage_milliseconds"]))
+        # The head reads every other stage, so it finishes last.
+        self.assertEqual(max(finished.values()), finished["head"])
+
+    def test_overlapped_stages_give_the_sequential_features(self):
+        torch.manual_seed(0)
+        encoder = FrameEncoder(pretrained=False).eval()
+        size = (420, 360)
+        prepare = DINOv2Preprocessor(size=518, wire_localization=True, crop_size=256)
+        prepare.static_mask = synthetic_static_mask(size)
+        for seed in range(3):
+            case = synthetic_case(seed, size)
+            with self.subTest(seed=seed):
+                self.assertTrue(overlap_matches_sequential(case, prepare, encoder, "cpu"))
+        self.assertTrue(decision_features(synthetic_case(0, size), prepare, encoder)["geometry"]["route_found"])
+        # A stage that fails on its thread fails the decision.
+        broken = dict(synthetic_case(0, size), goal_xy=None)
+        with self.assertRaises((TypeError, ValueError, IndexError)):
+            decision_features(broken, prepare, encoder)
+
+    def test_latency_command_times_invented_frames(self):
+        printed = io.StringIO()
+        with contextlib.redirect_stdout(printed):
+            timing = latency_main(["--synthetic", "--synthetic-size", "420", "360", "--device", "cpu",
+                                   "--cases", "2", "--repeats", "1", "--warmups", "1"])
+        self.assertEqual(json.loads(printed.getvalue())["timing"]["heuristic"], timing)
+        self.assertEqual(timing["cases"], 2)
+        self.assertTrue(timing["overlap_matches_sequential"])
+        self.assertFalse(timing["missing_tip"])
+        self.assertEqual(timing["frames"], "synthetic")
+        self.assertGreaterEqual(timing["host"]["worker_threads"], 1)
+        for name in ("marked_pixels", "strong_pixels", "marked_pieces", "thin_pixels", "recurring_pixels",
+                     "marked_box_share", "thin_box_share"):
+            self.assertEqual(len(timing["slowest_case_wire_counts"][name]), 6)
+        self.assertGreater(min(timing["slowest_case_wire_counts"]["thin_pixels"]), 0)
+
     def test_empty_mask_is_explicit_and_uses_shared_fallback(self):
         empty = np.zeros((40, 50), dtype=bool)
         detection = nnunet_detection(empty)
@@ -153,6 +278,34 @@ class DetectorPipelineTests(unittest.TestCase):
         )
         self.assertEqual(len(vector), len(GEOMETRY_NAMES))
         self.assertTrue(np.isfinite(vector).all())
+
+    def test_shared_stages_match_separate_detection_and_masks(self):
+        frames = [Image.fromarray(_wire_frame(column)).convert("RGB") for column in range(20, 26)]
+        depths = [0, 1, 2, 3, 4, 5]
+        stages = history_stages(frames, device="cpu")
+        shared = heuristic_detection(frames, depths, stages=stages)
+        separate = heuristic_detection(frames, depths, device="cpu")
+        self.assertEqual(shared.tip_xy, separate.tip_xy)
+        np.testing.assert_array_equal(shared.mask, separate.mask)
+        for left, right in zip(heuristic_history_masks(frames, stages=stages),
+                               heuristic_history_masks(frames, device="cpu")):
+            np.testing.assert_array_equal(left, right)
+
+    def test_parallel_geometry_matches_serial_in_case_order(self):
+        goal = Image.fromarray(np.full((48, 48), 100, dtype=np.uint8)).convert("RGB")
+        cases = [{
+            "goal_raw": goal,
+            "goal_xy": [24.0, 24.0],
+            "history": [Image.fromarray(_wire_frame(start + step)).convert("RGB") for step in range(6)],
+            "depth_relative_mm": [0, 1, 2, 3, 4, 5],
+            "history_offsets_s": [0, 1, 2, 3, 4, 5],
+        } for start in (12, 18, 24)]
+        serial = map_cases(_heuristic_case, cases, static_mask=None, device="cpu", workers=1)
+        self.addCleanup(stop_case_workers)
+        parallel = map_cases(_heuristic_case, cases, static_mask=None, device="cpu", workers=2)
+        for (left, left_detection), (right, right_detection) in zip(serial, parallel):
+            np.testing.assert_array_equal(left, right)
+            self.assertEqual(left_detection.tip_xy, right_detection.tip_xy)
 
     def test_heuristic_empty_history_uses_same_fallback(self):
         frames = [Image.fromarray(np.full((48, 48), 120, dtype=np.uint8)).convert("RGB")

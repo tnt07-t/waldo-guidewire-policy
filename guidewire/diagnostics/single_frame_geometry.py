@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from dataclasses import dataclass
+from functools import lru_cache
 
 import numpy as np
 from scipy.sparse import csr_matrix
@@ -12,7 +13,8 @@ import torch
 
 from guidewire.data import wire_localization as wire
 from guidewire.data.image_filters import torch_ops
-from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness
+from guidewire.data.image_filters.vessel_enhancement import cleaned_vesselness, contrast_vesselness
+from guidewire.diagnostics.device_trace import follow_device
 
 
 GRID_STEP = 3
@@ -52,8 +54,9 @@ def _angle(first, second):
     return float(np.degrees(np.arccos(np.clip(first @ second, -1.0, 1.0))))
 
 
-def _wire_geometry(clean, ignore, margin, flags):
+def _wire_geometry(clean, ignore, margin, flags, *, trace=False):
     # The existing thin-piece stage uses one frame here. Its recurrence output is unused.
+    # ``trace`` follows the device curve past the chosen piece to its distal end (device_trace).
     stage, = wire.relative_stages([clean], [ignore])
     labels, ranking = wire.rank_pieces(stage["thin"], stage["response"])
     if not ranking:
@@ -73,6 +76,13 @@ def _wire_geometry(clean, ignore, margin, flags):
     height, width = ignore.shape
     if ignore[max(0, y - 5):min(height, y + 6), max(0, x - 5):min(width, x + 6)].any():
         flags.append("Tip lies close to a masked region")
+    if trace:
+        followed = follow_device(clean, ignore, margin, selected, tip)
+        if followed.moved:
+            flags.append(followed.status)
+            if followed.tangent is None:
+                flags.append("Wire too short for a tip direction")
+            return followed.wire_mask, followed.tip_xy, followed.tangent
 
     distance = distances[distal]
     near_tip = selected & (distance > 0) & (distance <= DIRECTION_WINDOW)
@@ -85,11 +95,24 @@ def _wire_geometry(clean, ignore, margin, flags):
     return selected, tip, None
 
 
+def _cells(array, combine):
+    """``combine`` (a binary ufunc) over the GRID_STEP squares of [H, W] ``array``, short edge squares included."""
+    rows = array[::GRID_STEP].copy()
+    for offset in range(1, GRID_STEP):
+        part = array[offset::GRID_STEP]
+        combine(rows[:len(part)], part, out=rows[:len(part)])
+    cells = rows[:, ::GRID_STEP].copy()
+    for offset in range(1, GRID_STEP):
+        part = rows[:, offset::GRID_STEP]
+        combine(cells[:, :part.shape[1]], part, out=cells[:, :part.shape[1]])
+    return cells
+
+
 def _route_grid(response, ignore):
     rows = np.arange(0, response.shape[0], GRID_STEP)
     cols = np.arange(0, response.shape[1], GRID_STEP)
-    strength = np.maximum.reduceat(np.maximum.reduceat(response, rows, axis=0), cols, axis=1)
-    blocked = np.logical_or.reduceat(np.logical_or.reduceat(ignore, rows, axis=0), cols, axis=1)
+    strength = _cells(response, np.maximum)
+    blocked = _cells(ignore, np.logical_or)
     center_y = (rows + np.minimum(rows + GRID_STEP - 1, response.shape[0] - 1)) / 2
     center_x = (cols + np.minimum(cols + GRID_STEP - 1, response.shape[1] - 1)) / 2
     xx, yy = np.meshgrid(center_x, center_y)
@@ -183,7 +206,12 @@ def _route_direction(route):
     return _unit(route[stop] - route[0])
 
 
-def _find_route(response, ignore, tip, goal, flags, *, bend=0):
+def _find_route(response, ignore, tip, goal, flags, *, bend=0, pool=None):
+    """(route, entrance direction) from ``tip`` to ``goal`` along the vessel response; notes go to ``flags``.
+
+    With an executor ``pool`` the route at the stronger threshold, which only
+    checks the first one, is traced beside it on a pool thread.
+    """
     strength, blocked, centers = _route_grid(response, ignore)
     nodes = ~blocked & (strength >= VESSEL_MIN)
     source = _snap(tip, nodes, centers)
@@ -194,6 +222,14 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
         flags.append("No vessel response close to the goal")
     if source is None or target is None:
         return np.empty((0, 2)), None
+    strong = ~blocked & (strength >= VESSEL_STRONG)
+    strong_source = _snap(tip, strong, centers)
+    strong_target = _snap(goal, strong, centers)
+    alternative = None
+    if strong_source is not None and strong_target is not None:
+        def trace_strong():
+            return _trace(strength, strong, blocked, centers, strong_source, strong_target, bend=bend)
+        alternative = trace_strong if pool is None else pool.submit(trace_strong).result
     route = _trace(strength, nodes, blocked, centers, source, target, bend=bend)
     if route is None:
         flags.append("No connected vessel response between tip and goal")
@@ -204,12 +240,8 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
         flags.append("Route too short for an entrance direction")
         return route, None
 
-    strong = ~blocked & (strength >= VESSEL_STRONG)
-    strong_source = _snap(tip, strong, centers)
-    strong_target = _snap(goal, strong, centers)
-    alternative = None
-    if strong_source is not None and strong_target is not None:
-        alternative = _trace(strength, strong, blocked, centers, strong_source, strong_target, bend=bend)
+    if alternative is not None:
+        alternative = alternative()
     if alternative is None:
         flags.append("Route depends on weaker vessel response")
     else:
@@ -224,12 +256,25 @@ def _find_route(response, ignore, tip, goal, flags, *, bend=0):
     return route, direction
 
 
+@lru_cache(maxsize=8)
+def _fixed_overlays(size_wh):
+    """The hand-marked overlay boxes of a native-size frame, grown by the shift pad; empty otherwise."""
+    boxes = wire.MANUAL_BOXES.values() if size_wh == wire.NATIVE_SIZE else ()
+    fixed = wire.dilate(wire.box_mask((size_wh[1], size_wh[0]), boxes), wire.SHIFT_PAD)
+    fixed.setflags(write=False)
+    return fixed
+
+
+def frame_ignore(gray):
+    """(ignore, margin) of one gray frame: its edge, the hand-marked overlay boxes and the cursor."""
+    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
+    fixed = _fixed_overlays((gray.shape[1], gray.shape[0]))
+    return wire.ignore_mask(gray, static=fixed, margin=margin), margin
+
+
 def _prepare_frame(frame):
     gray = wire.gray_array(frame)
-    margin = min(wire.EDGE_MARGIN, (min(gray.shape) - 1) // 2)
-    boxes = wire.MANUAL_BOXES.values() if frame.size == wire.NATIVE_SIZE else ()
-    fixed = wire.dilate(wire.box_mask(gray.shape, boxes), wire.SHIFT_PAD)
-    ignore = wire.ignore_mask(gray, static=fixed, margin=margin)
+    ignore, margin = frame_ignore(gray)
     return wire.clean_frame(gray, ignore), ignore, margin
 
 
@@ -246,8 +291,15 @@ def wire_candidates(frame):
     return stage["thin"], stage["response"]
 
 
-def analyze_frame(f6, goal_xy, *, device="cpu"):
-    """Return a reviewable geometry estimate with all points in native (x, y) pixels."""
+VESSEL_FILTERS = {"frangi": cleaned_vesselness, "contrast": contrast_vesselness}
+
+
+def analyze_frame(f6, goal_xy, *, device="cpu", vessels="frangi", trace=False):
+    """Return a reviewable geometry estimate with all points in native (x, y) pixels.
+
+    ``vessels`` picks the global-``c`` Frangi port or the local-contrast variant.
+    ``trace`` follows the device curve to its distal end before choosing the tip.
+    """
     clean, ignore, margin = _prepare_frame(f6)
     height, width = clean.shape
     x, y = map(float, goal_xy)
@@ -257,12 +309,12 @@ def analyze_frame(f6, goal_xy, *, device="cpu"):
     with torch.inference_mode(), torch_ops.exact_float32():
         clean_tensor = torch.as_tensor(clean, device=device)[None, None]
         ignore_tensor = torch.as_tensor(ignore, device=device)[None, None]
-        response = cleaned_vesselness(clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
+        response = VESSEL_FILTERS[vessels](clean_tensor, ignore_tensor)[0, 0].cpu().numpy()
 
     flags = []
     if ignore[round(y), round(x)]:
         flags.append("Goal lies in a masked region")
-    mask, tip, wire_direction = _wire_geometry(clean, ignore, margin, flags)
+    mask, tip, wire_direction = _wire_geometry(clean, ignore, margin, flags, trace=trace)
     route, route_direction = np.empty((0, 2)), None
     if tip is not None:
         route, route_direction = _find_route(response, ignore, tip, goal, flags)

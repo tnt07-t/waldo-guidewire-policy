@@ -5,7 +5,9 @@ import unittest
 import numpy as np
 from PIL import Image, ImageDraw
 
-from guidewire.diagnostics.review_single_frame import review_panel
+from guidewire.diagnostics.review_single_frame import (
+    comparison_panel, connected_vessels, review_panel, vessel_map,
+)
 from guidewire.diagnostics.single_frame_geometry import _find_route, analyze_frame
 from guidewire.diagnostics.temporal_wire import track_wire
 
@@ -54,6 +56,47 @@ class SingleFrameGeometryTests(unittest.TestCase):
         self.assertTrue(((result.route_xy[:, 0] > 238) & (result.route_xy[:, 1] < 115)).any())
         self.assertFalse(result.flags)
         self.assertEqual(review_panel(frame, result).width, 2 * frame.width)
+        contrast = analyze_frame(frame, goal, vessels="contrast")
+        self.assertEqual(comparison_panel(frame, result, contrast).width, 4 * frame.width)
+
+    def test_vessel_map_bridges_short_gaps_to_seeded_vessels(self):
+        for gap, bridged in ((12, True), (40, False)):
+            with self.subTest(gap=gap):
+                response = np.zeros((80, 200), dtype=np.float32)
+                response[10:16, 5:80] = 0.15
+                response[10:16, 30:40] = 0.9
+                response[10:16, 80 + gap:190] = 0.15
+                response[50:56, 5:190] = 0.3
+                response[70:72, 5:15] = 0.9
+                kept, _ = connected_vessels(response)
+                self.assertTrue(kept[10:16, 5:80].all())
+                self.assertEqual(kept[12, 80:80 + gap].all(), bridged)
+                right = kept[10:16, 80 + gap:190]
+                self.assertTrue(right.all() if bridged else not right.any())
+                self.assertFalse(kept[50:56].any())
+                self.assertFalse(kept[70:72].any())
+
+                image = np.asarray(vessel_map(response))
+                self.assertEqual(image.shape, (80, 200, 3))
+                self.assertTrue((image == image[..., :1]).all())
+                np.testing.assert_array_equal(image[52, 100], [19, 19, 19])
+                self.assertGreater(image[12, 35, 0], image[12, 5, 0])
+                if bridged:
+                    np.testing.assert_array_equal(image[12, 85], image[12, 5])
+
+    def test_darkness_guide_bridges_a_long_faint_gap(self):
+        response = np.zeros((40, 260), dtype=np.float32)
+        response[17:23, 5:90] = 0.15
+        response[17:23, 40:50] = 0.9
+        response[17:23, 150:250] = 0.15
+        guide = np.zeros(response.shape, dtype=np.float32)
+        guide[19:21, 90:150] = 1
+        plain, _ = connected_vessels(response)
+        guided, display = connected_vessels(response, guide)
+        self.assertFalse(plain[17:23, 150:250].any())
+        self.assertTrue(guided[17:23, 150:250].all())
+        self.assertTrue(guided[20, 90:150].all())
+        self.assertGreaterEqual(display[20, 120], 0.15)
 
     def test_disconnected_response_and_mask_do_not_create_routes(self):
         response = np.zeros((60, 90), dtype=np.float32)

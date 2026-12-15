@@ -10,8 +10,8 @@ import numpy as np
 import torch
 
 from guidewire.data.image_filters import vessel_enhancement, wire_enhancement
-from guidewire.data.image_filters.torch_ops import exact_float32, frame_batches
-from guidewire.data.wire_localization import batched_stages
+from guidewire.data.image_filters.torch_ops import exact_float32, frame_batches, smooth_fill
+from guidewire.data.wire_localization import batched_stages, mask_pixels
 from guidewire.geometry.fields import (
     GRID, along_vessel, coarse_node, line_orientation, log_distance, patch_centers, patch_index,
     pool_max, pool_mean, sample_coarse, structure_tensor,
@@ -49,23 +49,38 @@ def frame_maps(images, static_mask, device, wire_masks=None, *, preserve_wire_re
     if len(groups) != 1:
         raise ValueError("All frames of a case must share one size")
     _, gray, ignore = groups[0]
+    binary = wire_masks is not None and not preserve_wire_response
     with torch.inference_mode(), exact_float32():
-        wire = wire_enhancement._respond(gray, ignore).float() / 255
-        vessel = vessel_enhancement._respond(gray, ignore).float() / 255
-    grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
-    recurring = np.zeros(grays.shape, dtype=bool)
+        clean = smooth_fill(gray, ignore)
+        # Binary detector masks replace the wire response, so it is not filtered then.
+        wire = None if binary else wire_enhancement.respond(clean, ignore).float() / 255
+        vessel = vessel_enhancement.respond(clean, ignore).float() / 255
     if wire_masks is None:
+        grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
+        recurring = np.zeros(grays.shape, dtype=bool)
         stages = batched_stages(list(grays[1:]), list(ignores[1:]), device=device, faint=False)
         for frame, stage in enumerate(stages, start=1):
             recurring[frame] = stage["recurring"]
     else:
-        stacked = np.stack([np.asarray(mask, dtype=bool) for mask in wire_masks])
-        if stacked.shape != tuple(grays.shape):
-            raise ValueError("wire_masks must match the seven case frames")
-        if not preserve_wire_response:
-            wire = torch.from_numpy(stacked.astype(np.float32)).to(device=wire.device)
-        recurring[1:] = stacked[1:]
+        masks, recurring = mask_maps(wire_masks, tuple(gray[:, 0].shape), vessel.device)
+        if binary:
+            wire = masks
     return wire, vessel, ignore[:, 0], recurring
+
+
+def mask_maps(wire_masks, shape, device):
+    """(wire, recurring) of one binary detector mask per frame, goal frame first.
+
+    ``wire`` is the float [7, H, W] masks on ``device``, standing in for the
+    wire response; ``recurring`` is the bool numpy masks with the goal frame
+    cleared, since recurrence is defined across the history frames only.
+    """
+    stacked = np.stack([np.asarray(mask, dtype=bool) for mask in wire_masks])
+    if stacked.shape != tuple(shape):
+        raise ValueError("wire_masks must match the seven case frames")
+    recurring = np.zeros(stacked.shape, dtype=bool)
+    recurring[1:] = stacked[1:]
+    return torch.from_numpy(stacked).to(device=device).float(), recurring
 
 
 def fill_missing(values, found, fallback):
@@ -80,24 +95,33 @@ def fill_missing(values, found, fallback):
     return values
 
 
-def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time):
-    """[6, len(SERIES)] per history frame; missing-wire frames are filled and flagged."""
-    route, distance, found = [], [], []
+def wire_series(wire, roadmap, recurring, goal_xy):
+    """(points, distance, on_vessel): what ``frame_series`` reads of the wire without the goal field.
+
+    Per history frame: the wire's (x, y) pixels, its straight distance to the
+    goal (NaN without a wire) and the share of its response on the roadmap.
+    A caller may work these out while the along-vessel search is still running.
+    """
+    points, distance = [], []
     for mask in recurring[1:]:
-        ys, xs = np.nonzero(mask)
-        found.append(len(ys) > 0)
-        if len(ys):
-            points = np.stack((xs, ys), 1)
-            route.append(sample_coarse(goal_field, points, GOAL_FACTOR).min())
-            distance.append(np.hypot(xs - goal_xy[0], ys - goal_xy[1]).min())
-        else:
-            route.append(np.nan)
-            distance.append(np.nan)
-    found = np.asarray(found)
-    far = float(np.quantile(goal_field[np.isfinite(goal_field)], 0.95))
-    diagonal = float(np.hypot(*recurring.shape[1:]))
+        ys, xs = mask_pixels(mask)
+        points.append(np.stack((xs, ys), 1))
+        distance.append(np.hypot(xs - goal_xy[0], ys - goal_xy[1]).min() if len(ys) else np.nan)
     history = wire[1:]
     on_vessel = ((history * roadmap).sum((1, 2)) / history.sum((1, 2)).clamp_min(1e-6)).cpu().numpy()
+    return points, distance, on_vessel
+
+
+def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time, *, parts=None):
+    """[6, len(SERIES)] per history frame; missing-wire frames are filled and flagged.
+
+    ``parts`` is the ``wire_series`` of the same maps when the caller has it.
+    """
+    points, distance, on_vessel = parts if parts is not None else wire_series(wire, roadmap, recurring, goal_xy)
+    found = np.asarray([len(frame) > 0 for frame in points])
+    route = [sample_coarse(goal_field, frame, GOAL_FACTOR).min() if len(frame) else np.nan for frame in points]
+    far = float(np.quantile(goal_field[np.isfinite(goal_field)], 0.95))
+    diagonal = float(np.hypot(*recurring.shape[1:]))
     return np.stack((
         np.asarray(depth, dtype=np.float64),
         np.asarray(time, dtype=np.float64),
@@ -125,6 +149,42 @@ def pairwise(roadmap, points):
     vessel = np.minimum(vessel, vessel.T)
     straight = np.hypot(*(points[:, None, :] - points[None, :, :]).transpose(2, 0, 1))
     return np.stack((log_distance(vessel), log_distance(straight)), -1).astype(np.float32)
+
+
+def goal_route(vessel, goal_xy):
+    """(roadmap, goal_field) of the [7, H, W] vessel maps: what ``route_series`` reads of the vessels alone.
+
+    The along-vessel search from the goal needs no wire, so a caller may run
+    it while the wire of the case is still being found.
+    """
+    roadmap = vessel.amax(0)
+    with torch.inference_mode():
+        return roadmap, along_vessel(roadmap, np.asarray(goal_xy, dtype=np.float64)[None], GOAL_FACTOR)[0]
+
+
+def route_series(wire, vessel, recurring, goal_xy, depth, time, *, route=None, parts=None):
+    """``case_geometry``'s ``series`` [6, 6] alone, from ``frame_maps`` results.
+
+    It costs one along-vessel search from the goal; the patch descriptors and
+    the pairwise patch distances, which the series never reads, are skipped.
+    ``route`` is the ``goal_route`` of ``vessel`` and ``goal_xy``, and
+    ``parts`` the ``wire_series`` of the maps, when the caller has them.
+    """
+    goal = np.asarray(goal_xy, dtype=np.float64)
+    roadmap, goal_field = route if route is not None else goal_route(vessel, goal_xy)
+    with torch.inference_mode():
+        return frame_series(wire, roadmap, recurring, goal_field, goal, depth, time, parts=parts)
+
+
+def case_series(images, goal_xy, depth, time, *, static_mask=None, device="cpu",
+                wire_masks=None, preserve_wire_response=False):
+    """``case_geometry(...)["series"]`` without the rest of the case geometry."""
+    if len(images) != FRAMES or len(depth) != 6 or len(time) != 6:
+        raise ValueError("Expected the goal frame, six history frames, depths and times")
+    wire, vessel, _ignore, recurring = frame_maps(
+        images, static_mask, device, wire_masks=wire_masks, preserve_wire_response=preserve_wire_response,
+    )
+    return route_series(wire, vessel, recurring, goal_xy, depth, time)
 
 
 def case_geometry(images, goal_xy, depth, time, *, static_mask=None, tokens=TOKENS, device="cpu",

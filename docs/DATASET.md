@@ -156,7 +156,60 @@ The command selects the first six distinct episodes in the split-0 training list
 
 Run `python -m guidewire.diagnostics.review_single_frame --all-training` to render all 267 split-0 training cases in split order. Each PNG is named for its one-based training position, from `train-001.png` through `train-267.png`.
 
-For each case, first inspect the native `f6` and identify the visible wire and tip independently. Compare with the cleaned frame, then check whether the cyan wire and tip arrow follow the physical wire. The pink ring shows the original `goal_xy`. Compare the continuous Frangi response to the green route and its entrance arrow. Gold dashes show gaps from the tip or goal to the nearest supported route cell. Verify that the green path follows a vessel and that the displayed angle agrees with the visible directions. A small angle indicates alignment and an angle near 180° indicates opposing directions. The endpoint order, Frangi response and path are image-based estimates. Record ambiguous human judgments, false tips, and implausible routes independently of the automatic flags.
+By default each panel compares two vessel filters side by side (`--vessels compare`); pass `--vessels frangi` or `--vessels contrast` for the earlier four-tile panel with one filter.
+The `frangi` filter is the notebook 09 port, whose sensitivity `c` comes from the 99.5th percentile of the whole frame, so the catheter and bone edges set the scale and faint vessels fall below the map threshold.
+The `contrast` filter first measures each pixel in log intensity against its sigma 30 surroundings, because X-ray attenuation multiplies and the same dye is the same log step in bright and dark regions.
+It divides that detail by the local texture level (sigma 40, clipped at the 95th percentile and floored at the 25th), sets `c` to twice the median Hessian strength, and keeps a scale only where both sides across the tube are brighter than its centre, which damps step edges such as vertebral borders.
+The relative-contrast tile shows that normalized input with vessels dark.
+In the local-contrast vessel map, that tile also guides the gap filling: a gap pixel at least 1.5 texture units darker than its surroundings is free to cross, so bridges follow faint dark valleys for up to three times the plain 24 pixel search, while gaps across bright background stay expensive.
+Thin dark bone lines still pass this single-frame check, and only motion or dye history can separate them.
+
+For each case, first inspect the native `f6` and identify the visible wire and tip independently. Compare with the cleaned frame, then check whether the cyan wire and tip arrow follow the physical wire. The pink ring shows the original `goal_xy`. The vessel map shows connected vessels in white on black. Frangi pieces of at least 0.10 response are joined across gaps of up to about 24 empty pixels along the cheapest path, which follows faint response where it exists. A joined group stays white when it reaches a strong seed (at least 0.35) and covers at least 400 pixels. Bridged gaps take the brightness of the vessel ends they join. Weak or isolated response stays dim gray. Compare the vessel map to the green route and its entrance arrow. Gold dashes show gaps from the tip or goal to the nearest supported route cell. Verify that the green path follows a vessel and that the displayed angle agrees with the visible directions. A small angle indicates alignment and an angle near 180° indicates opposing directions. The endpoint order, Frangi response and path are image-based estimates. Record ambiguous human judgments, false tips, and implausible routes independently of the automatic flags.
+
+### Compare the current wire with the catheter-anchored detector
+
+The current single-frame wire ranks thin pieces by their absolute top-hat, so a wire inside dye loses to the walls of a hollow catheter over bright lung.
+The anchored detector divides the top-hat by the local closing (`1 - I / closing(I)`), so a wire over dye and over lung score alike.
+It marks the catheter where a thin ridge has a parallel partner 4-10 px away across a brighter lumen, drops thin pieces that lie mostly on it, and resets the thresholds without it.
+From the catheter end nearest `goal_xy` it follows the cheapest path toward the goal, preferring thin dark ridges and crossing dye or a contrast-filled catheter tip when needed.
+The wire is the chain of thin pieces met along that path without a gap of more than 40 px, and the tip is its end farthest from the catheter.
+Without a catheter or a chain it falls back to the strongest remaining piece, weighted by catheter proximity when a catheter end exists.
+
+```bash
+module load pytorch/2.13.0
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --wire-detector anchored --workers 8
+```
+
+Use `--count 6` for a smoke check.
+Each panel shows native `f6`, the relative top-hat with the catheter in brown, the current wire, and the anchored wire with the orange catheter mask and end marker and the gold path.
+The two status lines below report the current flags and how the anchored wire was found.
+Record per case whether each detector follows the physical wire and where each tip lands, and note cases where the catheter is missed or covers a vessel.
+These parameters are first guesses tuned only on invented frames.
+
+### Follow the device to its distal end
+
+While the guidewire is still inside the catheter, the strongest thin piece can be a stretch of the catheter, cut out where it crosses bone or vessels.
+The current heuristic then calls the piece end farther from the border the tip, which can point back down the catheter, hundreds of pixels from the real tip.
+The device trace (`guidewire/diagnostics/device_trace.py`) keeps the current piece and follows the curve from both of its ends on the relative top-hat `1 - I / closing(I)`, which scores a dark line over dye and over lung alike.
+Each 3 px step takes the strongest ridge in a ±20° fan ahead, and over gaps of up to 24 px the fan reaches further from the last accepted point.
+A step is accepted at 40% of the chosen piece's median relative top-hat, so a trace stops before faint vessels.
+If exactly one trace ends within 20 px of the border, or of a masked region joined to it, the device enters there and the other trace's end becomes the tip.
+If the border trace starts from the heuristic's proximal end, the tip moves only when the other trace adds at least 30 px.
+Otherwise the current tip stands.
+
+```bash
+python -m guidewire.diagnostics.review_single_frame --positions 5 --wire-detector traced
+OMP_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 MKL_NUM_THREADS=1 python -m guidewire.diagnostics.review_single_frame \
+  --all-training --wire-detector traced --workers 8
+```
+
+`--positions` renders the listed one-based training positions, as numbered in `train-NNN.png`.
+Each panel shows native `f6`, the relative top-hat with both gold traces and an orange ring at a border end, the current wire, and the device-traced wire.
+The status lines report the current flags and what the trace decided.
+Check that every moved tip lands on the physical tip, and that cases the current heuristic already gets right keep their tip.
+`analyze_frame(..., trace=True)` applies the same step before the vessel route.
+These parameters are first guesses tuned only on invented frames.
 
 ### Compare the heuristic with Suhani’s nnU-Net
 

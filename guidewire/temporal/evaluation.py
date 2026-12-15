@@ -5,7 +5,6 @@ new private scratch directory. Existing evaluation/probes.py remains unchanged.
 """
 
 import argparse
-from concurrent.futures import ThreadPoolExecutor
 import copy
 import csv
 import hashlib
@@ -22,7 +21,8 @@ import torch
 from torch import nn
 
 from guidewire.data.preprocessing import IMAGE_FILTERS
-from guidewire.evaluation.probes import check_partitions, collect, metrics, episode_interval
+from guidewire.data.batch_preparation import worker_pool
+from guidewire.evaluation.probes import check_partitions, metrics, episode_interval
 from guidewire.temporal.models import FeatureHead
 
 
@@ -43,76 +43,106 @@ def tensors(features, device):
             meta.to(device), torch.tensor(features["y"], dtype=torch.long, device=device))
 
 
-def collect_static_images(dataset, prepare, encoder, name, include_latest, *, batch_size=32, crop_features=None):
-    """Decode/encode only goal and optionally latest; skip earlier image IO.
+def collect_images(dataset, prepare, encoder, name, model_history, *, batch_size=32, crop_features=None):
+    """Decode, prepare and encode the goal and the ``model_history`` frames of every case.
 
-    Rows go in batches of ``batch_size``: images decode and resize on a thread
-    pool, full-frame filters see the whole batch (vessel enhancement on the
-    filter device), and the encoder sees one batch of images.
+    ``model_history`` is "none", "latest" or "all"; frames no stage reads are
+    not decoded. Rows go in batches of ``batch_size``. Worker threads decode
+    and scan the next batch while ``prepare.prepare_batch`` crops, filters and
+    resizes the current one on the filter device and the encoder reads it.
+    ``crop_features`` keeps the older crop-and-geometry extraction path: it
+    receives each case's history images and record, and the returned geometry
+    is stored as ``wire_geometry``.
     """
     if type(batch_size) is not int or batch_size < 1:
         raise ValueError('batch_size must be a positive integer')
-    goals, latest = [], []
+    goals, histories = [], []
     shared = {k: [] for k in ('metadata','y','episode','case_id','row_index')}
     use_localization = getattr(prepare, 'wire_localization', False)
     if crop_features is not None:
         if not use_localization:
             raise ValueError("Crop features require wire localization")
+        if model_history == 'all':
+            raise ValueError("Crop features extract the goal and latest frame")
         shared["wire_geometry"] = []
+    every_frame = model_history == 'all' or use_localization or crop_features is not None
 
     def load(row):
         record = dataset.records[row]
         if len(record['paths']) != 7 or len(record['depth_relative_mm']) != 6 or len(record['history_offsets_s']) != 6:
             raise ValueError('Expected goal plus six history paths and aligned metadata')
-        goal = dataset._read_image(record['paths'][0], row)
-        if use_localization:
+        if crop_features is not None:
+            goal = dataset._read_image(record['paths'][0], row)
             history_images = [dataset._read_image(path, row) for path in record['paths'][1:]]
-            if crop_features is None:
-                crop_box = prepare.localize_crop_box(
-                    history_images, record['depth_relative_mm'], record.get('case_id'))
-                geometry = None
-            else:
-                crop_box, geometry = crop_features(history_images, record)
-            return record, goal, history_images[-1] if include_latest else None, crop_box, geometry
-        latest = dataset._read_image(record['paths'][-1], row) if include_latest else None
-        return record, goal, latest, None, None
+            crop_box, geometry = crop_features(history_images, record)
+            latest = history_images[-1] if model_history != 'none' else None
+            return record, goal, latest, crop_box, geometry
+        paths = record['paths'][1:] if every_frame else record['paths'][-1:] if model_history == 'latest' else []
+        return (record, prepare.scan(dataset._read_image(record['paths'][0], row), goal=True),
+                [prepare.scan(dataset._read_image(path, row)) for path in paths])
 
     def encode(images):
-        values = torch.stack(list(pool.map(lambda image: prepare.prepare_image(image)['tensor'], images)))
         with torch.inference_mode():
-            encoded = (encoder._encode_images(values, len(values)) if name=='dinov2' else
-                       encoder(values.to(next(encoder.parameters()).device)))
+            encoded = torch.cat([encoder._encode_images(chunk, len(chunk)) if name=='dinov2' else
+                                 encoder(chunk.to(next(encoder.parameters()).device))
+                                 for chunk in images.split(2 * batch_size)])
         if encoded.shape[:1] != (len(images),) or encoded.ndim != 2 or not torch.isfinite(encoded).all():
             raise ValueError('Expected one finite image feature vector per image')
-        return list(encoded.cpu().numpy())
+        return encoded.cpu().numpy()
 
-    with ThreadPoolExecutor(max_workers=min(16, os.cpu_count() or 1)) as pool:
-        for start in range(0, len(dataset.indices), batch_size):
-            rows = dataset.indices[start:start + batch_size]
-            loaded = list(pool.map(load, rows))
+    pool = worker_pool()
+    batches = [dataset.indices[start:start + batch_size] for start in range(0, len(dataset.indices), batch_size)]
+    pending = [pool.submit(load, row) for row in batches[0]] if batches else []
+    for number, rows in enumerate(batches):
+        loaded = [future.result() for future in pending]
+        following = batches[number + 1] if number + 1 < len(batches) else ()
+        pending = [pool.submit(load, row) for row in following]
+        if crop_features is None:
+            prepared = prepare.prepare_batch(
+                [goal for _, goal, _ in loaded], [history for *_, history in loaded],
+                model_history=model_history,
+                case_ids=[record.get('case_id') for record, *_ in loaded],
+            )
+            images = prepared['goal']
+            if model_history != 'none':
+                images = torch.cat([images, prepared['history'].flatten(0, 1)])
+            encoded = encode(images)
+            goals.extend(encoded[:len(rows)])
+            if model_history != 'none':
+                histories.extend(encoded[len(rows):].reshape(len(rows), -1, encoded.shape[1]))
+        else:
             images = [goal for _, goal, _, _, _ in loaded]
-            if include_latest:
+            if model_history != 'none':
                 images += [frame for _, _, frame, _, _ in loaded]
             images = prepare.filter_images(images)
             boxes = [crop_box for *_, crop_box, _ in loaded]
-            if include_latest:
+            if model_history != 'none':
                 boxes += boxes
             encoded = encode([image if box is None else image.crop(box) for image, box in zip(images, boxes)])
             goals.extend(encoded[:len(rows)])
-            latest.extend(encoded[len(rows):])
-            for row, (record, *_, geometry) in zip(rows, loaded):
-                if crop_features is not None:
-                    shared["wire_geometry"].append(geometry)
-                shared['metadata'].append(record['depth_relative_mm'] + record['history_offsets_s'])
-                for key, source in (('y','label'),('episode','episode'),('case_id','case_id')):
-                    shared[key].append(record[source])
-                shared['row_index'].append(row)
+            if model_history != 'none':
+                histories.extend(encoded[len(rows):])
+        for row, (record, *rest) in zip(rows, loaded):
+            if crop_features is not None:
+                shared["wire_geometry"].append(rest[-1])
+            shared['metadata'].append(record['depth_relative_mm'] + record['history_offsets_s'])
+            for key, source in (('y','label'),('episode','episode'),('case_id','case_id')):
+                shared[key].append(record[source])
+            shared['row_index'].append(row)
     shared = {k: np.asarray(v) for k,v in shared.items()}
     g = np.asarray(goals)
     history = np.zeros((len(g),6,g.shape[1]),dtype=g.dtype)
-    if include_latest:
-        history[:,-1] = np.asarray(latest)
+    if model_history != 'none':
+        # "latest" fills the final step only; the earlier steps stay zero.
+        frames = np.asarray(histories)
+        history[:,6 - frames.shape[1]:] = frames
     return shared, {name: dict(shared, goal=g, history=history)}
+
+
+def collect_static_images(dataset, prepare, encoder, name, include_latest, *, batch_size=32, crop_features=None):
+    """``collect_images`` of the goal and optionally the latest frame."""
+    return collect_images(dataset, prepare, encoder, name, 'latest' if include_latest else 'none',
+                          batch_size=batch_size, crop_features=crop_features)
 
 
 def probabilities(head, data):
@@ -232,22 +262,18 @@ def benchmark(case, prepare, encoder, head, scale, device, *, warmup=5, repeats=
         if device == "cuda":
             torch.cuda.synchronize()
 
-    use_localization = getattr(prepare, "wire_localization", False)
+    model_history = ('none' if head.kind == 'goal_metadata_mlp' else
+                     'latest' if head.kind in ('latest_mlp','latest_goal_mlp') else 'all')
 
     def once():
         sync()
         start = time.perf_counter()
-        crop_box = (prepare.localize_crop_box(
-                        case["history"], case["depth_relative_mm"], case.get("case_id"))
-                    if use_localization else None)
-        selected = ([] if head.kind == 'goal_metadata_mlp' else
-                    [case["history"][-1]] if head.kind in ('latest_mlp','latest_goal_mlp') else case["history"])
-        images = prepare.filter_images([case["goal"], *selected])
-        if crop_box is not None:
-            images = [image.crop(crop_box) for image in images]
-        goal = prepare.prepare_image(images[0])["tensor"]
-        frames = (torch.stack([prepare.prepare_image(f)["tensor"] for f in images[1:]])
-                  if selected else None)
+        prepared = prepare.prepare_batch(
+            [case["goal"]], [case["history"]], model_history=model_history,
+            case_ids=[case.get("case_id")],
+        )
+        goal = prepared["goal"][0]
+        frames = prepared["history"][0] if model_history != 'none' else None
         meta = torch.tensor(list(zip(case["depth_relative_mm"], case["history_offsets_s"])),
                             dtype=torch.float32, device=device).unsqueeze(0) / scale
         sync()
@@ -335,7 +361,7 @@ def main(argv=None):
         parser.add_argument("--" + name.replace("_", "-"), action="store_true",
                             help=f"Apply the {name.replace('_', ' ')} full-frame filter before DINOv2 preprocessing")
     parser.add_argument("--extraction-batch-size", type=int, default=32,
-                        help="Cases per feature-extraction batch for goal/latest models (filters + encoder)")
+                        help="Cases per feature-extraction batch (wire crop, filters, resize and encoder)")
     parser.add_argument("--benchmark", action="store_true", help="Also time raw-case preparation + encoder + head")
     args = parser.parse_args(argv)
     if args.feature_normalization == 'standard' and (args.attention_sweep or set(args.models) != {'latest_goal_mlp'}):
@@ -414,10 +440,10 @@ def main(argv=None):
     start = time.perf_counter()
     static_controls = not args.attention_sweep and set(args.models) <= {'latest_goal_mlp','goal_metadata_mlp','latest_mlp'}
     include_latest = set(args.models) != {'goal_metadata_mlp'}
+    model_history = 'all' if not static_controls else 'latest' if include_latest else 'none'
     def extract(dataset):
-        return (collect_static_images(dataset,preprocessor,encoder,args.encoder,include_latest,
-                                      batch_size=args.extraction_batch_size) if static_controls else
-                collect(dataset,preprocessor,{args.encoder:encoder}))
+        return collect_images(dataset,preprocessor,encoder,args.encoder,model_history,
+                              batch_size=args.extraction_batch_size)
     _, train_features = extract(datasets['train'])
     _, val_features = extract(datasets['validation'])
     extraction_seconds = time.perf_counter() - start
@@ -460,6 +486,7 @@ def main(argv=None):
                                 for p in ("guidewire/temporal/models.py", "guidewire/temporal/evaluation.py", "guidewire/evaluation/probes.py",
                                           "guidewire/encoders/cnn.py", "guidewire/encoders/vit.py", "guidewire/data/preprocessing.py",
                                           "guidewire/data/wire_localization.py", "guidewire/data/dataset.py",
+                                          "guidewire/data/batch_preparation.py", "guidewire/data/pillow_resize.py",
                                           *(f"guidewire/data/image_filters/{name}.py" for name in image_filters))},
               "extraction_seconds": extraction_seconds, "results": {}}
     predictions = {k: val_features[args.encoder][k].tolist() for k in ("case_id", "episode", "row_index", "y")}
@@ -495,7 +522,7 @@ def main(argv=None):
                              {"head_state": state, "config": checkpoint_config, "kind": kind,
                               "seed": seed, "checkpoint_role": "final", "checkpoint_epoch": epoch},
                              args.output_dir / (variant["name"] + "-seed" + str(seed) + "-final.pt")))
-            train_p, val_p = probabilities(head, train), probabilities(head, validation)
+            val_p = probabilities(head, validation)
             key = variant["name"] + ":seed=" + str(seed)
             result.update(variant=variant, train=assess(head, train),
                           validation=assess(head, validation),
