@@ -68,7 +68,8 @@ def collect_static_images(dataset, prepare, encoder, name, include_latest, *, ba
         if use_localization:
             history_images = [dataset._read_image(path, row) for path in record['paths'][1:]]
             if crop_features is None:
-                crop_box = prepare.localize_crop_box(history_images, record['depth_relative_mm'])
+                crop_box = prepare.localize_crop_box(
+                    history_images, record['depth_relative_mm'], record.get('case_id'))
                 geometry = None
             else:
                 crop_box, geometry = crop_features(history_images, record)
@@ -236,7 +237,8 @@ def benchmark(case, prepare, encoder, head, scale, device, *, warmup=5, repeats=
     def once():
         sync()
         start = time.perf_counter()
-        crop_box = (prepare.localize_crop_box(case["history"], case["depth_relative_mm"])
+        crop_box = (prepare.localize_crop_box(
+                        case["history"], case["depth_relative_mm"], case.get("case_id"))
                     if use_localization else None)
         selected = ([] if head.kind == 'goal_metadata_mlp' else
                     [case["history"][-1]] if head.kind in ('latest_mlp','latest_goal_mlp') else case["history"])
@@ -322,7 +324,13 @@ def main(argv=None):
     parser.add_argument('--feature-normalization',choices=('none','standard'),default='none',
                         help='Training-only latest/goal per-column standardization; latest_goal_mlp only')
     parser.add_argument("--wire-localization", action="store_true",
-                        help="Crop goal and history around the localized wire piece (notebook 08) before DINOv2 preprocessing")
+                        help="Crop goal and history around the localized wire before DINOv2 preprocessing")
+    parser.add_argument("--wire-detector", choices=("heuristic", "nnunet"), default="heuristic",
+                        help="Wire detector used to place the preprocessing crop")
+    parser.add_argument("--nnunet-model", type=Path, default=None,
+                        help="Dataset 503 trainer folder with fold checkpoints")
+    parser.add_argument("--nnunet-splits", type=Path, default=None,
+                        help="splits_final.json; defaults to the model folder")
     for name in IMAGE_FILTERS:
         parser.add_argument("--" + name.replace("_", "-"), action="store_true",
                             help=f"Apply the {name.replace('_', ' ')} full-frame filter before DINOv2 preprocessing")
@@ -369,10 +377,40 @@ def main(argv=None):
     args.output_dir.mkdir(parents=True, mode=0o700)
     write_json(args.output_dir / "status.json", {"status": "extracting"})
     image_filters = tuple(name for name in IMAGE_FILTERS if getattr(args, name))
+    if args.wire_detector == "nnunet" and not args.wire_localization:
+        parser.error("--wire-detector nnunet needs --wire-localization")
     preprocessor = DINOv2Preprocessor(wire_localization=args.wire_localization, image_filters=image_filters,
-                                      filter_device=args.device)
+                                      filter_device=args.device, wire_detector=args.wire_detector)
     if preprocessor.needs_static_mask:
         preprocessor.fit_static_mask(datasets["train"])
+    if args.wire_detector == "nnunet":
+        if args.nnunet_model is None:
+            parser.error("--nnunet-model is required for --wire-detector nnunet")
+        from guidewire.pipeline.nnunet_infer import (
+            case_stem, latest_masks_for_cases, load_splits, map_segmenter_cases, resolve_model_folder,
+        )
+        scratch = Path(os.environ["PSCRATCH"]).resolve()
+        model_folder = resolve_model_folder(args.nnunet_model.resolve())
+        if scratch not in model_folder.parents and model_folder != scratch:
+            parser.error("--nnunet-model must be beneath personal PSCRATCH")
+        split_path = (args.nnunet_splits or model_folder).resolve()
+        if scratch not in split_path.parents and split_path != scratch:
+            parser.error("--nnunet-splits must be beneath personal PSCRATCH")
+        splits = load_splits(split_path)
+        case_episodes, missing_cases = map_segmenter_cases(datasets["train"], splits)
+        if missing_cases:
+            parser.error("Segmenter split case IDs were not found in the steering training partition")
+        mask_cache = args.output_dir / "nnunet_masks"
+        latest_masks = {}
+        for partition in ("train", "validation"):
+            cases = [datasets[partition][index] for index in range(len(datasets[partition]))]
+            latest_masks.update(latest_masks_for_cases(
+                cases, model_folder, splits, case_episodes, mask_cache / partition,
+                preprocessor.static_mask,
+            ))
+        preprocessor.wire_mask_provider = (
+            lambda _history, case_id: latest_masks[case_stem(case_id)]
+        )
     start = time.perf_counter()
     static_controls = not args.attention_sweep and set(args.models) <= {'latest_goal_mlp','goal_metadata_mlp','latest_mlp'}
     include_latest = set(args.models) != {'goal_metadata_mlp'}
@@ -395,8 +433,11 @@ def main(argv=None):
                   feature_normalization_constant_threshold=1e-6 if args.feature_normalization == 'standard' else None,
                   metadata_scaling="train-only population std; no centering",
                   metadata_scale=scale.cpu().tolist(),
-                  preparation=("RGB wire-localized 512 crop -> 518 bicubic mean padding"
-                               if args.wire_localization else "RGB full-view 518 bicubic mean padding")
+                  preparation=(("RGB nnU-Net wire-localized 512 crop -> 518 bicubic mean padding"
+                                if args.wire_detector == "nnunet" else
+                                "RGB wire-localized 512 crop -> 518 bicubic mean padding")
+                               if args.wire_localization or args.wire_detector == "nnunet"
+                               else "RGB full-view 518 bicubic mean padding")
                               + "".join(" + " + name for name in image_filters),
                   encoder_weights="ResNet18_Weights.DEFAULT" if args.encoder == "resnet18" else "vit_small_patch14_dinov2.lvd142m")
     source_dir = Path(__file__).resolve().parents[2]

@@ -100,13 +100,19 @@ class DINOv2Preprocessor:
     """
 
     def __init__(self, size=518, *, wire_localization=False, static_mask=None, crop_size=512,
-                 image_filters=(), filter_device="cpu"):
+                 image_filters=(), filter_device="cpu", wire_detector="heuristic",
+                 wire_mask_provider=None):
         if type(size) is not int or size <= 0 or size % 14:
             raise ValueError("size must be a positive integer divisible by 14")
         if type(crop_size) is not int or crop_size <= 0:
             raise ValueError("crop_size must be a positive integer")
+        if wire_detector not in ("heuristic", "nnunet"):
+            raise ValueError("wire_detector must be heuristic or nnunet")
         self.size = size
-        self.wire_localization = bool(wire_localization)
+        # nnU-Net supplies the wire used to place the crop, so localization stays on.
+        self.wire_detector = wire_detector
+        self.wire_localization = bool(wire_localization) or wire_detector == "nnunet"
+        self.wire_mask_provider = wire_mask_provider
         self.static_mask = static_mask
         self.crop_size = crop_size
         unknown = set(image_filters) - set(IMAGE_FILTERS)
@@ -148,8 +154,22 @@ class DINOv2Preprocessor:
         """Apply the enabled full-frame filters; the raw image is returned unchanged if none."""
         return self.filter_images([image])[0]
 
-    def localize_crop_box(self, history, depth_relative_mm):
-        """Return the wire-localized crop box (left, top, right, bottom)."""
+    def localize_crop_box(self, history, depth_relative_mm, case_id=None):
+        """Return the wire-localized crop box (left, top, right, bottom).
+
+        The heuristic detector uses notebook 08 recurring pieces. The nnU-Net
+        detector uses the mask returned by ``wire_mask_provider``.
+        """
+        if self.wire_detector == "nnunet":
+            from guidewire.data.wire_localization import crop_box_from_wire_mask
+            if self.wire_mask_provider is None:
+                raise ValueError("nnU-Net wire detection needs a wire mask provider")
+            mask = self.wire_mask_provider(history, case_id)
+            frame = history[-1]
+            shape = getattr(mask, "shape", None)
+            if shape is None or tuple(shape) != (frame.height, frame.width):
+                raise ValueError("nnU-Net mask shape does not match the newest history frame")
+            return crop_box_from_wire_mask(mask, crop_size=self.crop_size)
         from guidewire.data.wire_localization import localize_wire_crop
         return localize_wire_crop(
             history,
@@ -185,7 +205,9 @@ class DINOv2Preprocessor:
         """
         check_history(case)
         crop_box = (
-            self.localize_crop_box(case["history"], case["depth_relative_mm"])
+            self.localize_crop_box(
+                case["history"], case["depth_relative_mm"], case.get("case_id")
+            )
             if self.wire_localization
             else None
         )
@@ -207,6 +229,7 @@ class DINOv2Preprocessor:
         if crop_box is not None:
             preparation.update({
                 "wire_localization": True,
+                "wire_detector": self.wire_detector,
                 "wire_crop_size": self.crop_size,
                 "wire_crop_box_ltrb": crop_box,
             })

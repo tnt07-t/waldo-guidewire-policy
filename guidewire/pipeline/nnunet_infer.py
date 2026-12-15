@@ -156,6 +156,35 @@ def history_stem(case_id, index):
     return f"{case_stem(case_id)}_h{index}"
 
 
+def latest_masks_for_cases(cases, model_folder, splits, case_episodes, cache_dir, static_mask):
+    """Newest-frame nnU-Net masks, using an out-of-fold checkpoint when required.
+
+    Episodes the segmenter never saw use the first available fold. A case whose
+    episode was used to train every available fold raises ValueError.
+    """
+    model_folder = resolve_model_folder(model_folder)
+    folds = available_folds(model_folder)
+    if not folds:
+        raise FileNotFoundError(f"No fold_*/checkpoint_best.pth under {model_folder}")
+    seen = segmenter_episodes(splits, case_episodes)
+    grouped = {}
+    for case in cases:
+        fold = fold_for_episode(case["episode"], splits, case_episodes, folds)
+        if fold is None:
+            if str(case["episode"]) in seen:
+                raise ValueError(
+                    "No out-of-fold nnU-Net checkpoint for episode " + str(case["episode"])
+                )
+            fold = folds[0]
+        grouped.setdefault(fold, []).append(case)
+    masks = {}
+    for fold, fold_cases in grouped.items():
+        masks.update(cached_or_predict(
+            fold_cases, model_folder, fold, cache_dir, static_mask, history=False
+        ))
+    return masks
+
+
 def cached_or_predict(cases, model_folder, fold, cache_dir, static_mask, *, history=False):
     """Reuse cached masks; predict only the missing stems for one fold.
 
