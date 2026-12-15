@@ -642,6 +642,29 @@ def batched_stages(grays, ignores, options=None, *, device="cpu", faint=True):
     return stages
 
 
+def crop_box_from_wire_mask(mask, *, crop_size=CROP_SIZE):
+    """Clamp a crop on the largest wire-mask component, or the frame center.
+
+    The center is the geodesic midpoint of that component, matching the
+    heuristic crop rule. An empty mask falls back to the frame center.
+    """
+    mask = np.asarray(mask, dtype=bool)
+    if mask.ndim != 2:
+        raise ValueError("wire mask must be a 2D array")
+    height, width = mask.shape
+    center = (width // 2, height // 2)
+    if mask.any():
+        labels, count = label_pieces(mask)
+        if count > 1:
+            sizes = np.bincount(labels.ravel())
+            sizes[0] = 0
+            mask = labels == int(np.argmax(sizes))
+        box = _bounds(mask)
+        x, y = piece_midpoint(mask[box])
+        center = (x + box[1].start, y + box[0].start)
+    return clamped_crop_box(center, width, height, size=crop_size)
+
+
 def wire_crop_stages(history, *, static_mask=None, margin=EDGE_MARGIN, device="cpu"):
     """Prepare the recurring wire masks used for localization across history."""
     grays, ignores = [], []
