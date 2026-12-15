@@ -7,6 +7,7 @@ Along-vessel distances come from Dijkstra on a downsampled grid whose step
 cost falls where vesselness is high; no binary vessel mask or graph is needed.
 """
 
+import functools
 import math
 
 import numpy as np
@@ -119,6 +120,49 @@ def grid_graph(cost, step):
                       shape=(count, count))
 
 
+@functools.lru_cache(maxsize=16)
+def grid_topology(shape):
+    """Cached structure of ``grid_graph`` stored in both directions, for one coarse shape.
+
+    Returns CSR ``indptr`` and ``indices`` (int32, sorted within rows), the
+    ``grid_graph`` edge behind each stored entry, and the endpoints and
+    diagonal flag (0 or 1) of every ``grid_graph`` edge, in its order.
+    """
+    height, width = shape
+    ids = np.arange(height * width).reshape(height, width)
+    sources, targets, diagonal = [], [], []
+    for dy, dx in ((0, 1), (1, 0), (1, 1), (1, -1)):
+        a_cols = slice(max(0, -dx), width - max(0, dx))
+        b_cols = slice(max(0, dx), width + min(0, dx))
+        a, b = ids[0:height - dy, a_cols].ravel(), ids[dy:, b_cols].ravel()
+        sources.append(a)
+        targets.append(b)
+        diagonal.append(np.full(len(a), int(dy != 0 and dx != 0), dtype=np.intp))
+    sources, targets, diagonal = map(np.concatenate, (sources, targets, diagonal))
+    edge = np.arange(len(sources))
+    rows, cols = np.concatenate((sources, targets)), np.concatenate((targets, sources))
+    order = np.lexsort((cols, rows))
+    indptr = np.zeros(height * width + 1, dtype=np.int32)
+    np.cumsum(np.bincount(rows, minlength=height * width), out=indptr[1:])
+    return (indptr, cols[order].astype(np.int32), np.concatenate((edge, edge))[order],
+            sources, targets, diagonal)
+
+
+def symmetric_grid_graph(cost, step):
+    """``grid_graph`` with each edge stored both ways, built on a cached topology.
+
+    Every weight is computed by the same float64 expression as in
+    ``grid_graph``, so a directed search of this graph equals an undirected
+    search of that one.
+    """
+    indptr, indices, entry_edge, sources, targets, diagonal = grid_topology(cost.shape)
+    flat = np.asarray(cost).reshape(-1)
+    length = np.array([math.hypot(0, 1) * step, math.hypot(1, 1) * step])[diagonal]
+    weights = length * (flat[sources] + flat[targets]) / 2
+    count = flat.size
+    return csr_matrix((weights[entry_edge], indices, indptr), shape=(count, count))
+
+
 def coarse_node(points_xy, factor, shape):
     """Native (x, y) points -> node ids on the 1/``factor`` grid of ``shape``."""
     points = np.asarray(points_xy, dtype=np.float64).reshape(-1, 2)
@@ -127,12 +171,103 @@ def coarse_node(points_xy, factor, shape):
     return rows * shape[1] + cols
 
 
-def along_vessel(roadmap, sources_xy, factor):
-    """[S, h, w] along-vessel distance, in native pixels, from each source on the 1/``factor`` grid."""
+def along_vessel(roadmap, sources_xy, factor, *, exact=False):
+    """[S, h, w] along-vessel distance, in native pixels, from each source on the 1/``factor`` grid.
+
+    ``exact`` builds the original upper-triangle graph per call; both give the same distances.
+    """
     cost = coarse_cost(roadmap, factor)
     nodes = coarse_node(sources_xy, factor, cost.shape)
-    distances = dijkstra(grid_graph(cost, factor), directed=False, indices=nodes)
-    return distances.reshape(len(nodes), *cost.shape)
+    return search_field(cost, nodes, factor, exact=exact).reshape(len(nodes), *cost.shape)
+
+
+def search_field(cost, nodes, factor, *, limit=np.inf, exact=False):
+    """[S, h * w] Dijkstra distances from ``nodes``; nodes farther than ``limit`` are inf.
+
+    All step weights are positive, and rounding ``d + w`` is monotone in ``d``,
+    so every exact single-source search returns, for each node, the minimum
+    over paths of the path cost summed edge by edge from the source. That
+    value does not depend on the visiting order or on how each undirected edge
+    is stored, so the cached symmetric graph reproduces ``grid_graph``
+    bit for bit. Within ``limit`` the same argument holds, since every prefix
+    of a shortest path is no longer than the path. A non-finite cost voids
+    that argument, so it takes the original graph.
+    """
+    nodes = np.asarray(nodes, dtype=np.int64).reshape(-1)
+    if exact or not np.isfinite(cost).all():
+        return dijkstra(grid_graph(cost, factor), directed=False, indices=nodes, limit=limit)
+    return dijkstra(symmetric_grid_graph(cost, factor), directed=True, indices=nodes, limit=limit)
+
+
+class GoalField:
+    """Along-vessel distances from one source, searched only as far as the queries need.
+
+    ``nearest`` gives the distance to the closest node of each set, exactly as
+    the minimum over a full field would; ``full`` gives the whole field.
+    """
+
+    # The first bounded search reaches SLACK times the farthest straight-line
+    # distance plus MARGIN coarse steps; each retry widens it by GROWTH.
+    SLACK, MARGIN, GROWTH, ATTEMPTS = 2.0, 16, 4.0, 3
+
+    def __init__(self, cost, source_xy, factor, *, exact=False):
+        self.cost, self.factor, self.exact = cost, factor, exact
+        self.shape = cost.shape
+        self.node = int(coarse_node(source_xy, factor, cost.shape)[0])
+        self.field, self.limit = None, -np.inf
+
+    @classmethod
+    def from_field(cls, field, factor):
+        """Wrap an already computed full [h, w] field."""
+        search = cls.__new__(cls)
+        search.cost, search.factor, search.exact = None, factor, False
+        search.shape, search.node = field.shape, None
+        search.field, search.limit = np.asarray(field).reshape(-1), np.inf
+        return search
+
+    def _search(self, limit):
+        self.field = search_field(self.cost, [self.node], self.factor, limit=limit, exact=self.exact)[0]
+        self.limit = limit
+
+    def full(self):
+        """[h, w] distances from the source to every node."""
+        if self.limit != np.inf:
+            self._search(np.inf)
+        return self.field.reshape(self.shape)
+
+    def nearest(self, node_sets):
+        """float64 [S]: distance to the closest node of each set; nan for an empty set."""
+        node_sets = [np.asarray(nodes, dtype=np.int64).reshape(-1) for nodes in node_sets]
+        wanted = [nodes for nodes in node_sets if len(nodes)]
+        if wanted and not self._reaches(wanted):
+            # A bounded search is exact for every node within the limit, and the
+            # closest node of a set is within it once any node of the set is.
+            limit = self._first_limit(wanted) if np.isfinite(self.cost).all() else np.inf
+            for _ in range(self.ATTEMPTS):
+                if limit > self.limit:
+                    self._search(limit)
+                if self._reaches(wanted):
+                    break
+                limit *= self.GROWTH
+            else:
+                self._search(np.inf)
+        return np.array([self.field[nodes].min() if len(nodes) else np.nan for nodes in node_sets],
+                        dtype=np.float64)
+
+    def _reaches(self, node_sets):
+        if self.field is None:
+            return False
+        if self.limit == np.inf:
+            return True
+        return all(np.isfinite(self.field[nodes]).any() for nodes in node_sets)
+
+    def _first_limit(self, node_sets):
+        # Every step costs at least its length, so no set is closer than this.
+        width = self.shape[1]
+        row, col = divmod(self.node, width)
+        farthest = max(float(np.hypot(nodes // width - row, nodes % width - col).min())
+                       for nodes in node_sets)
+        return (self.SLACK * farthest + self.MARGIN) * self.factor
 
 
 def sample_coarse(field, points_xy, factor):

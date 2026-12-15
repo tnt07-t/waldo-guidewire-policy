@@ -13,8 +13,8 @@ from guidewire.data.image_filters import vessel_enhancement, wire_enhancement
 from guidewire.data.image_filters.torch_ops import exact_float32, frame_batches
 from guidewire.data.wire_localization import batched_stages
 from guidewire.geometry.fields import (
-    GRID, along_vessel, coarse_node, line_orientation, log_distance, patch_centers, patch_index,
-    pool_max, pool_mean, sample_coarse, structure_tensor,
+    GRID, GoalField, along_vessel, coarse_node, line_orientation, log_distance, patch_centers,
+    patch_index, pool_max, pool_mean, sample_coarse, structure_tensor,
 )
 
 
@@ -49,21 +49,24 @@ def frame_maps(images, static_mask, device, wire_masks=None, *, preserve_wire_re
     if len(groups) != 1:
         raise ValueError("All frames of a case must share one size")
     _, gray, ignore = groups[0]
+    replaced = wire_masks is not None and not preserve_wire_response
     with torch.inference_mode(), exact_float32():
-        wire = wire_enhancement._respond(gray, ignore).float() / 255
+        # Supplied masks replace the heuristic response, so it is not computed for them.
+        wire = None if replaced else wire_enhancement._respond(gray, ignore).float() / 255
         vessel = vessel_enhancement._respond(gray, ignore).float() / 255
-    grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
-    recurring = np.zeros(grays.shape, dtype=bool)
+    recurring = np.zeros((gray.shape[0], *gray.shape[2:]), dtype=bool)
     if wire_masks is None:
+        grays, ignores = gray[:, 0].cpu().numpy(), ignore[:, 0].cpu().numpy()
         stages = batched_stages(list(grays[1:]), list(ignores[1:]), device=device, faint=False)
         for frame, stage in enumerate(stages, start=1):
             recurring[frame] = stage["recurring"]
     else:
         stacked = np.stack([np.asarray(mask, dtype=bool) for mask in wire_masks])
-        if stacked.shape != tuple(grays.shape):
+        if stacked.shape != recurring.shape:
             raise ValueError("wire_masks must match the seven case frames")
-        if not preserve_wire_response:
-            wire = torch.from_numpy(stacked.astype(np.float32)).to(device=wire.device)
+        if replaced:
+            # Upload one byte per pixel; the 0/1 floats are the same as converting first.
+            wire = torch.from_numpy(stacked).to(device=gray.device).float()
         recurring[1:] = stacked[1:]
     return wire, vessel, ignore[:, 0], recurring
 
@@ -80,24 +83,68 @@ def fill_missing(values, found, fallback):
     return values
 
 
+def wire_maps(pixels, shape, device):
+    """float32 [1 + F, H, W] 0/1 masks from (ys, xs) wire pixels per history frame; frame 0 is empty.
+
+    Equal to uploading the stacked boolean masks, but only the pixel ids cross to the device.
+    """
+    maps = torch.zeros((1 + len(pixels), *shape), dtype=torch.float32, device=device)
+    ids = [frame * shape[0] * shape[1] + ys * shape[1] + xs
+           for frame, (ys, xs) in enumerate(pixels, start=1) if len(ys)]
+    if ids:
+        index = torch.from_numpy(np.concatenate(ids).astype(np.int64)).to(device)
+        maps.view(-1).index_fill_(0, index, 1.0)
+    return maps
+
+
+def frame_minima(values, counts):
+    """Minimum of each consecutive run of ``counts`` values; nan for an empty run."""
+    counts = np.asarray(counts, dtype=np.int64)
+    minima = np.full(len(counts), np.nan)
+    found = counts > 0
+    if found.any():
+        starts = np.concatenate(([0], np.cumsum(counts)[:-1]))
+        minima[found] = np.minimum.reduceat(values, starts[found])
+    return minima
+
+
+def wire_route(goal_field, pixels):
+    """Along-vessel goal distance at each frame's nearest wire pixel; nan for a frame without one."""
+    counts = [len(ys) for ys, _ in pixels]
+    if not any(counts):
+        return np.full(len(pixels), np.nan)
+    points = np.concatenate([np.stack((xs, ys), 1) for ys, xs in pixels])
+    nodes = coarse_node(points, GOAL_FACTOR, goal_field.shape)
+    return goal_field.nearest(np.split(nodes, np.cumsum(counts)[:-1]))
+
+
 def frame_series(wire, roadmap, recurring, goal_field, goal_xy, depth, time, *, pixels=None):
-    """[6, len(SERIES)] per history frame; missing-wire frames are filled and flagged."""
-    route, distance, found = [], [], []
-    # Inference can gather the same raster-order coordinates while the goal field runs.
+    """[F, len(SERIES)] per history frame; missing-wire frames are filled and flagged.
+
+    ``goal_field`` is the full [h, w] goal field or a ``GoalField``, which is
+    searched only as far as the wire pixels need. ``pixels`` gives each history
+    frame's (ys, xs) wire pixels in place of ``recurring[1:]``, which may then be None.
+    """
     if pixels is None:
-        pixels = map(np.nonzero, recurring[1:])
-    for ys, xs in pixels:
-        found.append(len(ys) > 0)
-        if len(ys):
-            points = np.stack((xs, ys), 1)
-            route.append(sample_coarse(goal_field, points, GOAL_FACTOR).min())
-            distance.append(np.hypot(xs - goal_xy[0], ys - goal_xy[1]).min())
-        else:
-            route.append(np.nan)
-            distance.append(np.nan)
-    found = np.asarray(found)
-    far = float(np.quantile(goal_field[np.isfinite(goal_field)], 0.95))
-    diagonal = float(np.hypot(*recurring.shape[1:]))
+        pixels = [np.nonzero(mask) for mask in recurring[1:]]
+    pixels = list(pixels)
+    search = goal_field
+    if not isinstance(search, GoalField):
+        search = GoalField.from_field(goal_field, GOAL_FACTOR)
+    counts = np.array([len(ys) for ys, _ in pixels], dtype=np.int64)
+    found = counts > 0
+    if found.any():
+        route = wire_route(search, pixels)
+        ys = np.concatenate([ys for ys, _ in pixels])
+        xs = np.concatenate([xs for _, xs in pixels])
+        distance = frame_minima(np.hypot(xs - goal_xy[0], ys - goal_xy[1]), counts)
+        far = diagonal = np.nan
+    else:
+        # Fallbacks matter only when no frame has a wire.
+        route = distance = np.full(len(pixels), np.nan)
+        field = search.full()
+        far = float(np.quantile(field[np.isfinite(field)], 0.95))
+        diagonal = float(np.hypot(*wire.shape[1:]))
     history = wire[1:]
     on_vessel = ((history * roadmap).sum((1, 2)) / history.sum((1, 2)).clamp_min(1e-6)).cpu().numpy()
     return np.stack((
