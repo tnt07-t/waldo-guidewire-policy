@@ -33,7 +33,7 @@ class Base38Tests(unittest.TestCase):
             (root / "splits.json").write_text(json.dumps([
                 dict(fold=0, train=[0, 1, 2, 3], validation=[4, 5], test=[])]))
             env = dict(os.environ, PSCRATCH=directory, DATA_DIR=directory, DEVICE="cpu",
-                       PATH=str(Path(sys.executable).parent) + os.pathsep + os.environ["PATH"],
+                       WALDO_PYTHON=sys.executable,
                        OMP_NUM_THREADS="1")
             script = Path(__file__).resolve().parents[1] / "scripts/base38.sh"
             subprocess.run(["bash", str(script), "0"], env=env, check=True)

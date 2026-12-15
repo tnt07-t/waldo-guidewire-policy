@@ -86,8 +86,7 @@ Run these commands on Perlmutter. Keep images, marks, masks, predictions, and ch
 
 ```sh
 module load conda
-conda env create -f environment.yml   # first time only
-conda env update -n final_project_env -f environment.yml --prune
+conda env update -n final_project_env -f environment.yml
 conda activate final_project_env
 ```
 
@@ -118,13 +117,16 @@ Skip that copy when `$DATA_DIR` already exists.
 
 ### Run Base38
 
+Update the environment on the login node first, including for existing installs.
 From the repository root in the GPU shell, run one split at a time.
 
 ```sh
-bash scripts/base38.sh 0
+conda run --no-capture-output -n final_project_env bash scripts/base38.sh 0
 # Repeat on the second supplied split if needed
-bash scripts/base38.sh 1
+conda run --no-capture-output -n final_project_env bash scripts/base38.sh 1
 ```
+
+The launcher prints the Python executable before checking dependencies. If it points outside `final_project_env`, deactivate any nested virtualenv and unset `WALDO_PYTHON` before retrying.
 
 Each invocation trains seeds 0, 1 and 2 with six frames, heuristic detection and `--crop-encoder none`. Validation balanced accuracy selects the checkpoint. The script times that trained model on up to 16 decoded validation cases and leaves the test partition untouched.
 
