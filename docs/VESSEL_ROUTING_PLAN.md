@@ -1,6 +1,6 @@
 # Vessel routing plan · Vessel visibility, gaps and branch choice
 
-**Next experiment.** Open the updated gallery on Perlmutter and review the [closest-reachable P1 fallback](#closest-reachable-p1-fallback) alongside strict P1 on the same split 0 training cases.
+**Current handoff.** Verify the two P1 run summaries and select a candidate using paired validation results. Then use the [saved-head latency command](#handoff-for-the-current-runs) to time that candidate against the matched six-frame C refit.
 
 The [training-case viewer](#training-case-viewer) describes the gallery, and the [original implementation order](#original-gallery-implementation-order) records how it was built.
 
@@ -59,6 +59,22 @@ python -m guidewire.pipeline.train_p1 --split-position 1
 ```
 
 Each invocation prints its `$PSCRATCH/waldo-p1-split*` output directory and the mean validation balanced accuracy by arm. Real review of the new gallery column and real classifier results are pending.
+
+### Handoff for the current runs
+
+Perlmutter jobs `63195942` and `63195943` launched the split 0 and split 1 experiments with the ten-arm trainer at `4261729`. The [launch milestone](grp2/PROGRESS.md#vessel-routing-visual-review--december-14-2026) records the logs and evidence available at startup. Tran can share the two aggregate summaries from the saved run directories. Real inputs, saved heads, masks, and case-level artifacts stay on Perlmutter. Reserve both test partitions.
+
+1. Verify ten recipes and seeds 0–2 in each `summary.json`. For each split compute three-seed means and same-seed differences in balanced accuracy, overall accuracy, ADVANCE recall, and RETRACT recall against that split's `baseline` refit. Compare `keep38` → `keep44` → `keep50`, `strict44` versus `closest44`, and `closest44` versus `closest50`. Report the split means and how many seeds improve, tie, or regress. If gains are inconsistent, retain C and record the tradeoffs.
+2. If validation supports a P1 candidate, set `P1_VARIANT` to its recipe name and run both commands from the branch checkout on a Perlmutter compute node with the project environment active. Set `DATA_DIR` if using a nondefault dataset path. The paths below use the run owner's scratch directory.
+
+   ```bash
+   python -m guidewire.pipeline.benchmark_p1 --split-position 0 \
+     --run "$PSCRATCH/waldo-p1-split0-gkyoahed" --variant "${P1_VARIANT:?set the selected P1 recipe}"
+   python -m guidewire.pipeline.benchmark_p1 --split-position 1 \
+     --run "$PSCRATCH/waldo-p1-split1-jkidf938" --variant "${P1_VARIANT:?set the selected P1 recipe}"
+   ```
+
+The command defaults to CPU with one Torch thread so replay can match the CPU training environment. Use the same device and thread settings on both splits. For a separate GPU comparison, use `--device cuda` on an existing one-A100 allocation and require the same replay checks to pass. Each arm picks the saved seed with the highest validation balanced accuracy on that split, with the lowest seed breaking ties. The runner reports median and p95 from decoded inputs to action, plus latest-frame map and route times from a separate pass. It includes P1 history fusion and verifies fresh features and decisions against the saved validation artifacts. Record aggregate timings and replay mismatch counts alongside the accuracy comparison.
 
 ## Why start here?
 
